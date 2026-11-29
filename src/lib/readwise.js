@@ -573,6 +573,9 @@ class ReadwiseAPI {
           batchItems.push({
             book_id: book.user_book_id,
             title: book.title,
+            author: book.author || null,
+            cover_image_url: book.cover_image_url || null,
+            category: book.category || null,
             source_url: book.source_url,
             readable_id: book.readable_id,
             asin: book.asin,
@@ -719,30 +722,17 @@ class ReadwiseAPI {
   }
 
   /**
-   * 提交 Readwise 官方回顾操作状态
-   * API: POST https://readwise.io/api/v2/review/action/
-   * @param {Object} payload - { highlight_id, action: 'keep'|'discard'|'master'|'favorite' }
+   * 提交 Readwise 官方回顾操作状态（安全守护：Readwise 公开 API 不提供 /api/v2/review/action/ 端点，直接跳过避免 404 重试）
    */
-  async submitReviewAction(payload) {
-    const apiAction = payload.action === 'reviewed' ? 'keep' : payload.action;
-    return this.fetchWithRetry('https://readwise.io/api/v2/review/action/', {
-      method: 'POST',
-      body: JSON.stringify({
-        ...payload,
-        action: apiAction
-      }),
-    });
+  async submitReviewAction(_payload) {
+    return null;
   }
 
   /**
-   * 标记 Readwise 官方今日 Daily Review 全部打卡完成
-   * API: POST https://readwise.io/api/v2/review/complete/
+   * 标记 Readwise 官方今日 Daily Review 完成（安全守护：Readwise 公开 API 不提供 /api/v2/review/complete/ 端点，直接跳过避免 404 重试）
    */
   async markDailyReviewComplete() {
-    return this.fetchWithRetry('https://readwise.io/api/v2/review/complete/', {
-      method: 'POST',
-      body: JSON.stringify({}),
-    });
+    return null;
   }
 
   /**

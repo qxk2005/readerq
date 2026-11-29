@@ -10,6 +10,10 @@ export function cleanBlogMarkdownText(text) {
   if (!text || typeof text !== 'string') return '';
 
   return text
+    // 0. 剥离推理模型的 <think>...</think> 思考块（含截断未闭合块）
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
+
     // 1. 消除 Special Tokens（兼容包含空格/下划线的情况，如 < | begin__of__sentence | >）
     .replace(/<\|\s*(?:begin_of_sentence|end_of_sentence|begin_of_text|end_of_text|im_start|im_end|endoftext|fim_prefix|fim_suffix|fim_middle)\s*\|>/gi, '')
     .replace(/<\s*\|\s*[a-z0-9_ -]+\s*\|\s*>/gi, '')

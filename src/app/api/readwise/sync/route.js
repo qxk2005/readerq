@@ -5,13 +5,21 @@
 
 import { NextResponse } from 'next/server';
 import { getServerReadwiseClient } from '@/lib/readwise';
-import { upsertDocuments, upsertTags, upsertHighlights, convertReadwiseDocToHighlight, setSyncState, getSyncState, getDocumentCount, clearAllData, findDocumentIdBySourceUrl, findDocumentIdByTitle, getHighlight, getCachedDocument } from '@/lib/db';
+import { upsertDocuments, upsertTags, upsertHighlights, updateHighlightNote, convertReadwiseDocToHighlight, setSyncState, getSyncState, clearAllData, findDocumentIdBySourceUrl, findDocumentIdByTitle, getHighlight, getCachedDocument } from '@/lib/db';
+
+let isSyncRunning = false;
 
 export async function POST(request) {
   try {
+    if (isSyncRunning) {
+      return NextResponse.json({
+        success: true,
+        status: 'already_syncing'
+      });
+    }
+
     const body = await request.json().catch(() => ({}));
     const fullSync = body.full === true;
-    const location = body.location;
 
     const client = getServerReadwiseClient();
 
@@ -23,6 +31,15 @@ export async function POST(request) {
         { status: 401 }
       );
     }
+
+    if (isSyncRunning) {
+      return NextResponse.json({
+        success: true,
+        status: 'already_syncing'
+      });
+    }
+
+    isSyncRunning = true;
 
     // 重置状态
     setSyncState('sync_status', 'syncing');
@@ -40,6 +57,7 @@ export async function POST(request) {
       status: 'started'
     });
   } catch (error) {
+    isSyncRunning = false;
     console.error('启动同步错误:', error);
     return NextResponse.json(
       { error: error.message || '同步启动失败' },
@@ -54,6 +72,9 @@ async function runSync(client, fullSync) {
       clearAllData();
     }
     
+    // 在阶段 1 开始前记录本次同步起始时间，避免拉取过程中产生的新变更被漏掉
+    const syncStartedAt = new Date().toISOString();
+
     // 统一使用全局游标，多设备增量同步绝不限制特定 location，保证跨目录归档/移动变动能全量同步
     const stateKey = 'lastDocumentSync';
     const rawLastSyncedAt = fullSync ? null : getSyncState(stateKey);
@@ -86,6 +107,7 @@ async function runSync(client, fullSync) {
         // 批处理逻辑
         const regularDocs = [];
         const highlightDocs = [];
+        const noteDocs = [];
 
         for (const doc of batchResults) {
           if (doc.content) {
@@ -93,6 +115,8 @@ async function runSync(client, fullSync) {
           }
           if (doc.category === 'highlight') {
             highlightDocs.push(doc);
+          } else if (doc.category === 'note') {
+            noteDocs.push(doc);
           } else {
             regularDocs.push(doc);
           }
@@ -104,6 +128,18 @@ async function runSync(client, fullSync) {
           const highlights = highlightDocs.map(convertReadwiseDocToHighlight);
           upsertHighlights(highlights);
           localHighlightsCount += highlightDocs.length;
+        }
+
+        // Readwise V3 中 category === 'note' 的 parent_id 指向对应 highlight 的 ID
+        if (noteDocs.length > 0) {
+          for (const noteDoc of noteDocs) {
+            if (noteDoc.parent_id) {
+              const noteText = (typeof noteDoc.content === 'string' ? noteDoc.content : noteDoc.content?.text) || noteDoc.notes || noteDoc.summary || '';
+              if (noteText) {
+                updateHighlightNote(noteDoc.parent_id, noteText);
+              }
+            }
+          }
         }
       }
     );
@@ -123,6 +159,7 @@ async function runSync(client, fullSync) {
     setSyncState('sync_progress', JSON.stringify({ phase: 'highlights', fetched: 0, total: 0 }));
     
     let v2HighlightsCount = 0;
+    let v2SyncSucceeded = false;
     try {
       await client.fetchAllV2Highlights(
         { updatedAfter: lastV2SyncedAt },
@@ -137,7 +174,20 @@ async function runSync(client, fullSync) {
               documentId = findDocumentIdByTitle(item.title);
             }
             if (!documentId) {
-              continue;
+              // 针对 Kindle 书籍 / 播客等无对应 V3 URL 的条目，自动创建虚拟书籍文档以保留全部高亮
+              const virtualBookId = `rw_book_${item.book_id}`;
+              upsertDocuments([{
+                id: virtualBookId,
+                title: item.title || 'Readwise 摘录',
+                author: item.author || null,
+                category: 'book',
+                location: 'archive',
+                source_url: item.source_url || null,
+                image_url: item.cover_image_url || null,
+                created_at: item.highlights?.[0]?.created_at || syncStartedAt,
+                updated_at: syncStartedAt,
+              }]);
+              documentId = virtualBookId;
             }
 
             const highlightsToInsert = item.highlights.map(h => {
@@ -165,8 +215,10 @@ async function runSync(client, fullSync) {
           }
         }
       );
+      v2SyncSucceeded = true;
     } catch (v2Err) {
-      console.warn('V2 高亮同步失败 (非致命):', v2Err.message);
+      if (v2Err.message === 'Sync cancelled by user') throw v2Err;
+      console.warn('V2 高亮同步失败 (保留原游标以便下次重试):', v2Err.message);
     }
 
     localHighlightsCount += v2HighlightsCount;
@@ -175,7 +227,7 @@ async function runSync(client, fullSync) {
 
     // 阶段 3: 同步标签
     setSyncState('sync_progress', JSON.stringify({ phase: 'tags', fetched: 0, total: 0 }));
-    const { fetchedCount: totalFetchedTags, totalCount: remoteTagCount } = await client.fetchAllTags(
+    await client.fetchAllTags(
       (progress) => {
         setSyncState('sync_progress', JSON.stringify({ phase: 'tags', fetched: progress.fetched, total: progress.total }));
       },
@@ -187,10 +239,11 @@ async function runSync(client, fullSync) {
       }
     );
 
-    // 更新统一的全局最后同步时间
-    const now = new Date().toISOString();
-    setSyncState('lastDocumentSync', now);
-    setSyncState('lastV2HighlightSync', now);
+    // 成功后使用阶段 1 开始前记录的 syncStartedAt 更新游标；V2 失败则不推进 lastV2HighlightSync
+    setSyncState('lastDocumentSync', syncStartedAt);
+    if (v2SyncSucceeded) {
+      setSyncState('lastV2HighlightSync', syncStartedAt);
+    }
     
     // 更新云端总数记录
     if (fullSync) {
@@ -208,6 +261,8 @@ async function runSync(client, fullSync) {
       setSyncState('sync_status', 'error');
       setSyncState('sync_error', err.message);
     }
+  } finally {
+    isSyncRunning = false;
   }
 }
 

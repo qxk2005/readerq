@@ -1,0 +1,1643 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:readerq_ffi/readerq_ffi.dart';
+import 'package:shadcn_ui/shadcn_ui.dart';
+
+import '../../models/reader_models.dart';
+import '../../state/app_providers.dart';
+import '../../theme/reader_theme.dart';
+
+class _MigrationReportData {
+  final String sourcePath;
+  final int migratedDocuments;
+  final int migratedHighlights;
+  final int migratedSubtitles;
+  final int migratedBlogs;
+  final int mergedV3Notes;
+  final int cleanedOrphanDocs;
+  final int deduplicatedHighlights;
+
+  const _MigrationReportData({
+    required this.sourcePath,
+    required this.migratedDocuments,
+    required this.migratedHighlights,
+    required this.migratedSubtitles,
+    required this.migratedBlogs,
+    required this.mergedV3Notes,
+    required this.cleanedOrphanDocs,
+    required this.deduplicatedHighlights,
+  });
+
+  factory _MigrationReportData.fromJson(Map<String, dynamic> j) {
+    return _MigrationReportData(
+      sourcePath: (j['source_path'] ?? '').toString(),
+      migratedDocuments: (j['migrated_documents'] as num?)?.toInt() ?? 0,
+      migratedHighlights: (j['migrated_highlights'] as num?)?.toInt() ?? 0,
+      migratedSubtitles: (j['migrated_subtitles'] as num?)?.toInt() ?? 0,
+      migratedBlogs: (j['migrated_blogs'] as num?)?.toInt() ?? 0,
+      mergedV3Notes: (j['merged_v3_notes'] as num?)?.toInt() ?? 0,
+      cleanedOrphanDocs: (j['cleaned_orphan_docs'] as num?)?.toInt() ?? 0,
+      deduplicatedHighlights:
+          (j['deduplicated_highlights'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// 6-Platform Settings, AES-256-GCM Vault, 100k Cold Storage & Legacy DB Migration Center
+class SettingsView extends ConsumerStatefulWidget {
+  const SettingsView({super.key});
+
+  @override
+  ConsumerState<SettingsView> createState() => _SettingsViewState();
+}
+
+class _SettingsViewState extends ConsumerState<SettingsView> {
+  String _selectedTab = 'api';
+
+  // Tab 1: API & AI Engine controllers
+  late final TextEditingController _readwiseTokenCtrl;
+  late final TextEditingController _openaiKeyCtrl;
+  late final TextEditingController _openaiBaseUrlCtrl;
+  late final TextEditingController _openaiModelCtrl;
+  bool _obscureReadwise = true;
+  bool _obscureOpenai = true;
+  bool _isSavingApi = false;
+
+  // Tab 2: Aliyun OSS & Encrypted Vault controllers
+  late final TextEditingController _ossRegionCtrl;
+  late final TextEditingController _ossBucketCtrl;
+  late final TextEditingController _ossAkIdCtrl;
+  late final TextEditingController _ossAkSecretCtrl;
+  late final TextEditingController _ossCustomDomainCtrl;
+  late final TextEditingController _ossPathPrefixCtrl;
+  late final TextEditingController _vaultMasterPassCtrl;
+  bool _obscureOssSecret = true;
+  bool _obscureVaultPass = true;
+  bool _isBusyVault = false;
+  String? _vaultStatusBanner;
+  bool _vaultBannerIsError = false;
+
+  // Tab 3: Storage & Legacy SQLite Migration state
+  bool _isMigrating = false;
+  _MigrationReportData? _migrationReport;
+  String? _migrationError;
+
+  bool _controllersHydrated = false;
+
+  static const String _workspaceLegacyDbPath =
+      '/Users/niuzhidao/Documents/Program/readerq/data/readerq.db';
+
+  @override
+  void initState() {
+    super.initState();
+    final s = ref.read(settingsProvider);
+    _readwiseTokenCtrl = TextEditingController(text: s.readwiseToken ?? '');
+    _openaiKeyCtrl = TextEditingController(text: s.openaiApiKey ?? '');
+    _openaiBaseUrlCtrl = TextEditingController(text: s.openaiBaseUrl);
+    _openaiModelCtrl = TextEditingController(text: s.openaiModel);
+
+    _ossRegionCtrl = TextEditingController(text: s.ossRegion ?? '');
+    _ossBucketCtrl = TextEditingController(text: s.ossBucket ?? '');
+    _ossAkIdCtrl = TextEditingController(text: s.ossAccessKeyId ?? '');
+    _ossAkSecretCtrl = TextEditingController(text: s.ossAccessKeySecret ?? '');
+    _ossCustomDomainCtrl =
+        TextEditingController(text: s.ossCustomDomain ?? '');
+    _ossPathPrefixCtrl = TextEditingController(text: s.ossPathPrefix);
+    _vaultMasterPassCtrl = TextEditingController();
+
+    if (s.readwiseToken != null || s.openaiApiKey != null || s.ossBucket != null) {
+      _controllersHydrated = true;
+    }
+  }
+
+  void _hydrateControllersFromSettings(AppSettings s, {bool force = false}) {
+    if (_controllersHydrated && !force) return;
+    _readwiseTokenCtrl.text = s.readwiseToken ?? '';
+    _openaiKeyCtrl.text = s.openaiApiKey ?? '';
+    _openaiBaseUrlCtrl.text = s.openaiBaseUrl;
+    _openaiModelCtrl.text = s.openaiModel;
+    _ossRegionCtrl.text = s.ossRegion ?? '';
+    _ossBucketCtrl.text = s.ossBucket ?? '';
+    _ossAkIdCtrl.text = s.ossAccessKeyId ?? '';
+    _ossAkSecretCtrl.text = s.ossAccessKeySecret ?? '';
+    _ossCustomDomainCtrl.text = s.ossCustomDomain ?? '';
+    _ossPathPrefixCtrl.text = s.ossPathPrefix;
+    _controllersHydrated = true;
+  }
+
+  @override
+  void dispose() {
+    _readwiseTokenCtrl.dispose();
+    _openaiKeyCtrl.dispose();
+    _openaiBaseUrlCtrl.dispose();
+    _openaiModelCtrl.dispose();
+    _ossRegionCtrl.dispose();
+    _ossBucketCtrl.dispose();
+    _ossAkIdCtrl.dispose();
+    _ossAkSecretCtrl.dispose();
+    _ossCustomDomainCtrl.dispose();
+    _ossPathPrefixCtrl.dispose();
+    _vaultMasterPassCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveApiAndAiSettings() async {
+    setState(() => _isSavingApi = true);
+    try {
+      await ref.read(settingsProvider.notifier).updateMap({
+        'readwise_token': _readwiseTokenCtrl.text.trim(),
+        'openai_api_key': _openaiKeyCtrl.text.trim(),
+        'openai_base_url': _openaiBaseUrlCtrl.text.trim().isEmpty
+            ? 'https://api.openai.com/v1'
+            : _openaiBaseUrlCtrl.text.trim(),
+        'openai_model': _openaiModelCtrl.text.trim().isEmpty
+            ? 'gpt-4o-mini'
+            : _openaiModelCtrl.text.trim(),
+      });
+      _showToast('已保存 Readwise 与 AI 推理引擎配置');
+    } catch (e) {
+      _showToast('保存失败：$e', isError: true);
+    } finally {
+      if (mounted) setState(() => _isSavingApi = false);
+    }
+  }
+
+  Future<void> _saveOssSettingsOnly({bool showToast = true}) async {
+    await ref.read(settingsProvider.notifier).updateMap({
+      'oss_region': _ossRegionCtrl.text.trim(),
+      'oss_bucket': _ossBucketCtrl.text.trim(),
+      'oss_access_key_id': _ossAkIdCtrl.text.trim(),
+      'oss_access_key_secret': _ossAkSecretCtrl.text.trim(),
+      'oss_custom_domain': _ossCustomDomainCtrl.text.trim(),
+      'oss_path_prefix': _ossPathPrefixCtrl.text.trim().isEmpty
+          ? 'readerq'
+          : _ossPathPrefixCtrl.text.trim(),
+    });
+    if (showToast) {
+      _showToast('已保存阿里云 OSS 连接配置');
+    }
+  }
+
+  Future<void> _pushEncryptedVault() async {
+    final pass = _vaultMasterPassCtrl.text;
+    if (pass.trim().isEmpty) {
+      setState(() {
+        _vaultBannerIsError = true;
+        _vaultStatusBanner = '请先输入主密码（用于 PBKDF2 派生密钥与 AES-256-GCM 端到端加密）';
+      });
+      return;
+    }
+
+    setState(() {
+      _isBusyVault = true;
+      _vaultStatusBanner = null;
+    });
+
+    try {
+      // Persist any unsaved API + OSS inputs before encrypting the vault!
+      await _saveApiAndAiSettings();
+      await _saveOssSettingsOnly(showToast: false);
+
+      final task = ReaderQCoreBridge.instance.invokeStream(
+        'push_encrypted_vault',
+        {'password': pass},
+      );
+      final res = await task.result as Map<String, dynamic>;
+      if (!mounted) return;
+      final vaultUrl = (res['vault_url'] ?? '').toString();
+      setState(() {
+        _isBusyVault = false;
+        _vaultBannerIsError = false;
+        _vaultStatusBanner =
+            '✅ 全套密钥与偏好已通过 AES-256-GCM 加密推送至云端保险箱${vaultUrl.isNotEmpty ? ' ($vaultUrl)' : ''}';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isBusyVault = false;
+        _vaultBannerIsError = true;
+        _vaultStatusBanner = '加密推送保险箱失败：$e';
+      });
+    }
+  }
+
+  Future<void> _pullEncryptedVault() async {
+    final pass = _vaultMasterPassCtrl.text;
+    if (pass.trim().isEmpty) {
+      setState(() {
+        _vaultBannerIsError = true;
+        _vaultStatusBanner = '请输入加密时设置的主密码以解密云端保险箱';
+      });
+      return;
+    }
+
+    setState(() {
+      _isBusyVault = true;
+      _vaultStatusBanner = null;
+    });
+
+    try {
+      final ossPayload = {
+        'region': _ossRegionCtrl.text.trim(),
+        'bucket': _ossBucketCtrl.text.trim(),
+        'access_key_id': _ossAkIdCtrl.text.trim(),
+        'access_key_secret': _ossAkSecretCtrl.text.trim(),
+        'custom_domain': _ossCustomDomainCtrl.text.trim().isEmpty
+            ? null
+            : _ossCustomDomainCtrl.text.trim(),
+        'path_prefix': _ossPathPrefixCtrl.text.trim().isEmpty
+            ? 'readerq'
+            : _ossPathPrefixCtrl.text.trim(),
+      };
+      final task = ReaderQCoreBridge.instance.invokeStream(
+        'pull_encrypted_vault',
+        {
+          'password': pass,
+          'oss': ossPayload,
+        },
+      );
+      await task.result;
+      await ref.read(settingsProvider.notifier).reload();
+      if (!mounted) return;
+      final restored = ref.read(settingsProvider);
+      _hydrateControllersFromSettings(restored, force: true);
+      setState(() {
+        _isBusyVault = false;
+        _vaultBannerIsError = false;
+        _vaultStatusBanner =
+            '✅ 已从阿里云 OSS 成功解密并恢复全套 Token、API Key、字幕凭证与阅读外观配置！';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isBusyVault = false;
+        _vaultBannerIsError = true;
+        _vaultStatusBanner = '解密拉取保险箱失败：$e';
+      });
+    }
+  }
+
+  Future<void> _syncOssCloudProfile() async {
+    setState(() {
+      _isBusyVault = true;
+      _vaultStatusBanner = null;
+    });
+    try {
+      await _saveOssSettingsOnly(showToast: false);
+      final task = ReaderQCoreBridge.instance.invokeStream('sync_oss_cloud');
+      final res = await task.result as Map<String, dynamic>;
+      if (!mounted) return;
+      final ratings = res['synced_ratings'] ?? 0;
+      final prog = res['synced_progress'] ?? 0;
+      ref.read(libraryRefreshTickProvider.notifier).state++;
+      setState(() {
+        _isBusyVault = false;
+        _vaultBannerIsError = false;
+        _vaultStatusBanner =
+            '✅ 云端双向合并完成：已同步 $ratings 条禅读品鉴评分、$prog 篇文档阅读进度';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isBusyVault = false;
+        _vaultBannerIsError = true;
+        _vaultStatusBanner = 'OSS 云端同步失败：$e';
+      });
+    }
+  }
+
+  Future<void> _pickAndMigrateLegacyDb() async {
+    try {
+      final res = await FilePicker.platform.pickFiles(
+        dialogTitle: '选择旧版 ReaderQ SQLite 数据库文件 (readerq.db / readerq_database)',
+        type: FileType.any,
+      );
+      if (res == null || res.files.isEmpty) return;
+      final path = res.files.first.path;
+      if (path == null || path.isEmpty) return;
+      await _runLegacyMigration(path);
+    } catch (e) {
+      setState(() => _migrationError = '打开文件选择器失败：$e');
+    }
+  }
+
+  Future<void> _runLegacyMigration(String path) async {
+    setState(() {
+      _isMigrating = true;
+      _migrationError = null;
+    });
+    try {
+      final raw = await ReaderQCoreBridge.instance.call('migrate_legacy_db', {
+        'path': path,
+      }) as Map<String, dynamic>;
+      await ref.read(settingsProvider.notifier).reload();
+      if (!mounted) return;
+      final restored = ref.read(settingsProvider);
+      _hydrateControllersFromSettings(restored, force: true);
+      final rep = _MigrationReportData.fromJson(raw);
+      setState(() {
+        _isMigrating = false;
+        _migrationReport = rep;
+      });
+      ref.read(libraryRefreshTickProvider.notifier).state++;
+      _showToast('无损迁移成功！已导入 ${rep.migratedDocuments} 篇文档与 ${rep.migratedHighlights} 条划线');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isMigrating = false;
+        _migrationError = e.toString();
+      });
+    }
+  }
+
+  void _showToast(String msg, {bool isError = false}) {
+    if (!mounted) return;
+    final palette = ref.read(paletteProvider);
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: isError ? palette.danger : palette.surfaceElevated,
+        content: Text(
+          msg,
+          style: TextStyle(
+            color: isError ? Colors.white : palette.textPrimary,
+            fontSize: 13,
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen<AppSettings>(settingsProvider, (prev, next) {
+      if (!_controllersHydrated &&
+          (next.readwiseToken != null ||
+              next.openaiApiKey != null ||
+              next.ossBucket != null)) {
+        _hydrateControllersFromSettings(next);
+      }
+    });
+
+    final palette = ref.watch(paletteProvider);
+    final settings = ref.watch(settingsProvider);
+    final statsAsync = ref.watch(libraryStatsProvider);
+
+    return ColoredBox(
+      color: palette.background,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final isCompactTabs = constraints.maxWidth < 760;
+
+          return SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 22, 20, 64),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 980),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      '系统设置与六端数据中枢',
+                      style: TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.3,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '统一管理 Readwise / DeepSeek 引擎、阿里云 OSS 端到端 AES-256-GCM 加密保险箱、十万级 Zstd 冷存储与阅读排版。',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+
+                    ShadTabs<String>(
+                      value: _selectedTab,
+                      scrollable: isCompactTabs,
+                      gap: 18,
+                      onChanged: (v) => setState(() => _selectedTab = v),
+                      tabs: [
+                        ShadTab<String>(
+                          value: 'api',
+                          icon: const Icon(LucideIcons.cpu, size: 15),
+                          content: _buildApiAndAiTab(palette, settings),
+                          child: const Text('API 与 AI 引擎'),
+                        ),
+                        ShadTab<String>(
+                          value: 'vault',
+                          icon: const Icon(LucideIcons.shieldCheck, size: 15),
+                          content: _buildOssAndVaultTab(palette),
+                          child: const Text('阿里云 OSS 与加密保险箱'),
+                        ),
+                        ShadTab<String>(
+                          value: 'storage',
+                          icon: const Icon(LucideIcons.database, size: 15),
+                          content: _buildStorageAndMigrationTab(
+                              palette, settings, statsAsync),
+                          child: const Text('10万级存储与旧库迁移'),
+                        ),
+                        ShadTab<String>(
+                          value: 'appearance',
+                          icon: const Icon(LucideIcons.palette, size: 15),
+                          content: _buildAppearanceAndTtsTab(palette, settings),
+                          child: const Text('外观排版与语音朗读'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  // ===========================================================================
+  // Tab 1: API 与 AI 引擎
+  // ===========================================================================
+  Widget _buildApiAndAiTab(ReaderPalette palette, AppSettings settings) {
+    const modelPresets = [
+      ('gpt-4o-mini', 'GPT-4o mini'),
+      ('deepseek-chat', 'DeepSeek-V3 (chat)'),
+      ('deepseek-reasoner', 'DeepSeek-R1 (reasoner)'),
+    ];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ShadCard(
+          padding: const EdgeInsets.all(22),
+          title: Text(
+            'Readwise Reader 数据源凭证',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+              color: palette.textPrimary,
+            ),
+          ),
+          description: Text(
+            '用于十万级断点续传增量同步、保存网页链接、拉取官方每日回顾以及双向回写划线批注。',
+            style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.only(top: 14),
+            child: _buildLabeledInput(
+              palette: palette,
+              label: 'Readwise Access Token',
+              controller: _readwiseTokenCtrl,
+              placeholder: '粘贴来自 readwise.io/access_token 的密钥...',
+              obscureText: _obscureReadwise,
+              onToggleObscure: () =>
+                  setState(() => _obscureReadwise = !_obscureReadwise),
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        ShadCard(
+          padding: const EdgeInsets.all(22),
+          title: Text(
+            'OpenAI / DeepSeek 兼容推理引擎',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+              color: palette.textPrimary,
+            ),
+          ),
+          description: Text(
+            '驱动 GhostReader 阅读导师对话、AI 深度解读博客生成以及视频时间轴中英双语翻译。',
+            style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.only(top: 14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _buildLabeledInput(
+                  palette: palette,
+                  label: 'AI API Key',
+                  controller: _openaiKeyCtrl,
+                  placeholder: 'sk-...',
+                  obscureText: _obscureOpenai,
+                  onToggleObscure: () =>
+                      setState(() => _obscureOpenai = !_obscureOpenai),
+                ),
+                const SizedBox(height: 14),
+                _buildLabeledInput(
+                  palette: palette,
+                  label: 'API Base URL',
+                  controller: _openaiBaseUrlCtrl,
+                  placeholder: 'https://api.openai.com/v1',
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    _buildPresetPill(
+                      palette: palette,
+                      label: 'OpenAI 官方端点',
+                      active: _openaiBaseUrlCtrl.text.trim() ==
+                          'https://api.openai.com/v1',
+                      onTap: () => setState(() => _openaiBaseUrlCtrl.text =
+                          'https://api.openai.com/v1'),
+                    ),
+                    _buildPresetPill(
+                      palette: palette,
+                      label: 'DeepSeek 官方端点',
+                      active: _openaiBaseUrlCtrl.text.trim() ==
+                          'https://api.deepseek.com/v1',
+                      onTap: () => setState(() {
+                        _openaiBaseUrlCtrl.text =
+                            'https://api.deepseek.com/v1';
+                        if (_openaiModelCtrl.text.trim() == 'gpt-4o-mini') {
+                          _openaiModelCtrl.text = 'deepseek-chat';
+                        }
+                      }),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                _buildLabeledInput(
+                  palette: palette,
+                  label: '推理模型名称 (Model ID)',
+                  controller: _openaiModelCtrl,
+                  placeholder: 'gpt-4o-mini / deepseek-chat / deepseek-reasoner',
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: modelPresets.map((p) {
+                    return _buildPresetPill(
+                      palette: palette,
+                      label: p.$2,
+                      active: _openaiModelCtrl.text.trim() == p.$1,
+                      onTap: () => setState(() => _openaiModelCtrl.text = p.$1),
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 20),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: ShadButton(
+                    enabled: !_isSavingApi,
+                    icon: const Icon(LucideIcons.save, size: 15),
+                    onPressed: _saveApiAndAiSettings,
+                    child: const Text('保存 API 与 AI 引擎配置'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ===========================================================================
+  // Tab 2: 阿里云 OSS 与六端加密保险箱
+  // ===========================================================================
+  Widget _buildOssAndVaultTab(ReaderPalette palette) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_vaultStatusBanner != null)
+          Container(
+            margin: const EdgeInsets.only(bottom: 16),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: (_vaultBannerIsError
+                      ? palette.danger
+                      : const Color(0xFF10B981))
+                  .withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: (_vaultBannerIsError
+                        ? palette.danger
+                        : const Color(0xFF10B981))
+                    .withValues(alpha: 0.5),
+              ),
+            ),
+            child: Text(
+              _vaultStatusBanner!,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: _vaultBannerIsError
+                    ? palette.danger
+                    : (palette.isDark
+                        ? const Color(0xFF6EE7B7)
+                        : const Color(0xFF047857)),
+              ),
+            ),
+          ),
+
+        // AES-256-GCM Vault Card
+        ShadCard(
+          padding: const EdgeInsets.all(22),
+          title: Row(
+            children: [
+              Icon(LucideIcons.lockKeyhole, size: 18, color: palette.accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '端到端 AES-256-GCM 六端配置保险箱',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: palette.textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          description: Text(
+            '使用主密码在本地 Rust 核心层执行 PBKDF2-HMAC-SHA256 + AES-256-GCM 零知识加密。在 iPhone / iPad / 折叠屏 / OPPO / macOS / Windows 新设备上只需填写下方 OSS 参数与主密码即可一键恢复全套配置！',
+            style: TextStyle(fontSize: 12.5, height: 1.5, color: palette.textSecondary),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.only(top: 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _buildLabeledInput(
+                  palette: palette,
+                  label: '保险箱主密码 (Master Password)',
+                  controller: _vaultMasterPassCtrl,
+                  placeholder: '输入仅你自己知晓的高强度主密码（永不落盘、永不上传明文）...',
+                  obscureText: _obscureVaultPass,
+                  onToggleObscure: () =>
+                      setState(() => _obscureVaultPass = !_obscureVaultPass),
+                ),
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    ShadButton(
+                      enabled: !_isBusyVault,
+                      icon: const Icon(LucideIcons.cloudUpload, size: 15),
+                      onPressed: _pushEncryptedVault,
+                      child: const Text('加密推送配置至云端'),
+                    ),
+                    ShadButton.secondary(
+                      enabled: !_isBusyVault,
+                      icon: const Icon(LucideIcons.cloudDownload, size: 15),
+                      onPressed: _pullEncryptedVault,
+                      child: const Text('从云端解密拉取全套配置'),
+                    ),
+                    ShadButton.outline(
+                      enabled: !_isBusyVault,
+                      icon: const Icon(LucideIcons.refreshCw, size: 15),
+                      onPressed: _syncOssCloudProfile,
+                      child: const Text('立即同步禅读/回顾/进度'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+
+        const SizedBox(height: 16),
+
+        // Aliyun OSS Connection Card
+        ShadCard(
+          padding: const EdgeInsets.all(22),
+          title: Text(
+            '阿里云 OSS 对象存储连接参数',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+              color: palette.textPrimary,
+            ),
+          ),
+          description: Text(
+            '存储加密保险箱密文、AI 深度博客缓存、双语字幕与离线分享图床资产。',
+            style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.only(top: 14),
+            child: Column(
+              children: [
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final twoCol = constraints.maxWidth >= 560;
+                    if (!twoCol) {
+                      return Column(
+                        children: [
+                          _buildLabeledInput(
+                            palette: palette,
+                            label: 'OSS Region (区域节点)',
+                            controller: _ossRegionCtrl,
+                            placeholder: 'oss-cn-hangzhou',
+                          ),
+                          const SizedBox(height: 12),
+                          _buildLabeledInput(
+                            palette: palette,
+                            label: 'Bucket 名称',
+                            controller: _ossBucketCtrl,
+                            placeholder: 'my-readerq-bucket',
+                          ),
+                        ],
+                      );
+                    }
+                    return Row(
+                      children: [
+                        Expanded(
+                          child: _buildLabeledInput(
+                            palette: palette,
+                            label: 'OSS Region (区域节点)',
+                            controller: _ossRegionCtrl,
+                            placeholder: 'oss-cn-hangzhou',
+                          ),
+                        ),
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: _buildLabeledInput(
+                            palette: palette,
+                            label: 'Bucket 名称',
+                            controller: _ossBucketCtrl,
+                            placeholder: 'my-readerq-bucket',
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+                const SizedBox(height: 12),
+                _buildLabeledInput(
+                  palette: palette,
+                  label: 'AccessKey ID',
+                  controller: _ossAkIdCtrl,
+                  placeholder: 'LTAI...',
+                ),
+                const SizedBox(height: 12),
+                _buildLabeledInput(
+                  palette: palette,
+                  label: 'AccessKey Secret',
+                  controller: _ossAkSecretCtrl,
+                  placeholder: '阿里云 RAM 子账号 Secret...',
+                  obscureText: _obscureOssSecret,
+                  onToggleObscure: () =>
+                      setState(() => _obscureOssSecret = !_obscureOssSecret),
+                ),
+                const SizedBox(height: 12),
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final twoCol = constraints.maxWidth >= 560;
+                    if (!twoCol) {
+                      return Column(
+                        children: [
+                          _buildLabeledInput(
+                            palette: palette,
+                            label: '自定义 CDN 域名（可选）',
+                            controller: _ossCustomDomainCtrl,
+                            placeholder: 'https://cdn.example.com',
+                          ),
+                          const SizedBox(height: 12),
+                          _buildLabeledInput(
+                            palette: palette,
+                            label: '对象路径前缀 (Path Prefix)',
+                            controller: _ossPathPrefixCtrl,
+                            placeholder: 'readerq',
+                          ),
+                        ],
+                      );
+                    }
+                    return Row(
+                      children: [
+                        Expanded(
+                          child: _buildLabeledInput(
+                            palette: palette,
+                            label: '自定义 CDN 域名（可选）',
+                            controller: _ossCustomDomainCtrl,
+                            placeholder: 'https://cdn.example.com',
+                          ),
+                        ),
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: _buildLabeledInput(
+                            palette: palette,
+                            label: '对象路径前缀 (Path Prefix)',
+                            controller: _ossPathPrefixCtrl,
+                            placeholder: 'readerq',
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+                const SizedBox(height: 18),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: ShadButton.outline(
+                    icon: const Icon(LucideIcons.save, size: 15),
+                    onPressed: () => _saveOssSettingsOnly(showToast: true),
+                    child: const Text('仅保存 OSS 参数至本地'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ===========================================================================
+  // Tab 3: 10万级存储与旧库迁移
+  // ===========================================================================
+  Widget _buildStorageAndMigrationTab(
+    ReaderPalette palette,
+    AppSettings settings,
+    AsyncValue<LibraryStats> statsAsync,
+  ) {
+    final stats = statsAsync.valueOrNull ?? const LibraryStats();
+    final coldMb = (stats.coldStorageBytes / (1024 * 1024)).toStringAsFixed(2);
+    final hasWorkspaceLegacyDb =
+        !kIsWeb && File(_workspaceLegacyDbPath).existsSync();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Live 100k+ Engine Stats Dashboard
+        ShadCard(
+          padding: const EdgeInsets.all(22),
+          title: Text(
+            'Rust SQLite WAL + Zstd 十万级存储引擎实时看板',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+              color: palette.textPrimary,
+            ),
+          ),
+          description: Text(
+            '热数据元数据索引与 Zstd 压缩正文冷存储物理分离，列表滑动恒定 120Hz 零卡顿。',
+            style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.only(top: 16),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final cards = [
+                  ('文档总数', '${stats.totalDocuments}', LucideIcons.fileText),
+                  ('高亮总数', '${stats.totalHighlights}', LucideIcons.highlighter),
+                  ('标签总数', '${stats.totalTags}', LucideIcons.tags),
+                  ('Zstd 冷存储体积', '$coldMb MB', LucideIcons.hardDrive),
+                  (
+                    '待重放离线队列',
+                    '${stats.pendingOutboxCount}',
+                    LucideIcons.cloudCog
+                  ),
+                ];
+                final cols = constraints.maxWidth >= 720
+                    ? 5
+                    : (constraints.maxWidth >= 460 ? 3 : 2);
+                const gap = 10.0;
+                final w = (constraints.maxWidth - gap * (cols - 1)) / cols;
+
+                return Wrap(
+                  spacing: gap,
+                  runSpacing: gap,
+                  children: cards.map((c) {
+                    return Container(
+                      width: w,
+                      padding: const EdgeInsets.all(13),
+                      decoration: BoxDecoration(
+                        color: palette.surfaceElevated.withValues(alpha: 0.65),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: palette.border),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(c.$3, size: 15, color: palette.accent),
+                          const SizedBox(height: 8),
+                          Text(
+                            c.$2,
+                            style: TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.w800,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures()
+                              ],
+                              color: palette.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            c.$1,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: palette.textMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }).toList(),
+                );
+              },
+            ),
+          ),
+        ),
+
+        const SizedBox(height: 16),
+
+        // Storage Quota & Sync Hygiene Switches
+        ShadCard(
+          padding: const EdgeInsets.all(22),
+          title: Text(
+            '缓存配额与纯净云端同步策略',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+              color: palette.textPrimary,
+            ),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.only(top: 14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      '移动端 Zstd 冷缓存 LRU 配额上限',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                    Text(
+                      '${settings.coldCacheQuotaMb} MB',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: palette.accent,
+                      ),
+                    ),
+                  ],
+                ),
+                Slider(
+                  value: settings.coldCacheQuotaMb
+                      .toDouble()
+                      .clamp(512.0, 8192.0),
+                  min: 512.0,
+                  max: 8192.0,
+                  divisions: 30,
+                  activeColor: palette.accent,
+                  onChanged: (v) {
+                    ref.read(settingsProvider.notifier).updateMap({
+                      'cold_cache_quota_mb': v.round().toString(),
+                    });
+                  },
+                ),
+                Divider(height: 24, color: palette.border),
+                ShadSwitch(
+                  value: settings.desktopMirrorAllBodies,
+                  onChanged: (val) {
+                    ref.read(settingsProvider.notifier).updateMap({
+                      'desktop_mirror_all_bodies': val.toString(),
+                    });
+                  },
+                  label: Text(
+                    '桌面端全量镜像离线正文 (Desktop Full Body Mirror)',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                  sublabel: Text(
+                    '开启后在 macOS / Windows 后台同步时自动拉取并 Zstd 压缩缓存全部文章 HTML 正文。',
+                    style: TextStyle(fontSize: 12, color: palette.textMuted),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                ShadSwitch(
+                  value: settings.autoAddReaderqTag,
+                  onChanged: (val) {
+                    ref.read(settingsProvider.notifier).updateMap({
+                      'auto_add_readerq_tag': val.toString(),
+                    });
+                  },
+                  label: Text(
+                    '新建划线自动注入 #readerq 标签（默认关闭以保持纯净云端标签）',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                  sublabel: Text(
+                    '保持关闭可确保同步回 Readwise 云端的标签 100% 纯净，绝不污染原有知识分类体系。',
+                    style: TextStyle(fontSize: 12, color: palette.textMuted),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+
+        const SizedBox(height: 16),
+
+        // One-Click Lossless Legacy SQLite Migration Card
+        ShadCard(
+          padding: const EdgeInsets.all(22),
+          title: Row(
+            children: [
+              Icon(LucideIcons.folderSync, size: 18, color: palette.accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '一键导入无损迁移旧版 SQLite 数据库',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: palette.textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          description: Text(
+            '兼容旧版桌面端 data/readerq.db 与 Android Room readerq_database：自动归并 V3 独立笔记行、清理无标题孤儿空文档、去重重复划线并压缩转入 Zstd 冷存储！',
+            style: TextStyle(
+                fontSize: 12.5, height: 1.5, color: palette.textSecondary),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.only(top: 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    ShadButton(
+                      enabled: !_isMigrating,
+                      icon: _isMigrating
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(LucideIcons.folderOpen, size: 15),
+                      onPressed: _pickAndMigrateLegacyDb,
+                      child: Text(
+                          _isMigrating ? '正在高速无损迁移...' : '选择旧版数据库文件导入'),
+                    ),
+                    if (hasWorkspaceLegacyDb)
+                      ShadButton.outline(
+                        enabled: !_isMigrating,
+                        icon: const Icon(LucideIcons.zap, size: 15),
+                        onPressed: () =>
+                            _runLegacyMigration(_workspaceLegacyDbPath),
+                        child: const Text('快捷导入工作区 data/readerq.db'),
+                      ),
+                  ],
+                ),
+
+                if (_migrationError != null) ...[
+                  const SizedBox(height: 14),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: palette.danger.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      _migrationError!,
+                      style: TextStyle(fontSize: 12.5, color: palette.danger),
+                    ),
+                  ),
+                ],
+
+                if (_migrationReport != null) ...[
+                  const SizedBox(height: 16),
+                  _buildMigrationReportCard(palette, _migrationReport!),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildMigrationReportCard(
+      ReaderPalette palette, _MigrationReportData rep) {
+    const emerald = Color(0xFF10B981);
+    final metrics = [
+      ('迁移文档数', rep.migratedDocuments),
+      ('迁移高亮数', rep.migratedHighlights),
+      ('迁移字幕数', rep.migratedSubtitles),
+      ('迁移 AI 博客数', rep.migratedBlogs),
+      ('自动归并 V3 笔记数', rep.mergedV3Notes),
+      ('清理孤儿空文档数', rep.cleanedOrphanDocs),
+      ('去重高亮数', rep.deduplicatedHighlights),
+    ];
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: emerald.withValues(alpha: palette.isDark ? 0.12 : 0.07),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: emerald.withValues(alpha: 0.5)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(LucideIcons.circleCheck, size: 16, color: emerald),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '无损迁移报告 (${rep.sourcePath})',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w800,
+                    color: palette.textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            children: metrics.map((m) {
+              return Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: palette.surface,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: palette.border),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '${m.$2}',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w800,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                    Text(
+                      m.$1,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }).toList(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ===========================================================================
+  // Tab 4: 外观排版与语音朗读
+  // ===========================================================================
+  Widget _buildAppearanceAndTtsTab(
+      ReaderPalette palette, AppSettings settings) {
+    final themes = [
+      (
+        id: 'light',
+        name: '明亮纯白',
+        sub: '清透日光纸张质感',
+        bg: const Color(0xFFFCFCFA),
+        fg: const Color(0xFF18181B),
+        accent: const Color(0xFF2563EB),
+      ),
+      (
+        id: 'dark',
+        name: '深邃暗黑',
+        sub: 'OLED 午夜沉浸高对比',
+        bg: const Color(0xFF0A0A0C),
+        fg: const Color(0xFFF4F4F6),
+        accent: const Color(0xFF6366F1),
+      ),
+      (
+        id: 'sepia',
+        name: '经典羊皮纸',
+        sub: '温润护眼古籍纸色',
+        bg: const Color(0xFFF6F1E7),
+        fg: const Color(0xFF2B231B),
+        accent: const Color(0xFF9A5B25),
+      ),
+      (
+        id: 'zen',
+        name: '禅意翡翠',
+        sub: '幽林松石静心圣殿',
+        bg: const Color(0xFF071310),
+        fg: const Color(0xFFECFDF5),
+        accent: const Color(0xFF10B981),
+      ),
+    ];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 4 Signature Theme Cards
+        ShadCard(
+          padding: const EdgeInsets.all(22),
+          title: Text(
+            '四套全场景阅读主题',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+              color: palette.textPrimary,
+            ),
+          ),
+          description: Text(
+            '完整定义语义色彩槽位，彻底杜绝深色反白与羊皮纸默认紫色残留。',
+            style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.only(top: 16),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final cols = constraints.maxWidth >= 700
+                    ? 4
+                    : (constraints.maxWidth >= 420 ? 2 : 1);
+                const gap = 12.0;
+                final cardW =
+                    (constraints.maxWidth - gap * (cols - 1)) / cols;
+
+                return Wrap(
+                  spacing: gap,
+                  runSpacing: gap,
+                  children: themes.map((t) {
+                    final selected = settings.theme == t.id;
+                    return SizedBox(
+                      width: cardW,
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(14),
+                        onTap: () =>
+                            ref.read(settingsProvider.notifier).setTheme(t.id),
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 180),
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            color: t.bg,
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: selected
+                                  ? t.accent
+                                  : palette.border,
+                              width: selected ? 2.2 : 1.0,
+                            ),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Container(
+                                    width: 24,
+                                    height: 24,
+                                    decoration: BoxDecoration(
+                                      color: t.accent,
+                                      shape: BoxShape.circle,
+                                    ),
+                                    child: selected
+                                        ? const Icon(
+                                            LucideIcons.check,
+                                            size: 14,
+                                            color: Colors.white,
+                                          )
+                                        : null,
+                                  ),
+                                  Text(
+                                    'Aa 禅',
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w700,
+                                      color: t.fg,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                t.name,
+                                style: TextStyle(
+                                  fontSize: 14.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: t.fg,
+                                ),
+                              ),
+                              const SizedBox(height: 3),
+                              Text(
+                                t.sub,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: t.fg.withValues(alpha: 0.72),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                );
+              },
+            ),
+          ),
+        ),
+
+        const SizedBox(height: 16),
+
+        // Typography & TTS Speed Sliders
+        ShadCard(
+          padding: const EdgeInsets.all(22),
+          title: Text(
+            '字体排版与后台听书语速',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+              color: palette.textPrimary,
+            ),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.only(top: 14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // Serif vs Sans toggle
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      '正文字体风格',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        _buildPresetPill(
+                          palette: palette,
+                          label: '经典衬线体 (Serif)',
+                          active: settings.fontFamily == 'serif',
+                          onTap: () => ref
+                              .read(settingsProvider.notifier)
+                              .updateMap({'font_family': 'serif'}),
+                        ),
+                        _buildPresetPill(
+                          palette: palette,
+                          label: '现代无衬线 (Sans)',
+                          active: settings.fontFamily == 'sans',
+                          onTap: () => ref
+                              .read(settingsProvider.notifier)
+                              .updateMap({'font_family': 'sans'}),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 18),
+
+                _buildSliderRow(
+                  palette: palette,
+                  label: '正文字号 (Font Size)',
+                  valueText: '${settings.fontSize.toStringAsFixed(1)} px',
+                  value: settings.fontSize.clamp(13.0, 26.0),
+                  min: 13.0,
+                  max: 26.0,
+                  divisions: 26,
+                  onChanged: (v) => ref
+                      .read(settingsProvider.notifier)
+                      .updateMap({'font_size': v.toStringAsFixed(1)}),
+                ),
+
+                _buildSliderRow(
+                  palette: palette,
+                  label: '段落行高 (Line Height)',
+                  valueText: settings.lineHeight.toStringAsFixed(2),
+                  value: settings.lineHeight.clamp(1.35, 2.25),
+                  min: 1.35,
+                  max: 2.25,
+                  divisions: 18,
+                  onChanged: (v) => ref
+                      .read(settingsProvider.notifier)
+                      .updateMap({'line_height': v.toStringAsFixed(2)}),
+                ),
+
+                _buildSliderRow(
+                  palette: palette,
+                  label: '阅读版心最大宽度 (Content Width)',
+                  valueText: '${settings.contentWidth.round()} px',
+                  value: settings.contentWidth.clamp(560.0, 1080.0),
+                  min: 560.0,
+                  max: 1080.0,
+                  divisions: 26,
+                  onChanged: (v) => ref
+                      .read(settingsProvider.notifier)
+                      .updateMap({'content_width': v.round().toString()}),
+                ),
+
+                _buildSliderRow(
+                  palette: palette,
+                  label: 'TTS 语音朗读倍速 (Audiobook Speed)',
+                  valueText: '${settings.ttsSpeed.toStringAsFixed(2)}x',
+                  value: settings.ttsSpeed.clamp(0.75, 2.0),
+                  min: 0.75,
+                  max: 2.0,
+                  divisions: 25,
+                  onChanged: (v) {
+                    ref
+                        .read(settingsProvider.notifier)
+                        .updateMap({'tts_speed': v.toStringAsFixed(2)});
+                    ref.read(ttsControllerProvider).setSpeed(v);
+                  },
+                ),
+
+                const SizedBox(height: 12),
+
+                // Live Typography Preview
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(18),
+                  decoration: BoxDecoration(
+                    color: palette.background,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: palette.border),
+                  ),
+                  child: Text(
+                    '排版实时预览：真正的深度阅读不是收集信息的仓鼠囤积，而是在静谧的专注中让思想与过往认知产生跨时空的化学反应。The art of reading is, in great part, that of acquiring a better understanding of life.',
+                    style: TextStyle(
+                      fontSize: settings.fontSize,
+                      height: settings.lineHeight,
+                      color: palette.textPrimary,
+                      fontFamily:
+                          settings.fontFamily == 'sans' ? null : 'Georgia',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildLabeledInput({
+    required ReaderPalette palette,
+    required String label,
+    required TextEditingController controller,
+    required String placeholder,
+    bool obscureText = false,
+    VoidCallback? onToggleObscure,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+            color: palette.textPrimary,
+          ),
+        ),
+        const SizedBox(height: 6),
+        ShadInput(
+          controller: controller,
+          obscureText: obscureText,
+          placeholder: Text(placeholder),
+          suffix: onToggleObscure == null
+              ? null
+              : GestureDetector(
+                  onTap: onToggleObscure,
+                  child: Padding(
+                    padding: const EdgeInsets.only(left: 6),
+                    child: Icon(
+                      obscureText ? LucideIcons.eye : LucideIcons.eyeOff,
+                      size: 16,
+                      color: palette.textMuted,
+                    ),
+                  ),
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPresetPill({
+    required ReaderPalette palette,
+    required String label,
+    required bool active,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(999),
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+        decoration: BoxDecoration(
+          color: active ? palette.accentSoft : palette.surfaceElevated,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: active ? palette.accent : palette.border),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+            color: active ? palette.accent : palette.textSecondary,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSliderRow({
+    required ReaderPalette palette,
+    required String label,
+    required String valueText,
+    required double value,
+    required double min,
+    required double max,
+    required int divisions,
+    required ValueChanged<double> onChanged,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Column(
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: palette.textPrimary,
+                ),
+              ),
+              Text(
+                valueText,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  fontWeight: FontWeight.w700,
+                  color: palette.accent,
+                ),
+              ),
+            ],
+          ),
+          Slider(
+            value: value,
+            min: min,
+            max: max,
+            divisions: divisions,
+            activeColor: palette.accent,
+            onChanged: onChanged,
+          ),
+        ],
+      ),
+    );
+  }
+}

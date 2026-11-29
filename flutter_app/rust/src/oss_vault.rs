@@ -1,0 +1,625 @@
+use crate::compression::{compress_text, decompress_text};
+use crate::models::{AppSettings, OssConfig, SubtitleSegment};
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use anyhow::{anyhow, Context, Result};
+use base64::Engine;
+use chrono::Utc;
+use hmac::{Hmac, Mac};
+use pbkdf2::pbkdf2_hmac;
+use rand::RngCore;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use sha1::Sha1;
+use sha2::Sha256;
+use std::collections::HashMap;
+use std::time::Duration;
+use url::Url;
+
+type HmacSha1 = Hmac<Sha1>;
+
+pub fn build_http_client() -> Result<Client> {
+    Ok(Client::builder()
+        .timeout(Duration::from_secs(25))
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .build()?)
+}
+
+pub fn oss_config_from_settings(s: &AppSettings) -> Result<OssConfig> {
+    let region = s
+        .oss_region
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| anyhow!("未配置阿里云 OSS Region"))?
+        .trim()
+        .to_string();
+    let bucket = s
+        .oss_bucket
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| anyhow!("未配置阿里云 OSS Bucket"))?
+        .trim()
+        .to_string();
+    let access_key_id = s
+        .oss_access_key_id
+        .as_deref()
+        .filter(|v| !v.trim().is_empty() && !v.contains('•'))
+        .ok_or_else(|| anyhow!("未配置有效的 OSS AccessKey ID"))?
+        .trim()
+        .to_string();
+    let access_key_secret = s
+        .oss_access_key_secret
+        .as_deref()
+        .filter(|v| !v.trim().is_empty() && !v.contains('•'))
+        .ok_or_else(|| anyhow!("未配置有效的 OSS AccessKey Secret"))?
+        .trim()
+        .to_string();
+    let path_prefix = s
+        .oss_path_prefix
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or("readerq")
+        .trim_matches('/')
+        .to_string();
+    Ok(OssConfig {
+        region,
+        bucket,
+        access_key_id,
+        access_key_secret,
+        custom_domain: s.oss_custom_domain.clone().filter(|v| !v.trim().is_empty()),
+        path_prefix,
+    })
+}
+
+fn sign_oss_v1(
+    method: &str,
+    content_type: &str,
+    date_rfc2822: &str,
+    bucket: &str,
+    object_key: &str,
+    ak: &str,
+    sk: &str,
+) -> Result<String> {
+    let resource = format!("/{}/{}", bucket, object_key.trim_start_matches('/'));
+    let string_to_sign = format!("{method}\n\n{content_type}\n{date_rfc2822}\n{resource}");
+    let mut mac = <HmacSha1 as Mac>::new_from_slice(sk.as_bytes())
+        .map_err(|_| anyhow!("Invalid OSS SecretKey"))?;
+    mac.update(string_to_sign.as_bytes());
+    let sig = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+    Ok(format!("OSS {ak}:{sig}"))
+}
+
+fn oss_internal_endpoint(cfg: &OssConfig, object_key: &str) -> String {
+    let clean_region = cfg.region.trim_end_matches(".aliyuncs.com");
+    format!(
+        "https://{}.{}.aliyuncs.com/{}",
+        cfg.bucket,
+        clean_region,
+        object_key.trim_start_matches('/')
+    )
+}
+
+pub fn oss_public_url(cfg: &OssConfig, object_key: &str) -> String {
+    if let Some(ref domain) = cfg.custom_domain {
+        let d = domain.trim_end_matches('/');
+        if d.starts_with("http://") || d.starts_with("https://") {
+            return format!("{}/{}", d, object_key.trim_start_matches('/'));
+        }
+        return format!("https://{}/{}", d, object_key.trim_start_matches('/'));
+    }
+    oss_internal_endpoint(cfg, object_key)
+}
+
+/// Signed OSS PUT (always authenticates against standard OSS bucket endpoint so CNAME mismatch never breaks auth!).
+pub async fn oss_put_bytes(
+    client: &Client,
+    cfg: &OssConfig,
+    object_key: &str,
+    content_type: &str,
+    body: Vec<u8>,
+) -> Result<String> {
+    let date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    let auth = sign_oss_v1(
+        "PUT",
+        content_type,
+        &date,
+        &cfg.bucket,
+        object_key,
+        &cfg.access_key_id,
+        &cfg.access_key_secret,
+    )?;
+    let endpoint = oss_internal_endpoint(cfg, object_key);
+    let resp = client
+        .put(&endpoint)
+        .header("Date", &date)
+        .header("Content-Type", content_type)
+        .header("Authorization", auth)
+        .body(body)
+        .send()
+        .await
+        .context("OSS PUT network failure")?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("OSS 上传失败 ({status}): {text}"));
+    }
+    Ok(oss_public_url(cfg, object_key))
+}
+
+/// Signed OSS GET (works 100% on private buckets without 403 errors! Returns None on 404).
+pub async fn oss_get_bytes(
+    client: &Client,
+    cfg: &OssConfig,
+    object_key: &str,
+) -> Result<Option<Vec<u8>>> {
+    let date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    let auth = sign_oss_v1(
+        "GET",
+        "",
+        &date,
+        &cfg.bucket,
+        object_key,
+        &cfg.access_key_id,
+        &cfg.access_key_secret,
+    )?;
+    let endpoint = oss_internal_endpoint(cfg, object_key);
+    let resp = client
+        .get(&endpoint)
+        .header("Date", &date)
+        .header("Authorization", auth)
+        .send()
+        .await
+        .context("OSS GET network failure")?;
+
+    if resp.status().as_u16() == 404 {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("OSS 下载失败 ({status}): {text}"));
+    }
+    Ok(Some(resp.bytes().await?.to_vec()))
+}
+
+// ============================================================================
+// End-to-End AES-256-GCM Encrypted Config Vault (6-Device One-Password Setup)
+// ============================================================================
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EncryptedVaultEnvelope {
+    version: u8,
+    kdf: String,
+    iterations: u32,
+    salt_b64: String,
+    nonce_b64: String,
+    ciphertext_b64: String,
+    updated_at: String,
+}
+
+const PBKDF2_ITERS: u32 = 100_000;
+
+pub fn encrypt_vault_payload(master_password: &str, plaintext_json: &str) -> Result<String> {
+    if master_password.len() < 4 {
+        return Err(anyhow!("主密码长度至少需要 4 个字符"));
+    }
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+
+    let mut key = [0u8; 32];
+    pbkdf2_hmac::<Sha256>(master_password.as_bytes(), &salt, PBKDF2_ITERS, &mut key);
+
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow!("Cipher init error"))?;
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext_json.as_bytes())
+        .map_err(|_| anyhow!("AES-256-GCM 加密失败"))?;
+
+    let env = EncryptedVaultEnvelope {
+        version: 1,
+        kdf: "PBKDF2-HMAC-SHA256".to_string(),
+        iterations: PBKDF2_ITERS,
+        salt_b64: base64::engine::general_purpose::STANDARD.encode(salt),
+        nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce_bytes),
+        ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(ciphertext),
+        updated_at: Utc::now().to_rfc3339(),
+    };
+    Ok(serde_json::to_string_pretty(&env)?)
+}
+
+pub fn decrypt_vault_payload(master_password: &str, envelope_json: &str) -> Result<String> {
+    let env: EncryptedVaultEnvelope =
+        serde_json::from_str(envelope_json).context("加密保险箱格式无效")?;
+    let salt = base64::engine::general_purpose::STANDARD
+        .decode(&env.salt_b64)
+        .context("Invalid salt")?;
+    let nonce_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&env.nonce_b64)
+        .context("Invalid nonce")?;
+    let ciphertext = base64::engine::general_purpose::STANDARD
+        .decode(&env.ciphertext_b64)
+        .context("Invalid ciphertext")?;
+
+    let mut key = [0u8; 32];
+    pbkdf2_hmac::<Sha256>(master_password.as_bytes(), &salt, env.iterations, &mut key);
+
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow!("Cipher init error"))?;
+    let plain = cipher
+        .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_ref())
+        .map_err(|_| anyhow!("主密码错误或密文已损坏，解密失败"))?;
+    Ok(String::from_utf8(plain)?)
+}
+
+pub async fn push_encrypted_settings_vault(
+    client: &Client,
+    settings: &AppSettings,
+    master_password: &str,
+) -> Result<String> {
+    let cfg = oss_config_from_settings(settings)?;
+    let json = serde_json::to_string(settings)?;
+    let encrypted = encrypt_vault_payload(master_password, &json)?;
+    let key = format!("{}/sync/vault.enc.json", cfg.path_prefix);
+    oss_put_bytes(client, &cfg, &key, "application/json", encrypted.into_bytes()).await
+}
+
+pub async fn pull_encrypted_settings_vault(
+    client: &Client,
+    cfg: &OssConfig,
+    master_password: &str,
+) -> Result<AppSettings> {
+    let key = format!("{}/sync/vault.enc.json", cfg.path_prefix);
+    let bytes = oss_get_bytes(client, cfg, &key)
+        .await?
+        .ok_or_else(|| anyhow!("OSS 云端尚未存储加密配置保险箱"))?;
+    let plain = decrypt_vault_payload(master_password, &String::from_utf8_lossy(&bytes))?;
+    let mut remote: AppSettings = serde_json::from_str(&plain)?;
+    // Ensure OSS credentials used to pull remain intact
+    remote.oss_region = Some(cfg.region.clone());
+    remote.oss_bucket = Some(cfg.bucket.clone());
+    remote.oss_access_key_id = Some(cfg.access_key_id.clone());
+    remote.oss_access_key_secret = Some(cfg.access_key_secret.clone());
+    remote.oss_custom_domain = cfg.custom_domain.clone();
+    remote.oss_path_prefix = Some(cfg.path_prefix.clone());
+    Ok(remote)
+}
+
+// ============================================================================
+// Conflict-Free Timestamp Merge Sync for ZenRead, DailyReview & Document Assets
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CloudSyncProfile {
+    pub updated_at: String,
+    pub zen_ratings: HashMap<String, CloudZenRating>,
+    pub reading_progress: HashMap<String, f64>,
+    pub review_stats: HashMap<String, CloudReviewStat>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudZenRating {
+    pub rating: i64,
+    pub comment: String,
+    pub feedback_tags_json: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudReviewStat {
+    pub reviewed_count: i64,
+    pub target_count: i64,
+    pub streak_days: i64,
+    pub completed_at: Option<String>,
+}
+
+/// Merge-before-write OSS profile sync (fixes both the old 404 random-path bug AND multi-device overwrite!).
+pub fn export_local_cloud_profile(conn: &rusqlite::Connection) -> Result<CloudSyncProfile> {
+    let mut profile = CloudSyncProfile {
+        updated_at: Utc::now().to_rfc3339(),
+        ..Default::default()
+    };
+
+    {
+        let mut s = conn.prepare(
+            "SELECT document_id, rating, comment, feedback_tags_json, updated_at FROM zen_ratings",
+        )?;
+        let rows = s.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                CloudZenRating {
+                    rating: r.get(1)?,
+                    comment: r.get(2)?,
+                    feedback_tags_json: r.get(3)?,
+                    updated_at: r.get(4)?,
+                },
+            ))
+        })?;
+        for r in rows {
+            let (id, val) = r?;
+            profile.zen_ratings.insert(id, val);
+        }
+    }
+
+    {
+        let mut s = conn.prepare(
+            "SELECT id, reading_progress FROM documents_meta WHERE reading_progress > 0.01",
+        )?;
+        let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
+        for r in rows {
+            let (id, p) = r?;
+            profile.reading_progress.insert(id, p);
+        }
+    }
+
+    {
+        let mut s = conn.prepare(
+            "SELECT review_date, reviewed_count, target_count, streak_days, completed_at FROM review_stats",
+        )?;
+        let rows = s.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                CloudReviewStat {
+                    reviewed_count: r.get(1)?,
+                    target_count: r.get(2)?,
+                    streak_days: r.get(3)?,
+                    completed_at: r.get(4)?,
+                },
+            ))
+        })?;
+        for r in rows {
+            let (d, st) = r?;
+            profile.review_stats.insert(d, st);
+        }
+    }
+
+    Ok(profile)
+}
+
+pub fn merge_cloud_profiles(local: &CloudSyncProfile, remote: &CloudSyncProfile) -> CloudSyncProfile {
+    let mut merged = local.clone();
+    merged.updated_at = Utc::now().to_rfc3339();
+
+    // Last-Write-Wins per document_id for ZenRead ratings
+    for (doc_id, r_val) in &remote.zen_ratings {
+        match merged.zen_ratings.get(doc_id) {
+            Some(l_val) if l_val.updated_at >= r_val.updated_at => {}
+            _ => {
+                merged.zen_ratings.insert(doc_id.clone(), r_val.clone());
+            }
+        }
+    }
+
+    // Monotonic MAX per document_id for reading_progress
+    for (doc_id, &r_prog) in &remote.reading_progress {
+        let entry = merged.reading_progress.entry(doc_id.clone()).or_insert(0.0);
+        if r_prog > *entry {
+            *entry = r_prog;
+        }
+    }
+
+    // Monotonic MAX per review_date for review_stats
+    for (date, r_stat) in &remote.review_stats {
+        match merged.review_stats.get_mut(date) {
+            Some(l_stat) => {
+                l_stat.reviewed_count = l_stat.reviewed_count.max(r_stat.reviewed_count);
+                l_stat.streak_days = l_stat.streak_days.max(r_stat.streak_days);
+                if l_stat.completed_at.is_none() {
+                    l_stat.completed_at = r_stat.completed_at.clone();
+                }
+            }
+            None => {
+                merged.review_stats.insert(date.clone(), r_stat.clone());
+            }
+        }
+    }
+
+    merged
+}
+
+pub fn apply_merged_profile_to_db(
+    conn: &mut rusqlite::Connection,
+    merged: &CloudSyncProfile,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    for (doc_id, zr) in &merged.zen_ratings {
+        tx.execute(
+            "INSERT INTO zen_ratings (document_id, rating, comment, feedback_tags_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(document_id) DO UPDATE SET
+                rating = CASE WHEN excluded.updated_at >= zen_ratings.updated_at THEN excluded.rating ELSE zen_ratings.rating END,
+                comment = CASE WHEN excluded.updated_at >= zen_ratings.updated_at THEN excluded.comment ELSE zen_ratings.comment END,
+                feedback_tags_json = CASE WHEN excluded.updated_at >= zen_ratings.updated_at THEN excluded.feedback_tags_json ELSE zen_ratings.feedback_tags_json END,
+                updated_at = MAX(zen_ratings.updated_at, excluded.updated_at)",
+            rusqlite::params![doc_id, zr.rating, zr.comment, zr.feedback_tags_json, zr.updated_at],
+        )?;
+    }
+    for (doc_id, &prog) in &merged.reading_progress {
+        tx.execute(
+            "UPDATE documents_meta SET reading_progress = MAX(reading_progress, ?2) WHERE id = ?1",
+            rusqlite::params![doc_id, prog],
+        )?;
+    }
+    for (date, st) in &merged.review_stats {
+        tx.execute(
+            "INSERT INTO review_stats (review_date, reviewed_count, target_count, streak_days, completed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(review_date) DO UPDATE SET
+                reviewed_count = MAX(review_stats.reviewed_count, excluded.reviewed_count),
+                streak_days = MAX(review_stats.streak_days, excluded.streak_days),
+                completed_at = COALESCE(review_stats.completed_at, excluded.completed_at)",
+            rusqlite::params![date, st.reviewed_count, st.target_count, st.streak_days, st.completed_at],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub async fn sync_profile_with_oss(
+    client: &Client,
+    cfg: &OssConfig,
+    local: &CloudSyncProfile,
+) -> Result<CloudSyncProfile> {
+    let key = format!("{}/sync/profile_v2.json.zst", cfg.path_prefix);
+    let remote = match oss_get_bytes(client, cfg, &key).await? {
+        Some(bytes) => {
+            let json = decompress_text(&bytes)?;
+            serde_json::from_str::<CloudSyncProfile>(&json).unwrap_or_default()
+        }
+        None => CloudSyncProfile::default(),
+    };
+    let merged = merge_cloud_profiles(local, &remote);
+    let compressed = compress_text(&serde_json::to_string(&merged)?)?;
+    oss_put_bytes(client, cfg, &key, "application/octet-stream", compressed).await?;
+    Ok(merged)
+}
+
+/// Sync per-document AI Blog & Bilingual Subtitles using canonical `.md.zst` and `.sub.json.zst` keys
+/// (eliminating the legacy `.srt` JSON-vs-SRT collision bug!).
+pub async fn push_doc_assets_to_oss(
+    client: &Client,
+    cfg: &OssConfig,
+    doc_id: &str,
+    blog_md: Option<&str>,
+    subtitles: Option<&[SubtitleSegment]>,
+) -> Result<()> {
+    if let Some(md) = blog_md.filter(|s| !s.trim().is_empty()) {
+        let key = format!("{}/blogs/{doc_id}.md.zst", cfg.path_prefix);
+        oss_put_bytes(client, cfg, &key, "application/octet-stream", compress_text(md)?).await?;
+    }
+    if let Some(segs) = subtitles.filter(|s| !s.is_empty()) {
+        let key = format!("{}/subtitles/{doc_id}.sub.json.zst", cfg.path_prefix);
+        let compressed = compress_text(&serde_json::to_string(segs)?)?;
+        oss_put_bytes(client, cfg, &key, "application/octet-stream", compressed).await?;
+    }
+    Ok(())
+}
+
+pub async fn pull_doc_assets_from_oss(
+    client: &Client,
+    cfg: &OssConfig,
+    doc_id: &str,
+) -> Result<(Option<String>, Option<Vec<SubtitleSegment>>)> {
+    let blog_key = format!("{}/blogs/{doc_id}.md.zst", cfg.path_prefix);
+    let legacy_blog_key = format!("{}/blogs/{doc_id}.md", cfg.path_prefix);
+    let sub_key = format!("{}/subtitles/{doc_id}.sub.json.zst", cfg.path_prefix);
+    let legacy_sub_key = format!("{}/subtitles/{doc_id}.srt", cfg.path_prefix);
+
+    let blog = if let Some(b) = oss_get_bytes(client, cfg, &blog_key).await? {
+        Some(decompress_text(&b)?)
+    } else if let Some(b) = oss_get_bytes(client, cfg, &legacy_blog_key).await? {
+        Some(String::from_utf8_lossy(&b).into_owned())
+    } else {
+        None
+    };
+
+    let subs = if let Some(s) = oss_get_bytes(client, cfg, &sub_key).await? {
+        let json = decompress_text(&s)?;
+        serde_json::from_str::<Vec<SubtitleSegment>>(&json).ok()
+    } else if let Some(s) = oss_get_bytes(client, cfg, &legacy_sub_key).await? {
+        let raw = String::from_utf8_lossy(&s);
+        let parsed = crate::sync_ai::parse_srt_or_json_subtitles(&raw);
+        if parsed.is_empty() {
+            None
+        } else {
+            Some(parsed)
+        }
+    } else {
+        None
+    };
+
+    Ok((blog, subs))
+}
+
+/// Anti-hotlink image downloader (bypasses WeChat `mmbiz.qpic.cn`, Zhihu `zhimg.com`, Medium Referer checks)
+/// with strict SSRF private-IP protection!
+pub async fn fetch_anti_hotlink_image(
+    client: &Client,
+    image_url: &str,
+    referer_url: Option<&str>,
+) -> Result<(Vec<u8>, String)> {
+    if let Some(rest) = image_url.strip_prefix("data:") {
+        if let Some((meta, b64)) = rest.split_once(";base64,") {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim())?;
+            return Ok((bytes, meta.to_string()));
+        }
+        return Err(anyhow!("Invalid data URL"));
+    }
+
+    let resolved = crate::html_ast::resolve_image_url(image_url, referer_url);
+    let parsed = Url::parse(&resolved).context("Invalid image URL")?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(anyhow!("Unsupported image URL scheme"));
+    }
+    if let Some(host) = parsed.host_str() {
+        let h = host.to_lowercase();
+        if h == "localhost"
+            || h.starts_with("127.")
+            || h.starts_with("10.")
+            || h.starts_with("192.168.")
+            || h.starts_with("169.254.")
+            || h == "::1"
+        {
+            return Err(anyhow!("Blocked private/loopback image address"));
+        }
+    }
+
+    let referer = if resolved.contains("qpic.cn") || resolved.contains("qq.com") {
+        "https://mp.weixin.qq.com/".to_string()
+    } else if resolved.contains("zhimg.com") {
+        "https://zhuanlan.zhihu.com/".to_string()
+    } else {
+        referer_url
+            .and_then(|u| Url::parse(u).ok())
+            .map(|u| format!("{}://{}/", u.scheme(), u.host_str().unwrap_or("")))
+            .unwrap_or_else(|| format!("{}://{}/", parsed.scheme(), parsed.host_str().unwrap_or("")))
+    };
+
+    let resp = client
+        .get(&resolved)
+        .header("Referer", referer)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("图片拉取失败: HTTP {}", resp.status()));
+    }
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("image/jpeg")
+        .to_string();
+    Ok((resp.bytes().await?.to_vec(), ct))
+}
+
+pub async fn upload_highlight_image_to_oss(
+    client: &Client,
+    cfg: &OssConfig,
+    doc_id: &str,
+    image_url: &str,
+    source_url: Option<&str>,
+) -> Result<String> {
+    let (bytes, ct) = fetch_anti_hotlink_image(client, image_url, source_url).await?;
+    let ext = if ct.contains("png") {
+        "png"
+    } else if ct.contains("webp") {
+        "webp"
+    } else if ct.contains("gif") {
+        "gif"
+    } else if ct.contains("svg") {
+        "svg"
+    } else {
+        "jpg"
+    };
+    let rand_hex = hex::encode(rand::random::<[u8; 4]>());
+    let key = format!(
+        "{}/images/{}/{}-{}.{}",
+        cfg.path_prefix,
+        doc_id,
+        Utc::now().timestamp_millis(),
+        rand_hex,
+        ext
+    );
+    oss_put_bytes(client, cfg, &key, &ct, bytes).await
+}

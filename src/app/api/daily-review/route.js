@@ -16,11 +16,12 @@ export async function GET() {
     try {
       const client = getServerReadwiseClient();
       const readwiseData = await client.getDailyReview();
+      const items = readwiseData?.highlights || readwiseData?.review_items || readwiseData?.results;
 
-      if (readwiseData && (readwiseData.review_items || readwiseData.results)) {
-        const items = readwiseData.review_items || readwiseData.results || [];
+      if (Array.isArray(items) && items.length > 0) {
         highlights = items.map(item => {
           const hl = item.highlight || item;
+          const rawTags = hl.tags || item.tags;
           return {
             id: String(hl.id || item.id),
             text: hl.text || '',
@@ -28,10 +29,12 @@ export async function GET() {
             color: hl.color || 'yellow',
             title: item.title || item.book_title || hl.title || 'Readwise Review',
             author: item.author || item.book_author || hl.author || '',
-            source_url: item.source_url || hl.source_url || '',
-            image_url: item.image_url || item.cover_image_url || '',
-            category: item.category || 'article',
-            tags: item.tags ? (Array.isArray(item.tags) ? item.tags.map(t => t.name || t) : Object.keys(item.tags)) : [],
+            source_url: item.source_url || item.url || hl.source_url || hl.url || '',
+            image_url: item.image_url || item.cover_image_url || hl.image_url || '',
+            category: item.category || item.source_type || 'article',
+            tags: rawTags
+              ? (Array.isArray(rawTags) ? rawTags.map(t => t?.name || t).filter(Boolean) : Object.keys(rawTags))
+              : [],
           };
         });
       }
@@ -77,36 +80,15 @@ export async function POST(request) {
 
     const todayDate = reviewDate || new Date().toISOString().split('T')[0];
     const act = action || 'reviewed';
+    const normalizedHighlightId = String(highlightId).trim();
 
     // 1. 记录到本地数据库并更新打卡与 Streak
-    const statResult = recordReviewAction(todayDate, highlightId, act, targetCount);
-
-    // 2. 尝试将回顾结果异步发给 Readwise 官方 API
-    let syncedToReadwise = false;
-    try {
-      const client = getServerReadwiseClient();
-      let readwiseAction = 'keep';
-      if (act === 'favorite') readwiseAction = 'favorite';
-      if (act === 'discard') readwiseAction = 'discard';
-
-      await client.submitReviewAction({
-        highlight_id: parseInt(highlightId, 10) || highlightId,
-        action: readwiseAction,
-      });
-      syncedToReadwise = true;
-
-      // 3. 如果今日回顾已全部完成，向 Readwise 官方服务器发送 Complete 打卡标记！
-      if (statResult.isCompleted || statResult.reviewedCount >= (targetCount || 15)) {
-        await client.markDailyReviewComplete();
-        console.log('[DailyReview Sync] 成功向 Readwise 官方 API 成功标记今日 Daily Review 已全部打卡完成！');
-      }
-    } catch (syncErr) {
-      console.warn('[DailyReview Sync] 发送 Readwise 官方 Action / Complete 失败 (本地已记录):', syncErr.message);
-    }
+    // （注：Readwise 公开 API v2 仅提供只读 GET /api/v2/review/，不存在 /review/action/ 与 /review/complete/ 写端点，故不发起无效 404 请求）
+    const statResult = recordReviewAction(todayDate, normalizedHighlightId, act, targetCount);
 
     return NextResponse.json({
       success: true,
-      syncedToReadwise,
+      syncedToReadwise: false,
       statResult,
     });
   } catch (error) {

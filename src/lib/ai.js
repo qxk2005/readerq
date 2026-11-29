@@ -164,6 +164,77 @@ export async function simplifyText(text) {
   return extractAIResponse(response.choices[0]) || '无法简化';
 }
 
+const SPECIAL_TOKEN_PATTERN = /<\|?\s*(?:begin_of_sentence|end_of_sentence|begin_of_text|end_of_text|im_start|im_end|endoftext|fim_prefix|fim_suffix|fim_middle)\s*\|?>/gi;
+
+/**
+ * 剥离推理模型输出的 <think>...</think> 思考块
+ */
+export function stripThinkBlocks(text) {
+  if (!text || typeof text !== 'string') return '';
+  return text
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
+    .replace(SPECIAL_TOKEN_PATTERN, '')
+    .trim();
+}
+
+/**
+ * 跨流式 chunk 实时剥离 <think>...</think> 思考块与内部 Special Tokens
+ */
+export async function* stripThinkFromStream(rawStream) {
+  let inThink = false;
+  let buffer = '';
+  const OPEN_TAG = '<think>';
+  const CLOSE_TAG = '</think>';
+
+  for await (const rawChunk of rawStream) {
+    if (!rawChunk) continue;
+    buffer += rawChunk.replace(SPECIAL_TOKEN_PATTERN, '');
+
+    while (buffer.length > 0) {
+      if (inThink) {
+        const closeIdx = buffer.toLowerCase().indexOf(CLOSE_TAG);
+        if (closeIdx !== -1) {
+          buffer = buffer.slice(closeIdx + CLOSE_TAG.length).replace(/^\s*\n/, '');
+          inThink = false;
+        } else {
+          const keepLen = Math.min(buffer.length, CLOSE_TAG.length - 1);
+          buffer = buffer.slice(buffer.length - keepLen);
+          break;
+        }
+      } else {
+        const openIdx = buffer.toLowerCase().indexOf(OPEN_TAG);
+        if (openIdx !== -1) {
+          if (openIdx > 0) {
+            yield buffer.slice(0, openIdx);
+          }
+          buffer = buffer.slice(openIdx + OPEN_TAG.length);
+          inThink = true;
+        } else {
+          let partialLen = 0;
+          const lowerBuf = buffer.toLowerCase();
+          for (let len = Math.min(OPEN_TAG.length - 1, lowerBuf.length); len >= 1; len--) {
+            if (OPEN_TAG.startsWith(lowerBuf.slice(-len))) {
+              partialLen = len;
+              break;
+            }
+          }
+          const emitLen = buffer.length - partialLen;
+          if (emitLen > 0) {
+            yield buffer.slice(0, emitLen);
+            buffer = buffer.slice(emitLen);
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  if (!inThink && buffer.length > 0) {
+    yield buffer;
+  }
+}
+
 /**
  * AI 对话 (流式响应)
  */
@@ -186,12 +257,16 @@ export async function* chatStream(messages, documentContext) {
     stream: true,
   });
 
-  for await (const chunk of stream) {
-    const content = chunk.choices[0]?.delta?.content;
-    if (content) {
-      yield content;
+  async function* rawDeltas() {
+    for await (const chunk of stream) {
+      const content = chunk.choices[0]?.delta?.content;
+      if (content) {
+        yield content;
+      }
     }
   }
+
+  yield* stripThinkFromStream(rawDeltas());
 }
 
 /**
@@ -287,30 +362,28 @@ export async function* convertToBlogStream(contentText, title, customPrompt, isV
     stream: true,
   });
 
-  // 实时过滤 Special Tokens 的正则
-  const specialTokenPattern = /<\|?\s*(?:begin_of_sentence|end_of_sentence|begin_of_text|end_of_text|im_start|im_end|endoftext|fim_prefix|fim_suffix|fim_middle)\s*\|?>/gi;
-
-  for await (const chunk of stream) {
-    let content = chunk.choices[0]?.delta?.content;
-    if (content) {
-      content = content.replace(specialTokenPattern, '');
+  async function* rawBlogDeltas() {
+    for await (const chunk of stream) {
+      const content = chunk.choices[0]?.delta?.content;
       if (content) {
         yield content;
       }
     }
   }
+
+  yield* stripThinkFromStream(rawBlogDeltas());
 }
 
 /**
  * 安全提取 AI 响应正文
- * 仅提取 message.content，绝不回退到 reasoning_content（推理链含 Special Tokens 和乱码）
+ * 仅提取 message.content 并剥离 <think> 推理块，绝不回退到 reasoning_content
  */
 function extractAIResponse(choice) {
   if (!choice || !choice.message) return '';
   
-  const content = choice.message.content;
-  if (content && content.trim()) {
-    return content.trim();
+  const content = stripThinkBlocks(choice.message.content);
+  if (content) {
+    return content;
   }
   
   // 如果 content 为空（模型被截断），返回空字符串

@@ -1,0 +1,118 @@
+import 'dart:io';
+import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:readerq/main.dart';
+import 'package:readerq/models/reader_models.dart';
+import 'package:readerq/state/app_providers.dart';
+import 'package:readerq/theme/reader_theme.dart';
+import 'package:readerq/ui/common/native_latex_math.dart';
+import 'package:readerq_ffi/readerq_ffi.dart';
+
+void main() {
+  test('All 4 ReaderQ palettes maintain high contrast (no white-on-white)', () {
+    for (final id in ['light', 'dark', 'sepia', 'zen']) {
+      final p = ReaderPalette.of(id);
+      expect(p.accent, isNot(equals(p.onAccent)));
+      expect(p.background, isNot(equals(p.textPrimary)));
+    }
+  });
+
+  test('Rust FFI Core initializes SQLite WAL + FTS5 and executes queries',
+      () async {
+    final tmpDir = await Directory.systemTemp.createTemp('readerq_ffi_test');
+    final dbPath = '${tmpDir.path}/ffi_test.db';
+    final initInfo = await ReaderQCoreBridge.instance.init(dbPath);
+    expect(initInfo['db_path'], equals(dbPath));
+
+    final statsRaw = await ReaderQCoreBridge.instance.call('get_library_stats')
+        as Map<String, dynamic>;
+    final stats = LibraryStats.fromJson(statsRaw);
+    expect(stats.totalDocuments, equals(0));
+  });
+
+  testWidgets(
+      'AdaptiveWorkspaceShell & NativeLatexMath render across Phone, Foldable Hinge, and Desktop/iPad',
+      (WidgetTester tester) async {
+    List< Override > buildTestOverrides() => [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith((ref) async => const LibraryStats(
+                totalDocuments: 108420,
+                totalHighlights: 112650,
+                totalTags: 1226,
+              )),
+          tagStatsProvider.overrideWith((ref) async => const [
+                TagStat(
+                  key: 'ai',
+                  name: 'AI',
+                  documentCount: 420,
+                  highlightCount: 980,
+                  totalCount: 1400,
+                ),
+              ]),
+        ];
+
+    // 1. Compact Phone (iPhone / OPPO ColorOS 390x844) -> 5-tab capsule bottom bar
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: buildTestOverrides(),
+        child: const MediaQuery(
+          data: MediaQueryData(size: Size(390, 844)),
+          child: ReaderQApp(),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('首页'), findsWidgets);
+    expect(find.text('文库'), findsWidgets);
+    expect(find.text('禅读'), findsWidgets);
+
+    // 2. Foldable Dual-Screen Hinge (Surface Duo / Find N 840x900 with center hinge)
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: buildTestOverrides(),
+        child: const MediaQuery(
+          data: MediaQueryData(
+            size: Size(840, 900),
+            displayFeatures: [
+              DisplayFeature(
+                bounds: Rect.fromLTWH(414, 0, 12, 900),
+                type: DisplayFeatureType.hinge,
+                state: DisplayFeatureState.postureFlat,
+              ),
+            ],
+          ),
+          child: ReaderQApp(),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('Q'), findsOneWidget);
+
+    // 3. Wide Desktop / iPad Pro (1360x900) + NativeLatexMath formula rendering
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: buildTestOverrides(),
+        child: MediaQuery(
+          data: const MediaQueryData(size: Size(1360, 900)),
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            child: Column(
+              children: [
+                Expanded(child: const ReaderQApp()),
+                Math.tex(r'\frac{\alpha + \beta}{\sqrt{x^2 + 1}} = \sum_{i=1}^{n} w_i'),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('Q'), findsOneWidget);
+    expect(find.text('∑'), findsOneWidget);
+  });
+}

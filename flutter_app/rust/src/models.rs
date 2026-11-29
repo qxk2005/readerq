@@ -1,0 +1,278 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentMeta {
+    pub id: String,
+    pub url: Option<String>,
+    pub source_url: Option<String>,
+    pub title: String,
+    pub author: Option<String>,
+    pub source: Option<String>,
+    pub category: String,
+    pub location: String,
+    pub site_name: Option<String>,
+    pub word_count: i64,
+    pub reading_time: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub published_date: Option<String>,
+    pub summary: Option<String>,
+    pub notes: Option<String>,
+    pub image_url: Option<String>,
+    pub parent_id: Option<String>,
+    pub reading_progress: f64,
+    pub last_activity_at: String,
+    pub highlights_count: i64,
+    pub has_body: bool,
+    pub has_blog: bool,
+    pub has_subtitles: bool,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentFull {
+    pub meta: DocumentMeta,
+    pub html_content: Option<String>,
+    pub blog_markdown: Option<String>,
+    pub plain_text: String,
+    pub blocks: Vec<ArticleBlock>,
+    pub blog_blocks: Vec<ArticleBlock>,
+    pub highlights: Vec<Highlight>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ArticleBlock {
+    Heading {
+        level: u8,
+        text: String,
+        char_start: usize,
+        char_end: usize,
+        spans: Vec<InlineSpan>,
+    },
+    Paragraph {
+        text: String,
+        char_start: usize,
+        char_end: usize,
+        spans: Vec<InlineSpan>,
+    },
+    Blockquote {
+        text: String,
+        char_start: usize,
+        char_end: usize,
+        spans: Vec<InlineSpan>,
+    },
+    ListItem {
+        ordered: bool,
+        index: usize,
+        text: String,
+        char_start: usize,
+        char_end: usize,
+        spans: Vec<InlineSpan>,
+    },
+    CodeBlock {
+        language: Option<String>,
+        code: String,
+        char_start: usize,
+        char_end: usize,
+    },
+    MathBlock {
+        latex: String,
+        char_start: usize,
+        char_end: usize,
+    },
+    Image {
+        src: String,
+        alt: String,
+        char_start: usize,
+        char_end: usize,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+        char_start: usize,
+        char_end: usize,
+    },
+    Divider,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InlineSpan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub math: bool,
+    pub link: Option<String>,
+    pub char_start: usize,
+    pub char_end: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Highlight {
+    pub id: String,
+    pub document_id: String,
+    pub text: String,
+    pub note: String,
+    pub color: String,
+    pub location_start: Option<i64>,
+    pub location_end: Option<i64>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub readwise_highlight_id: Option<String>,
+    pub tags: Vec<String>,
+    pub document_title: Option<String>,
+    pub document_author: Option<String>,
+    pub source_url: Option<String>,
+    pub category: Option<String>,
+    // FSRS v4.5 spaced repetition state
+    pub fsrs_stability: f64,
+    pub fsrs_difficulty: f64,
+    pub fsrs_due_at: Option<String>,
+    pub fsrs_reps: i64,
+    pub fsrs_lapses: i64,
+    pub fsrs_state: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TagStat {
+    pub key: String,
+    pub name: String,
+    pub document_count: i64,
+    pub highlight_count: i64,
+    pub total_count: i64,
+    pub last_used_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryStats {
+    pub total_documents: i64,
+    pub total_highlights: i64,
+    pub total_tags: i64,
+    pub cold_storage_bytes: i64,
+    pub cached_bodies_count: i64,
+    pub pending_outbox_count: i64,
+    pub by_location: HashMap<String, i64>,
+    pub by_category: HashMap<String, i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentQuery {
+    pub location: Option<String>,
+    pub category: Option<String>,
+    pub tag: Option<String>,
+    pub search: Option<String>,
+    pub prioritize_inbox: Option<bool>,
+    pub only_with_highlights: Option<bool>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtitleSegment {
+    pub id: String,
+    pub index: usize,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub en: String,
+    pub zh: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZenQuestionOption {
+    pub id: String,
+    pub label: String,
+    pub subtitle: String,
+    pub focus_tag: Option<String>,
+    pub explore_mode: Option<String>,
+    pub max_minutes: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZenQuestion {
+    pub id: String,
+    pub title: String,
+    pub options: Vec<ZenQuestionOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZenCard {
+    pub card_id: String,
+    pub document_id: String,
+    pub rarity: String,
+    pub is_unread: bool,
+    pub is_inbox: bool,
+    pub is_completed: bool,
+    pub match_percentage: i64,
+    pub reason_title: String,
+    pub detailed_reason: String,
+    pub zen_summary: String,
+    pub zen_bullets: Vec<String>,
+    pub user_rating: Option<i64>,
+    pub document: DocumentMeta,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewDashboard {
+    pub today_date: String,
+    pub today_reviewed_count: i64,
+    pub target_count: i64,
+    pub streak_days: i64,
+    pub best_streak: i64,
+    pub total_highlights: i64,
+    pub due_fsrs_count: i64,
+    pub source: String, // "readwise_official" | "local_fsrs"
+    pub cards: Vec<Highlight>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigrationReport {
+    pub source_path: String,
+    pub migrated_documents: usize,
+    pub migrated_highlights: usize,
+    pub migrated_subtitles: usize,
+    pub migrated_blogs: usize,
+    pub cleaned_orphan_docs: usize,
+    pub merged_v3_notes: usize,
+    pub deduplicated_highlights: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OssConfig {
+    pub region: String,
+    pub bucket: String,
+    pub access_key_id: String,
+    pub access_key_secret: String,
+    pub custom_domain: Option<String>,
+    pub path_prefix: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AppSettings {
+    pub readwise_token: Option<String>,
+    pub openai_api_key: Option<String>,
+    pub openai_base_url: Option<String>,
+    pub openai_model: Option<String>,
+    pub oss_region: Option<String>,
+    pub oss_bucket: Option<String>,
+    pub oss_access_key_id: Option<String>,
+    pub oss_access_key_secret: Option<String>,
+    pub oss_custom_domain: Option<String>,
+    pub oss_path_prefix: Option<String>,
+    pub youtube_cookie: Option<String>,
+    pub bilibili_cookie: Option<String>,
+    pub theme: String, // "light" | "dark" | "sepia" | "zen"
+    pub font_size: f64,
+    pub line_height: f64,
+    pub content_width: f64,
+    pub font_family: String,
+    pub doc_list_mode: String, // "full" | "slim"
+    pub cold_cache_quota_mb: i64,
+    pub desktop_mirror_all_bodies: bool,
+    pub auto_add_readerq_tag: bool,
+    pub daily_review_target: i64,
+    pub tts_provider: String, // "system" | "openai"
+    pub tts_voice: Option<String>,
+    pub tts_speed: f64,
+}

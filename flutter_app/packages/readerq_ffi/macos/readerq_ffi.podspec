@@ -1,0 +1,46 @@
+Pod::Spec.new do |s|
+  s.name             = 'readerq_ffi'
+  s.version          = '2.0.0'
+  s.summary          = 'ReaderQ Rust Core FFI Bridge for macOS'
+  s.description      = 'Links libreaderq_core static archive for macOS (arm64 & x86_64).'
+  s.homepage         = 'https://github.com/qxk2005/readerq'
+  s.license          = { :file => '../LICENSE' }
+  s.author           = { 'ReaderQ Team' => 'dev@readerq.app' }
+
+  s.source           = { :path => '.' }
+  s.source_files     = 'Classes/**/*'
+  s.dependency 'FlutterMacOS'
+  s.platform = :osx, '12.0'
+
+  s.script_phase = {
+    :name => 'Build ReaderQ Rust Core (macOS)',
+    :execution_position => :before_compile,
+    :output_files => ['$(BUILT_PRODUCTS_DIR)/readerq_rust/libreaderq_core_univ.a'],
+    :script => <<-SCRIPT
+      set -e
+      export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+      REAL_POD_DIR="$(cd "$PODS_TARGET_SRCROOT" && pwd -P)"
+      RUST_DIR="$(cd "$REAL_POD_DIR/../../../rust" && pwd -P)"
+      RUST_MANIFEST="$RUST_DIR/Cargo.toml"
+      OUT_DIR="${BUILT_PRODUCTS_DIR}/readerq_rust"
+      mkdir -p "$OUT_DIR"
+      LIBS=""
+      for ARCH in $ARCHS; do
+        if [ "$ARCH" = "x86_64" ]; then
+          TARGET="x86_64-apple-darwin"
+        else
+          TARGET="aarch64-apple-darwin"
+        fi
+        cargo build --release --manifest-path "$RUST_MANIFEST" --target "$TARGET"
+        LIBS="$LIBS $RUST_DIR/target/${TARGET}/release/libreaderq_core.a"
+      done
+      lipo -create $LIBS -output "$OUT_DIR/libreaderq_core_univ.a"
+    SCRIPT
+  }
+
+  s.pod_target_xcconfig = {
+    'DEFINES_MODULE' => 'YES',
+    'OTHER_LDFLAGS' => '-force_load "$(BUILT_PRODUCTS_DIR)/readerq_rust/libreaderq_core_univ.a" -liconv -lresolv -framework Security -framework SystemConfiguration'
+  }
+  s.swift_version = '5.0'
+end

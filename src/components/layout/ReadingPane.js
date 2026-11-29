@@ -99,6 +99,8 @@ export default function ReadingPane() {
   const [isBlogGenerating, setIsBlogGenerating] = useState(false);
   const [blogStreamProgress, setBlogStreamProgress] = useState('');
   const lastGeneratedBlogRef = useRef('');
+  const blogAbortRef = useRef(null);
+  const currentSelectedDocIdRef = useRef(selectedDoc?.id);
 
   const [previewDrawerOpen, setPreviewDrawerOpen] = useState(false);
   const [previewQuoteText, setPreviewQuoteText] = useState('');
@@ -137,6 +139,12 @@ export default function ReadingPane() {
   }, [isMoreMenuOpen]);
 
   useEffect(() => {
+    currentSelectedDocIdRef.current = selectedDoc?.id;
+    if (blogAbortRef.current) {
+      blogAbortRef.current.abort();
+      blogAbortRef.current = null;
+    }
+    setIsBlogGenerating(false);
     setVideoTabMode('subtitle');
     setReadingTabMode('text');
     setIsPickerMode(false);
@@ -148,6 +156,13 @@ export default function ReadingPane() {
     setGeneralBlogContent(selectedDoc?.blog_content || '');
     lastGeneratedBlogRef.current = selectedDoc?.blog_content || '';
     setBlogStreamProgress('');
+
+    return () => {
+      if (blogAbortRef.current) {
+        blogAbortRef.current.abort();
+        blogAbortRef.current = null;
+      }
+    };
   }, [selectedDoc?.id]);
 
   const isDocVideo = useMemo(() => {
@@ -284,19 +299,27 @@ export default function ReadingPane() {
     setTimeout(() => performJumpScroll(0), 80);
   }, [matchedAnchorQuery, selectedDoc, fetchDocumentDetails]);
 
-  // 静默预加载/生成通用文章 AI 博客
+  // 按需生成通用文章 AI 博客（仅在切换到博客标签页或手动重新生成时触发）
   const triggerGenerateBlog = useCallback((force = false) => {
     if (!selectedDoc?.id || isDocVideo) return;
     if (!force && selectedDoc.blog_content) {
-      setGeneralBlogContent(selectedDoc.blog_content);
-      lastGeneratedBlogRef.current = selectedDoc.blog_content;
-      setBlogStreamProgress('');
+      if (selectedDoc.id === currentSelectedDocIdRef.current) {
+        setGeneralBlogContent(selectedDoc.blog_content);
+        lastGeneratedBlogRef.current = selectedDoc.blog_content;
+        setBlogStreamProgress('');
+      }
       return;
     }
 
     const docId = selectedDoc.id;
     const contentText = selectedDoc.html_content || selectedDoc.summary || selectedDoc.title || '';
     if (!contentText.trim() || contentText.length < 30) return;
+
+    if (blogAbortRef.current) {
+      blogAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    blogAbortRef.current = controller;
 
     setIsBlogGenerating(true);
     setBlogStreamProgress('⚡ 正在解析长文结构并连接 AI 大模型...');
@@ -306,6 +329,7 @@ export default function ReadingPane() {
     fetch('/api/ai/blog-convert', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
       body: JSON.stringify({
         content: contentText,
         title: selectedDoc.title || '无标题文章',
@@ -314,41 +338,65 @@ export default function ReadingPane() {
       })
     })
       .then(async (res) => {
-        if (!res.ok) throw new Error('AI 博客转换 API 返回异常 status ' + res.status);
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData.error || ('AI 博客转换 API 返回异常 status ' + res.status));
+        }
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let accumulatedMd = '';
 
-        setBlogStreamProgress('🧠 AI 正在理解深层逻辑与生成要点拆解...');
+        if (!controller.signal.aborted && docId === currentSelectedDocIdRef.current) {
+          setBlogStreamProgress('🧠 AI 正在理解深层逻辑与生成要点拆解...');
+        }
 
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          if (controller.signal.aborted || docId !== currentSelectedDocIdRef.current) {
+            try { await reader.cancel(); } catch {}
+            return;
+          }
           const chunk = decoder.decode(value, { stream: true });
           accumulatedMd += chunk;
-          lastGeneratedBlogRef.current = accumulatedMd;
-          setGeneralBlogContent(accumulatedMd);
-          setBlogStreamProgress(`✨ 正在流式生成 Markdown 导读... (已生成 ${accumulatedMd.length} 字)`);
+          if (docId === currentSelectedDocIdRef.current) {
+            lastGeneratedBlogRef.current = accumulatedMd;
+            setGeneralBlogContent(accumulatedMd);
+            setBlogStreamProgress(`✨ 正在流式生成 Markdown 导读... (已生成 ${accumulatedMd.length} 字)`);
+          }
         }
 
-        if (accumulatedMd.trim()) {
+        if (
+          !controller.signal.aborted &&
+          docId === currentSelectedDocIdRef.current &&
+          accumulatedMd.trim() &&
+          !accumulatedMd.includes('[博客转译出错:')
+        ) {
           setBlogStreamProgress('💾 生成完毕，保存至本地与同步云端...');
           fetch(`/api/documents/${docId}/blog`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ blogContent: accumulatedMd })
-          });
+          }).catch(() => {});
           if (updateDocumentLocally) {
-            updateDocumentLocally(docId, { blog_content: accumulatedMd });
+            updateDocumentLocally(docId, { blog_content: accumulatedMd, has_blog: 1 });
           }
         }
       })
       .catch(err => {
-        console.error('预生成 AI 博客出错:', err);
-        setBlogStreamProgress(`⚠️ 博客生成中断: ${err.message || '网络连接失败'}`);
+        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        console.error('生成 AI 博客出错:', err);
+        if (docId === currentSelectedDocIdRef.current) {
+          setBlogStreamProgress(`⚠️ 博客生成中断: ${err.message || '网络连接失败'}`);
+        }
       })
       .finally(() => {
-        setIsBlogGenerating(false);
+        if (blogAbortRef.current === controller) {
+          blogAbortRef.current = null;
+        }
+        if (docId === currentSelectedDocIdRef.current) {
+          setIsBlogGenerating(false);
+        }
       });
   }, [selectedDoc?.id, selectedDoc?.html_content, selectedDoc?.summary, selectedDoc?.title, selectedDoc?.category, selectedDoc?.blog_content, isDocVideo, updateDocumentLocally]);
 
@@ -364,11 +412,26 @@ export default function ReadingPane() {
           setGeneralBlogContent(selectedDoc.blog_content);
           lastGeneratedBlogRef.current = selectedDoc.blog_content;
         }
-      } else {
+      } else if (!isBlogGenerating) {
+        setGeneralBlogContent('');
+        lastGeneratedBlogRef.current = '';
+      }
+    }
+  }, [selectedDoc?.id, isDocVideo, selectedDoc?.blog_content, selectedDoc?.html_content, isBlogGenerating, fetchDocumentDetails]);
+
+  // 仅当用户切换到 'blog' 标签页且尚无缓存博客内容时按需触发生成
+  useEffect(() => {
+    if (readingTabMode === 'blog' && selectedDoc?.id && !isDocVideo) {
+      if (selectedDoc.blog_content) {
+        if (!generalBlogContent) {
+          setGeneralBlogContent(selectedDoc.blog_content);
+          lastGeneratedBlogRef.current = selectedDoc.blog_content;
+        }
+      } else if (!generalBlogContent && !isBlogGenerating && !isContentLoading) {
         triggerGenerateBlog(false);
       }
     }
-  }, [selectedDoc?.id, isDocVideo, selectedDoc?.blog_content, selectedDoc?.html_content, triggerGenerateBlog, fetchDocumentDetails]);
+  }, [readingTabMode, selectedDoc?.id, selectedDoc?.blog_content, isDocVideo, generalBlogContent, isBlogGenerating, isContentLoading, triggerGenerateBlog]);
 
   // 稳定的重新生成博客回调，防止子组件无谓重渲染
   const handleRegenerateBlog = useCallback(() => {

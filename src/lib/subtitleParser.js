@@ -200,6 +200,72 @@ export function formatSubtitlesForAI(segments) {
 }
 
 /**
+ * 将字幕段落数组重构为标准合法的 SRT 格式文本
+ * @param {Array} segments - 字幕段落数组
+ * @param {boolean} [includeZh=false] - 是否在字幕块中包含已有中文翻译
+ * @returns {string} 标准 SRT 文本
+ */
+export function buildSrtFromSegments(segments, includeZh = false) {
+  if (!Array.isArray(segments) || segments.length === 0) return '';
+  const toSrtTime = (sec) => {
+    const totalMs = Math.max(0, Math.round((Number(sec) || 0) * 1000));
+    const h = Math.floor(totalMs / 3600000);
+    const m = Math.floor((totalMs % 3600000) / 60000);
+    const s = Math.floor((totalMs % 60000) / 1000);
+    const ms = totalMs % 1000;
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+  };
+
+  return segments
+    .map((seg, idx) => {
+      const start = typeof seg.time === 'number' && !isNaN(seg.time) ? seg.time : parseTimestamp(seg.timeStr);
+      const nextSeg = segments[idx + 1];
+      const nextStart = nextSeg
+        ? (typeof nextSeg.time === 'number' && !isNaN(nextSeg.time) ? nextSeg.time : parseTimestamp(nextSeg.timeStr))
+        : null;
+      const dur = seg.duration || (nextStart !== null && nextStart > start ? Math.min(nextStart - start, 8) : 3);
+      const end = start + Math.max(0.5, dur);
+      const mainText = (seg.en || seg.text || '').trim();
+      if (!mainText && !(includeZh && seg.zh)) return null;
+
+      const lines = [String(idx + 1), `${toSrtTime(start)} --> ${toSrtTime(end)}`];
+      if (includeZh && seg.zh && seg.zh.trim() && seg.zh.trim() !== mainText) {
+        lines.push(seg.zh.trim());
+      }
+      if (mainText) {
+        lines.push(mainText);
+      }
+      return lines.join('\n');
+    })
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+/**
+ * 解析 "[m:ss] 文本" 或 "[hh:mm:ss] 文本" 格式的字幕文本
+ */
+export function parseBracketedSubtitles(content) {
+  if (!content || typeof content !== 'string') return [];
+  const regex = /^\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*([\s\S]*?)(?=(?:\n+\[\d{1,2}:\d{2}(?::\d{2})?\])|$)/gm;
+  const segments = [];
+  let match;
+  while ((match = regex.exec(content.trim())) !== null) {
+    const timeStr = match[1].trim();
+    const rawText = (match[2] || '').trim().replace(/\s+/g, ' ');
+    if (!rawText) continue;
+    const sec = parseTimestamp(timeStr);
+    const sep = separateBilingualText(rawText);
+    segments.push({
+      time: sec,
+      timeStr: formatTimestamp(sec),
+      text: sep.text || sep.zh || rawText,
+      zh: sep.zh,
+    });
+  }
+  return segments;
+}
+
+/**
  * 解析标准 SRT 字幕文件内容
  * SRT 格式示例:
  * ```

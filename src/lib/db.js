@@ -148,10 +148,21 @@ function initSchema(db) {
       completed_at TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS blog_backups (
+      document_id TEXT PRIMARY KEY,
+      blog_content TEXT NOT NULL,
+      backed_up_at TEXT
+    );
+
     CREATE INDEX IF NOT EXISTS idx_documents_location ON documents(location);
     CREATE INDEX IF NOT EXISTS idx_documents_category ON documents(category);
     CREATE INDEX IF NOT EXISTS idx_documents_updated_at ON documents(updated_at);
+    CREATE INDEX IF NOT EXISTS idx_documents_source_url ON documents(source_url);
+    CREATE INDEX IF NOT EXISTS idx_documents_url ON documents(url);
+    CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title);
+    CREATE INDEX IF NOT EXISTS idx_documents_parent_loc ON documents(parent_id, location);
     CREATE INDEX IF NOT EXISTS idx_highlights_document_id ON highlights(document_id);
+    CREATE INDEX IF NOT EXISTS idx_highlights_doc_created ON highlights(document_id, created_at DESC);
   `);
 
   try {
@@ -162,6 +173,7 @@ function initSchema(db) {
     if (!tableInfo.find(c => c.name === 'readwise_highlight_id')) {
       db.prepare("ALTER TABLE highlights ADD COLUMN readwise_highlight_id TEXT").run();
     }
+    db.exec('CREATE INDEX IF NOT EXISTS idx_highlights_rw_id ON highlights(readwise_highlight_id);');
   } catch (e) {
     console.error('Migration error (highlights columns):', e);
   }
@@ -187,18 +199,22 @@ function initSchema(db) {
     console.error('Migration error (subtitles columns):', e);
   }
 
-  // 自动修复：将包含字幕记录或视频 URL 但 category 缺失/错误的文档归类为 'video'
+  // 一次性迁移修复：将包含字幕记录或视频 URL 但 category 缺失/错误的文档归类为 'video'
   try {
-    db.prepare(`
-      UPDATE documents 
-      SET category = 'video' 
-      WHERE (category IS NULL OR category != 'video') 
-        AND (
-          id IN (SELECT document_id FROM subtitles)
-          OR source_url LIKE '%youtube.com/%' OR source_url LIKE '%youtu.be/%' OR source_url LIKE '%bilibili.com/%'
-          OR url LIKE '%youtube.com/%' OR url LIKE '%youtu.be/%' OR url LIKE '%bilibili.com/%'
-        )
-    `).run();
+    const migrated = db.prepare("SELECT value FROM sync_state WHERE key = 'migration_video_cat_v1'").get();
+    if (!migrated) {
+      db.prepare(`
+        UPDATE documents 
+        SET category = 'video' 
+        WHERE (category IS NULL OR category != 'video') 
+          AND (
+            id IN (SELECT document_id FROM subtitles)
+            OR source_url LIKE '%youtube.com/%' OR source_url LIKE '%youtu.be/%' OR source_url LIKE '%bilibili.com/%'
+            OR url LIKE '%youtube.com/%' OR url LIKE '%youtu.be/%' OR url LIKE '%bilibili.com/%'
+          )
+      `).run();
+      db.prepare("INSERT OR REPLACE INTO sync_state (key, value) VALUES ('migration_video_cat_v1', '1')").run();
+    }
   } catch (e) {
     console.error('Migration error (video category auto-repair):', e);
   }
@@ -222,7 +238,7 @@ export function upsertDocument(doc) {
      @site_name, @word_count, @reading_time, @created_at, @updated_at,
      @published_date, @summary, @notes, @image_url, @parent_id,
      @reading_progress, @first_opened_at, @last_opened_at, @saved_at,
-     @last_moved_at, @html_content, @blog_content, @tags_json, @synced_at)
+     @last_moved_at, @html_content, COALESCE(@blog_content, (SELECT blog_content FROM blog_backups WHERE document_id = @id)), @tags_json, @synced_at)
     ON CONFLICT(id) DO UPDATE SET
       url = excluded.url,
       source_url = excluded.source_url,
@@ -247,7 +263,7 @@ export function upsertDocument(doc) {
       saved_at = excluded.saved_at,
       last_moved_at = excluded.last_moved_at,
       html_content = COALESCE(excluded.html_content, documents.html_content),
-      blog_content = COALESCE(excluded.blog_content, documents.blog_content),
+      blog_content = COALESCE(excluded.blog_content, documents.blog_content, (SELECT blog_content FROM blog_backups WHERE document_id = excluded.id)),
       tags_json = excluded.tags_json,
       synced_at = excluded.synced_at
   `);
@@ -289,11 +305,17 @@ export function upsertDocument(doc) {
 export function updateDocumentBlog(id, blogContent) {
   if (!id || !blogContent) return;
   const db = getDatabase();
+  const now = new Date().toISOString();
   try {
     db.prepare('UPDATE documents SET blog_content = ?, updated_at = ? WHERE id = ?').run(
       blogContent,
-      new Date().toISOString(),
+      now,
       id
+    );
+    db.prepare('INSERT OR REPLACE INTO blog_backups (document_id, blog_content, backed_up_at) VALUES (?, ?, ?)').run(
+      id,
+      blogContent,
+      now
     );
   } catch (e) {
     console.error('更新文档 blog_content 失败:', e);
@@ -314,25 +336,34 @@ export function upsertDocuments(docs) {
 }
 
 /**
- * 获取缓存的文档列表
+ * 获取缓存的文档列表（瘦身查询：不返回 html_content 与 blog_content 大字段）
  */
 export function getCachedDocuments({ location, category, tag, tags, search, prioritizeInbox = false, limit = 100, offset = 0 } = {}) {
   const db = getDatabase();
   let query = `
-    SELECT d.*, 
-    COALESCE(
-      (SELECT MAX(created_at) FROM highlights WHERE document_id = d.id),
-      d.saved_at,
-      d.created_at,
-      d.updated_at
-    ) AS last_highlighted_at,
-    CASE 
-      WHEN s.document_id IS NOT NULL OR d.source_url LIKE '%youtube.com/%' OR d.source_url LIKE '%youtu.be/%' OR d.source_url LIKE '%bilibili.com/%' THEN 'video'
-      ELSE d.category 
-    END AS category
+    SELECT
+      d.id, d.url, d.source_url, d.title, d.author, d.source,
+      CASE 
+        WHEN s.document_id IS NOT NULL OR d.source_url LIKE '%youtube.com/%' OR d.source_url LIKE '%youtu.be/%' OR d.source_url LIKE '%bilibili.com/%' THEN 'video'
+        ELSE d.category 
+      END AS category,
+      d.location, d.site_name, d.word_count, d.reading_time,
+      d.created_at, d.updated_at, d.published_date, d.summary, d.notes,
+      d.image_url, d.parent_id, d.reading_progress, d.first_opened_at,
+      d.last_opened_at, d.saved_at, d.last_moved_at, d.tags_json, d.synced_at,
+      (CASE WHEN d.blog_content IS NOT NULL AND d.blog_content != '' THEN 1 ELSE 0 END) AS has_blog,
+      (SELECT COUNT(*) FROM highlights WHERE document_id = d.id) AS highlights_count,
+      COALESCE(
+        (SELECT MAX(created_at) FROM highlights WHERE document_id = d.id),
+        d.saved_at,
+        d.created_at,
+        d.updated_at
+      ) AS last_highlighted_at
     FROM documents d
     LEFT JOIN subtitles s ON d.id = s.document_id
     WHERE d.parent_id IS NULL
+      AND (d.category IS NULL OR d.category != 'note_placeholder')
+      AND NOT (d.title IS NULL AND d.url IS NULL AND d.source_url IS NULL)
   `;
   const params = {};
 
@@ -579,15 +610,16 @@ export function getSetting(key, defaultValue = null) {
  */
 export function getDocumentStats() {
   const db = getDatabase();
-  const total = db.prepare("SELECT COUNT(*) as count FROM documents WHERE parent_id IS NULL AND (location IS NULL OR location != 'trash')").get();
+  const validWhere = "parent_id IS NULL AND (category IS NULL OR category != 'note_placeholder') AND NOT (title IS NULL AND url IS NULL AND source_url IS NULL)";
+  const total = db.prepare(`SELECT COUNT(*) as count FROM documents WHERE ${validWhere} AND (location IS NULL OR location != 'trash')`).get();
   const byLocation = db.prepare(`
     SELECT location, COUNT(*) as count FROM documents
-    WHERE parent_id IS NULL
+    WHERE ${validWhere}
     GROUP BY location
   `).all();
   const byCategory = db.prepare(`
     SELECT category, COUNT(*) as count FROM documents
-    WHERE parent_id IS NULL AND (location IS NULL OR location != 'trash')
+    WHERE ${validWhere} AND (location IS NULL OR location != 'trash')
     GROUP BY category
   `).all();
 
@@ -612,10 +644,11 @@ export function getDocumentCount() {
  * 保存高亮
  */
 export function upsertHighlight(highlight) {
+  if (!highlight?.document_id) return;
   const db = getDatabase();
   
-  // 插入一个占位 document 防止外键约束失败（增量同步时可能会遇到子元素先于父元素被处理或只返回子元素）
-  db.prepare(`INSERT OR IGNORE INTO documents (id) VALUES (?)`).run(highlight.document_id);
+  // 插入一个隐藏占位 document 防止外键约束失败（增量同步时可能会遇到子元素先于父元素被处理）
+  db.prepare(`INSERT OR IGNORE INTO documents (id, location, category) VALUES (?, 'archive', 'note_placeholder')`).run(highlight.document_id);
 
   const cleanText = (t) => (t || '').replace(/\r\n/g, '\n').trim();
   const highlightText = cleanText(highlight.text);
@@ -863,17 +896,58 @@ export function getDocumentHighlights(documentId) {
 }
 
 /**
- * 清空所有数据 (用于全量覆盖同步)
+ * 更新指定高亮的备注（用于同步 Readwise V3 category === 'note' 子记录）
+ */
+export function updateHighlightNote(highlightId, noteText) {
+  if (!highlightId || noteText === undefined || noteText === null) return false;
+  const db = getDatabase();
+  const res = db.prepare('UPDATE highlights SET note = ? WHERE id = ? OR readwise_highlight_id = ?').run(
+    String(noteText),
+    String(highlightId),
+    String(highlightId)
+  );
+  return res.changes > 0;
+}
+
+/**
+ * 清空所有数据 (用于全量覆盖同步，无损保留 subtitles 与 blog_content)
  */
 export function clearAllData() {
   const db = getDatabase();
-  const transaction = db.transaction(() => {
-    db.prepare('DELETE FROM highlights').run();
-    db.prepare('DELETE FROM documents').run();
-    db.prepare('DELETE FROM tags').run();
-    db.prepare("DELETE FROM sync_state WHERE key IN ('remote_doc_count', 'lastDocumentSync')").run();
-  });
-  transaction();
+  const now = new Date().toISOString();
+
+  // 事务前先快照所有字幕与 AI 精读博客，并临时关闭外键级联删除以保护 subtitles 表
+  const subtitleRows = db.prepare('SELECT document_id, srt_content, bilingual_json, created_at, updated_at FROM subtitles').all();
+  const blogRows = db.prepare("SELECT id, blog_content FROM documents WHERE blog_content IS NOT NULL AND blog_content != ''").all();
+
+  db.pragma('foreign_keys = OFF');
+  try {
+    const transaction = db.transaction(() => {
+      const backupBlogStmt = db.prepare('INSERT OR REPLACE INTO blog_backups (document_id, blog_content, backed_up_at) VALUES (?, ?, ?)');
+      for (const row of blogRows) {
+        backupBlogStmt.run(row.id, row.blog_content, now);
+      }
+
+      db.prepare('DELETE FROM highlights').run();
+      db.prepare('DELETE FROM documents').run();
+      db.prepare('DELETE FROM tags').run();
+      db.prepare("DELETE FROM sync_state WHERE key IN ('remote_doc_count', 'lastDocumentSync', 'lastV2HighlightSync')").run();
+
+      // 确保字幕记录 100% 完好保留
+      if (subtitleRows.length > 0) {
+        const restoreSubStmt = db.prepare(`
+          INSERT OR IGNORE INTO subtitles (document_id, srt_content, bilingual_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?)
+        `);
+        for (const s of subtitleRows) {
+          restoreSubStmt.run(s.document_id, s.srt_content, s.bilingual_json || null, s.created_at || now, s.updated_at || now);
+        }
+      }
+    });
+    transaction();
+  } finally {
+    db.pragma('foreign_keys = ON');
+  }
 }
 
 /**
@@ -980,17 +1054,28 @@ export function findDocumentIdByTitle(title) {
 }
 
 /**
+ * 获取垃圾箱中所有文档的 ID 列表（用于全量清空垃圾箱）
+ */
+export function getTrashDocumentIds() {
+  const db = getDatabase();
+  const rows = db.prepare("SELECT id FROM documents WHERE location = 'trash'").all();
+  return rows.map(r => r.id);
+}
+
+/**
  * 批量物理删除文档及关联高亮
  */
 export function deleteDocuments(ids) {
   if (!ids || ids.length === 0) return;
   const db = getDatabase();
   const deleteHighlightsStmt = db.prepare('DELETE FROM highlights WHERE document_id = ?');
+  const deleteBlogBackupStmt = db.prepare('DELETE FROM blog_backups WHERE document_id = ?');
   const deleteDocStmt = db.prepare('DELETE FROM documents WHERE id = ?');
   
   const runTransaction = db.transaction((docIds) => {
     for (const id of docIds) {
       deleteHighlightsStmt.run(id);
+      deleteBlogBackupStmt.run(id);
       deleteDocStmt.run(id);
     }
   });

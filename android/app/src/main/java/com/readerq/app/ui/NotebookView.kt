@@ -81,14 +81,7 @@ fun NotebookView(viewModel: MainViewModel) {
 
     var docNote by remember(doc) { mutableStateOf(doc?.notes ?: "") }
     var docTagsList by remember(doc) {
-        val tagsMap = try {
-            doc?.tags_json?.let { Json.decodeFromString<Map<String, Int>>(it) } ?: emptyMap()
-        } catch (e: Exception) {
-            emptyMap()
-        }
-        val rawList = tagsMap.keys.toList()
-        val defaultList = if (rawList.contains("readerq")) rawList else (rawList + "readerq")
-        mutableStateOf(defaultList)
+        mutableStateOf(parseTagsNames(doc?.tags_json))
     }
     var currentDocTagInput by remember { mutableStateOf("") }
 
@@ -526,29 +519,7 @@ fun NotebookHighlightCard(
     val allExistingTags by viewModel.allTags.collectAsState()
     
     val hlTags = remember(hl.tags_json) {
-        try {
-            if (hl.tags_json.isNullOrBlank()) {
-                emptyList()
-            } else {
-                try {
-                    Json.decodeFromString<List<String>>(hl.tags_json)
-                } catch (e1: Exception) {
-                    try {
-                        val objList = Json.decodeFromString<List<com.readerq.app.api.ReadwiseExportTagItem>>(hl.tags_json)
-                        objList.map { it.name }
-                    } catch (e2: Exception) {
-                        try {
-                            val map = Json.decodeFromString<Map<String, Int>>(hl.tags_json)
-                            map.keys.toList()
-                        } catch (e3: Exception) {
-                            emptyList()
-                        }
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            emptyList()
-        }
+        parseTagsNames(hl.tags_json)
     }
 
     val hlColor = when (hl.color?.lowercase()) {

@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { saveSubtitle, getSubtitle, deleteSubtitle, getCachedDocument, updateDocumentBlog, setSetting } from '@/lib/db';
-import { parseSRT, mergeSubtitlesSmartly } from '@/lib/subtitleParser';
+import { parseSRT, parseBracketedSubtitles, buildSrtFromSegments, mergeSubtitlesSmartly } from '@/lib/subtitleParser';
 import { translateSubtitlesToBilingual, convertSubtitlesToBlog } from '@/lib/ai';
 import { uploadSubtitleToOss, downloadSubtitleFromOss, deleteSubtitleFromOss, uploadBlogToOss, validateOssConfig, getOssConfig } from '@/lib/oss';
 
@@ -42,6 +42,8 @@ export async function GET(request, { params }) {
 
     // 1. 读取本地数据库的字幕
     const localSubtitle = getSubtitle(id);
+    // 本地版本时间：优先 updated_at，回退到 created_at（必须在自愈逻辑调用 saveSubtitle 前初始化）
+    const localUpdatedAt = localSubtitle?.updated_at || localSubtitle?.created_at || null;
     let localSegments = [];
     if (localSubtitle) {
       if (localSubtitle.bilingual_json) {
@@ -64,9 +66,6 @@ export async function GET(request, { params }) {
         localSegments = parseSRT(localSubtitle.srt_content);
       }
     }
-
-    // 本地版本时间：优先 updated_at，回退到 created_at
-    const localUpdatedAt = localSubtitle?.updated_at || localSubtitle?.created_at || null;
 
     // 2. 如果配置了 OSS，探索云端 OSS 是否包含最新上传/替换的字幕
     if (isOssAvailable()) {
@@ -212,32 +211,65 @@ export async function POST(request, { params }) {
       return NextResponse.json({ error: '字幕内容不能为空' }, { status: 400 });
     }
 
-    // 检测内容格式：JSON 双语结构 vs SRT 原始字幕
+    // 检测内容格式：JSON 对象数组 vs SRT 原始字幕 vs [m:ss] 时间戳行
     const trimmedContent = srtContent.trim();
-    const isJsonBilingual = trimmedContent.startsWith('[');
+    const isJsonBilingual = /^\[\s*\{/.test(trimmedContent);
 
     let bilingualSegments;
 
     if (isJsonBilingual) {
-      // ✅ 来自 OSS 的 JSON 双语结构（切换最新字幕场景）
-      // 直接解析使用，无需 parseSRT 和 AI 翻译
+      let parsedJson;
       try {
-        bilingualSegments = JSON.parse(trimmedContent);
-        if (!Array.isArray(bilingualSegments) || bilingualSegments.length === 0) {
+        parsedJson = JSON.parse(trimmedContent);
+        if (!Array.isArray(parsedJson) || parsedJson.length === 0) {
           return NextResponse.json({ error: '无法解析双语字幕 JSON 数据' }, { status: 400 });
         }
       } catch (parseErr) {
         return NextResponse.json({ error: '字幕 JSON 格式错误: ' + parseErr.message }, { status: 400 });
       }
 
-      // 直接保存到本地数据库（使用 ossTimestamp 作为 updated_at）
-      saveSubtitle(id, srtContent, bilingualSegments, ossTimestamp);
-
+      const hasZhInJson = parsedJson.some(s => s.zh && s.zh.trim().length > 0);
+      if (hasZhInJson || ossTimestamp) {
+        // 来自 OSS 的 JSON 双语结构（切换最新字幕场景）：直接入库保存
+        bilingualSegments = parsedJson;
+        saveSubtitle(id, srtContent, bilingualSegments, ossTimestamp);
+      } else {
+        // 单语 JSON 段落：重构标准 SRT 并调用 AI 双语翻译
+        const rebuiltSrt = buildSrtFromSegments(parsedJson, false) || srtContent;
+        srtContent = rebuiltSrt;
+        const mergedSegments = mergeSubtitlesSmartly(parsedJson, 10);
+        bilingualSegments = mergedSegments;
+        try {
+          bilingualSegments = await translateSubtitlesToBilingual(mergedSegments, (_completed, _total, currentSegments) => {
+            try {
+              saveSubtitle(id, rebuiltSrt, currentSegments, ossTimestamp);
+            } catch (_) {}
+          });
+        } catch (err) {
+          console.warn('[字幕双语化] AI 翻译中途部分异常，保留当前已完成双语片段:', err.message);
+        }
+        saveSubtitle(id, rebuiltSrt, bilingualSegments, ossTimestamp);
+      }
     } else {
-      // 原始 SRT 格式（用户上传或云端同步场景）
-      const rawSegments = parseSRT(srtContent);
+      // 原始 SRT 格式或 [m:ss] 时间戳格式
+      let rawSegments = parseSRT(srtContent);
+      let effectiveSrtContent = srtContent;
+
       if (rawSegments.length === 0) {
-        return NextResponse.json({ error: '无法解析出有效的 SRT 字幕，请检查文件格式是否正确' }, { status: 400 });
+        rawSegments = parseBracketedSubtitles(srtContent);
+        if (rawSegments.length > 0) {
+          const existingSub = getSubtitle(id);
+          if (existingSub?.srt_content && existingSub.srt_content.includes('-->')) {
+            effectiveSrtContent = existingSub.srt_content;
+          } else {
+            effectiveSrtContent = buildSrtFromSegments(rawSegments, false) || srtContent;
+          }
+          srtContent = effectiveSrtContent;
+        }
+      }
+
+      if (rawSegments.length === 0) {
+        return NextResponse.json({ error: '无法解析出有效的字幕内容，请检查文件格式是否正确' }, { status: 400 });
       }
 
       // 🎯 检测 SRT 是否已经具备中文双语翻译
@@ -246,7 +278,7 @@ export async function POST(request, { params }) {
       if (hasZhInSrt) {
         // ✅ 来自安卓或云端的已双语 SRT：直接无缝入库保存，极速返回，无需重复调用 AI 翻译
         bilingualSegments = rawSegments;
-        saveSubtitle(id, srtContent, bilingualSegments, ossTimestamp);
+        saveSubtitle(id, effectiveSrtContent, bilingualSegments, ossTimestamp);
         console.log(`[subtitles/route.js] 极速同步完成：使用已包含双语的 SRT，共 ${bilingualSegments.length} 条记录`);
       } else {
         // 原始单语 SRT：调用 AI 大模型生成中英文双语对照
@@ -255,7 +287,7 @@ export async function POST(request, { params }) {
         try {
           bilingualSegments = await translateSubtitlesToBilingual(mergedSegments, (completed, total, currentSegments) => {
             try {
-              saveSubtitle(id, srtContent, currentSegments, ossTimestamp);
+              saveSubtitle(id, effectiveSrtContent, currentSegments, ossTimestamp);
             } catch (_) {}
           });
         } catch (err) {
@@ -278,7 +310,7 @@ export async function POST(request, { params }) {
         }
         
         // 保存到本地数据库
-        saveSubtitle(id, srtContent, bilingualSegments, ossTimestamp);
+        saveSubtitle(id, effectiveSrtContent, bilingualSegments, ossTimestamp);
       }
     }
 

@@ -18,19 +18,35 @@ export async function POST(request) {
 
     const isVideoDoc = isVideo !== undefined ? Boolean(isVideo) : (category === 'video');
     const generator = convertToBlogStream(rawText, title || '未知文档', customPrompt, isVideoDoc);
+    const iterator = generator[Symbol.asyncIterator]();
+
+    // 在发出 HTTP 200 之前预拉取首个有效文本块，确保鉴权/模型/网络错误直接返回 HTTP 500 JSON 而非污染正文
+    const firstChunk = await iterator.next();
 
     const encoder = new TextEncoder();
     const customStream = new ReadableStream({
       async start(controller) {
         try {
-          for await (const chunk of generator) {
-            controller.enqueue(encoder.encode(chunk));
+          if (!firstChunk.done && firstChunk.value) {
+            controller.enqueue(encoder.encode(firstChunk.value));
+          }
+          while (!firstChunk.done) {
+            const { done, value } = await iterator.next();
+            if (done) break;
+            if (value) {
+              controller.enqueue(encoder.encode(value));
+            }
           }
           controller.close();
         } catch (err) {
-          console.error('博客转译流式生成出错:', err);
-          controller.enqueue(encoder.encode(`\n\n[博客转译出错: ${err.message || '网络连接或 API 返回异常'}]`));
-          controller.close();
+          console.error('博客转译流式生成中断:', err);
+          // 绝不将错误提示作为正常正文写入流中，而是通过 controller.error 中断流防止错误落库
+          controller.error(err);
+        }
+      },
+      async cancel() {
+        if (typeof iterator.return === 'function') {
+          try { await iterator.return(); } catch {}
         }
       }
     });

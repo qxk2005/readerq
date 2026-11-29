@@ -170,7 +170,8 @@ export default function GhostReader() {
       });
 
       if (!res.ok) {
-        throw new Error(`服务器返回错误 (状态码: ${res.status})`);
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `服务器返回错误 (状态码: ${res.status})`);
       }
 
       const reader = res.body.getReader();

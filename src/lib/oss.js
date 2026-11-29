@@ -523,14 +523,49 @@ export async function downloadSubtitleFromOss(documentId, ossConfig = null) {
 
   try {
     const objectKey = getSubtitleObjectKey(config.pathPrefix, documentId);
-    const ossUrl = buildPublicUrl(config, objectKey);
-
-    const response = await fetch(ossUrl, {
-      signal: AbortSignal.timeout(15000),
+    const date = new Date().toUTCString();
+    const resource = `/${config.bucket}/${objectKey}`;
+    const authorization = signOssRequest({
+      method: 'GET',
+      contentType: '',
+      date,
+      resource,
+      accessKeyId: config.accessKeyId,
+      accessKeySecret: config.accessKeySecret,
     });
 
-    if (response.status === 404 || response.status === 403) {
-      // 文件不存在
+    const signedEndpoint = `https://${config.bucket}.${config.region}.aliyuncs.com/${objectKey}`;
+    let response = null;
+
+    try {
+      response = await fetch(signedEndpoint, {
+        method: 'GET',
+        headers: {
+          'Authorization': authorization,
+          'Date': date,
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch (signedErr) {
+      if (config.customDomain) {
+        const publicUrl = buildPublicUrl(config, objectKey);
+        response = await fetch(publicUrl, { signal: AbortSignal.timeout(15000) });
+      } else {
+        throw signedErr;
+      }
+    }
+
+    if (!response.ok && response.status !== 404 && config.customDomain) {
+      try {
+        const publicUrl = buildPublicUrl(config, objectKey);
+        const fallbackResp = await fetch(publicUrl, { signal: AbortSignal.timeout(15000) });
+        if (fallbackResp.ok || fallbackResp.status === 404) {
+          response = fallbackResp;
+        }
+      } catch { /* ignore fallback error */ }
+    }
+
+    if (response.status === 404) {
       return { success: false, notFound: true };
     }
 
@@ -687,13 +722,49 @@ export async function downloadBlogFromOss(documentId, ossConfig = null) {
 
   try {
     const objectKey = getBlogObjectKey(config.pathPrefix, documentId);
-    const ossUrl = buildPublicUrl(config, objectKey);
-
-    const response = await fetch(ossUrl, {
-      signal: AbortSignal.timeout(15000),
+    const date = new Date().toUTCString();
+    const resource = `/${config.bucket}/${objectKey}`;
+    const authorization = signOssRequest({
+      method: 'GET',
+      contentType: '',
+      date,
+      resource,
+      accessKeyId: config.accessKeyId,
+      accessKeySecret: config.accessKeySecret,
     });
 
-    if (response.status === 404 || response.status === 403) {
+    const signedEndpoint = `https://${config.bucket}.${config.region}.aliyuncs.com/${objectKey}`;
+    let response = null;
+
+    try {
+      response = await fetch(signedEndpoint, {
+        method: 'GET',
+        headers: {
+          'Authorization': authorization,
+          'Date': date,
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch (signedErr) {
+      if (config.customDomain) {
+        const publicUrl = buildPublicUrl(config, objectKey);
+        response = await fetch(publicUrl, { signal: AbortSignal.timeout(15000) });
+      } else {
+        throw signedErr;
+      }
+    }
+
+    if (!response.ok && response.status !== 404 && config.customDomain) {
+      try {
+        const publicUrl = buildPublicUrl(config, objectKey);
+        const fallbackResp = await fetch(publicUrl, { signal: AbortSignal.timeout(15000) });
+        if (fallbackResp.ok || fallbackResp.status === 404) {
+          response = fallbackResp;
+        }
+      } catch { /* ignore fallback error */ }
+    }
+
+    if (response.status === 404) {
       return { success: false, notFound: true };
     }
 
@@ -777,11 +848,42 @@ export async function uploadZenReadProfileToOss(zenData, ossConfig = null) {
       return { success: false, error: validation.message };
     }
 
+    const contentType = 'application/json; charset=utf-8';
     const objectKey = `${config.pathPrefix}/zen_read_profile.json`;
     const jsonStr = typeof zenData === 'string' ? zenData : JSON.stringify(zenData, null, 2);
     const fileBuffer = Buffer.from(jsonStr, 'utf-8');
 
-    return await uploadFileToOss(fileBuffer, 'zen_read_profile.json', 'application/json; charset=utf-8', config);
+    const date = new Date().toUTCString();
+    const resource = `/${config.bucket}/${objectKey}`;
+    const authorization = signOssRequest({
+      method: 'PUT',
+      contentType,
+      date,
+      resource,
+      accessKeyId: config.accessKeyId,
+      accessKeySecret: config.accessKeySecret,
+    });
+
+    const endpoint = `https://${config.bucket}.${config.region}.aliyuncs.com/${objectKey}`;
+    const uploadResponse = await fetch(endpoint, {
+      method: 'PUT',
+      headers: {
+        'Authorization': authorization,
+        'Content-Type': contentType,
+        'Date': date,
+        'Content-Length': String(fileBuffer.length),
+      },
+      body: fileBuffer,
+      signal: AbortSignal.timeout(30000),
+    });
+
+    if (!uploadResponse.ok) {
+      const errorText = await uploadResponse.text();
+      return { success: false, error: `OSS 上传禅阅读数据失败 (HTTP ${uploadResponse.status}): ${errorText}` };
+    }
+
+    const ossUrl = buildPublicUrl(config, objectKey);
+    return { success: true, ossUrl, objectKey };
   } catch (err) {
     return { success: false, error: `禅阅读数据同步上传 OSS 异常: ${err.message}` };
   }
@@ -811,18 +913,34 @@ export async function downloadZenReadProfileFromOss(ossConfig = null) {
       accessKeySecret: config.accessKeySecret,
     });
 
-    const endpoint = config.customDomain
-      ? `https://${config.customDomain.replace(/^https?:\/\//, '')}/${objectKey}`
-      : `https://${config.bucket}.${config.region}.aliyuncs.com/${objectKey}`;
+    const endpoint = `https://${config.bucket}.${config.region}.aliyuncs.com/${objectKey}`;
 
-    const response = await fetch(endpoint, {
-      method: 'GET',
-      headers: {
-        'Authorization': authorization,
-        'Date': date,
-      },
-      signal: AbortSignal.timeout(15000),
-    });
+    let response = null;
+    try {
+      response = await fetch(endpoint, {
+        method: 'GET',
+        headers: {
+          'Authorization': authorization,
+          'Date': date,
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch (signedErr) {
+      if (config.customDomain) {
+        response = await fetch(buildPublicUrl(config, objectKey), { signal: AbortSignal.timeout(15000) });
+      } else {
+        throw signedErr;
+      }
+    }
+
+    if (!response.ok && response.status !== 404 && config.customDomain) {
+      try {
+        const fallbackResp = await fetch(buildPublicUrl(config, objectKey), { signal: AbortSignal.timeout(15000) });
+        if (fallbackResp.ok || fallbackResp.status === 404) {
+          response = fallbackResp;
+        }
+      } catch { /* ignore */ }
+    }
 
     if (!response.ok) {
       if (response.status === 404) {

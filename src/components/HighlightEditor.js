@@ -67,11 +67,6 @@ export default function HighlightEditor({ highlight, onUpdate, onDelete, onClose
     const tagsObj = {};
     tags.forEach(t => tagsObj[t] = 1);
     
-    // Auto-append readerq tag
-    if (!tagsObj['readerq']) {
-      tagsObj['readerq'] = 1;
-    }
-    
     onUpdate(highlight.id, { note, tags: tagsObj });
     onClose();
   };

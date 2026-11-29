@@ -255,15 +255,24 @@ data class ReadwiseReviewItem(
     val highlight: ReadwiseReviewHighlightDetail? = null,
     val text: String? = null,
     val note: String? = null,
+    val color: String? = null,
     val title: String? = null,
     val author: String? = null,
-    val source_url: String? = null
+    val url: String? = null,
+    val source_url: String? = null,
+    val image_url: String? = null,
+    val category: String? = null,
+    val location: Int? = null,
+    val highlighted_at: String? = null,
+    val tags: List<ReadwiseExportTagItem> = emptyList()
 )
 
 @Serializable
 data class ReadwiseReviewResponse(
     val review_id: Long? = null,
     val review_url: String? = null,
+    val review_completed: Boolean? = null,
+    val highlights: List<ReadwiseReviewItem> = emptyList(),
     val review_items: List<ReadwiseReviewItem>? = null,
     val results: List<ReadwiseReviewItem>? = null
 )

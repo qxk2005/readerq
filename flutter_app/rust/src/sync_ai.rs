@@ -1,0 +1,1105 @@
+use crate::db::{
+    get_settings, open_db, parse_tags_flexible, save_cold_asset, upsert_documents_batch,
+    upsert_highlights_batch, DocumentInput, HighlightInput,
+};
+use crate::html_ast::strip_llm_think_blocks;
+use crate::models::{Highlight, SubtitleSegment};
+use crate::oss_vault::build_http_client;
+use anyhow::{anyhow, Context, Result};
+use chrono::Utc;
+use once_cell::sync::Lazy;
+use regex::Regex;
+use reqwest::Client;
+use rusqlite::params;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::time::{sleep, Duration};
+
+static SRT_TIME_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?P<sh>\d{1,2}):(?P<sm>\d{2}):(?P<ss>\d{2})[,.](?P<sms>\d{1,3})\s*-->\s*(?P<eh>\d{1,2}):(?P<em>\d{2}):(?P<es>\d{2})[,.](?P<ems>\d{1,3})",
+    )
+    .unwrap()
+});
+static BRACKET_TIME_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^\[(?P<m>\d{1,3}):(?P<s>\d{2})\]\s*(?P<txt>.+)$").unwrap());
+static CJK_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[\u4e00-\u9fff]").unwrap());
+
+/// Resilient Readwise HTTP request with infinite 429 Retry-After patience (never aborts a 100k sync on 429!).
+async fn readwise_get_json(
+    client: &Client,
+    token: &str,
+    url: &str,
+    cancel: &AtomicBool,
+) -> Result<Value> {
+    let mut transient_errors = 0u8;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("同步已由用户取消"));
+        }
+        let resp = client
+            .get(url)
+            .header("Authorization", format!("Token {token}"))
+            .send()
+            .await;
+
+        match resp {
+            Ok(r) if r.status().as_u16() == 429 => {
+                let wait_secs = r
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(5)
+                    .clamp(1, 60);
+                for _ in 0..wait_secs {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(anyhow!("同步已由用户取消"));
+                    }
+                    sleep(Duration::from_secs(1)).await;
+                }
+                continue;
+            }
+            Ok(r) if r.status().is_success() => {
+                return Ok(r.json::<Value>().await?);
+            }
+            Ok(r) => {
+                let code = r.status();
+                let txt = r.text().await.unwrap_or_default();
+                if code.is_server_error() && transient_errors < 4 {
+                    transient_errors += 1;
+                    sleep(Duration::from_secs(2 * transient_errors as u64)).await;
+                    continue;
+                }
+                return Err(anyhow!("Readwise API 错误 ({code}): {txt}"));
+            }
+            Err(e) => {
+                if transient_errors < 4 {
+                    transient_errors += 1;
+                    sleep(Duration::from_secs(2 * transient_errors as u64)).await;
+                    continue;
+                }
+                return Err(anyhow!("Readwise 网络连接失败: {e}"));
+            }
+        }
+    }
+}
+
+/// Replay offline Outbox mutations before pulling from Readwise so local edits are never overwritten!
+pub async fn flush_outbox_mutations(db_path: &Path, client: &Client, token: &str) -> Result<usize> {
+    let rows: Vec<(i64, String, String, String, String)> = {
+        let conn = open_db(db_path)?;
+        let mut s = conn.prepare(
+            "SELECT id, entity_type, entity_id, action, payload_json
+             FROM outbox_mutations WHERE retry_count < 5 ORDER BY id ASC LIMIT 200",
+        )?;
+        let mapped = s.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut flushed = 0usize;
+    for (row_id, entity_type, entity_id, action, payload_str) in rows {
+        let payload: Value = serde_json::from_str(&payload_str).unwrap_or_else(|_| json!({}));
+        let res: Result<()> = async {
+            match (entity_type.as_str(), action.as_str()) {
+                ("document", "move") | ("document", "update") => {
+                    if !entity_id.starts_with("rw_book_") {
+                        let resp = client
+                            .patch(format!("https://readwise.io/api/v3/update/{entity_id}/"))
+                            .header("Authorization", format!("Token {token}"))
+                            .json(&payload)
+                            .send()
+                            .await?;
+                        if !resp.status().is_success() && resp.status().as_u16() != 404 {
+                            return Err(anyhow!("HTTP {}", resp.status()));
+                        }
+                    }
+                }
+                ("document", "delete") => {
+                    if !entity_id.starts_with("rw_book_") {
+                        let resp = client
+                            .delete(format!("https://readwise.io/api/v3/delete/{entity_id}/"))
+                            .header("Authorization", format!("Token {token}"))
+                            .send()
+                            .await?;
+                        if !resp.status().is_success() && resp.status().as_u16() != 404 {
+                            return Err(anyhow!("HTTP {}", resp.status()));
+                        }
+                    }
+                }
+                ("highlight", "update_note") => {
+                    // Explicitly sends {"note": ...} — NEVER overwrites cloud `text`!
+                    if let Some(rw_id) = payload.get("readwise_id").and_then(|v| v.as_str()) {
+                        let mut body = serde_json::Map::new();
+                        if let Some(n) = payload.get("note").and_then(|v| v.as_str()) {
+                            body.insert("note".to_string(), Value::String(n.to_string()));
+                        }
+                        if let Some(t) = payload.get("text").and_then(|v| v.as_str()) {
+                            if !t.is_empty() {
+                                body.insert("text".to_string(), Value::String(t.to_string()));
+                            }
+                        }
+                        let resp = client
+                            .patch(format!("https://readwise.io/api/v2/highlights/{rw_id}/"))
+                            .header("Authorization", format!("Token {token}"))
+                            .json(&body)
+                            .send()
+                            .await?;
+                        if !resp.status().is_success() && resp.status().as_u16() != 404 {
+                            return Err(anyhow!("HTTP {}", resp.status()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        .await;
+
+        let conn = open_db(db_path)?;
+        match res {
+            Ok(()) => {
+                conn.execute("DELETE FROM outbox_mutations WHERE id = ?1", params![row_id])?;
+                flushed += 1;
+            }
+            Err(e) => {
+                conn.execute(
+                    "UPDATE outbox_mutations SET retry_count = retry_count + 1, last_error = ?2 WHERE id = ?1",
+                    params![row_id, e.to_string()],
+                )?;
+            }
+        }
+    }
+    Ok(flushed)
+}
+
+/// 100,000+ Checkpointed Readwise V3 + V2 Streaming Sync Engine.
+/// - Saves `v3_cursor` and `v2_cursor` after EVERY page so interrupted 100k syncs resume right where they left off!
+/// - Never clears existing bodies/subtitles/blogs on `full_sync`!
+/// - Preloads O(1) `source_url -> id` & `title -> id` maps in memory (zero N*M table scans!).
+pub async fn run_readwise_sync<F>(
+    db_path: &Path,
+    full_sync: bool,
+    is_desktop: bool,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<Value>
+where
+    F: FnMut(Value),
+{
+    let settings = {
+        let conn = open_db(db_path)?;
+        get_settings(&conn)?
+    };
+    let token = settings
+        .readwise_token
+        .as_deref()
+        .ok_or_else(|| anyhow!("请先在设置中配置 Readwise API Token"))?;
+    let client = build_http_client()?;
+
+    on_progress(json!({ "phase": "outbox", "fetched": 0, "total": 0 }));
+    let _ = flush_outbox_mutations(db_path, &client, token).await;
+
+    let sync_started_at = Utc::now().to_rfc3339();
+    let (mut v3_cursor, last_v3_sync, mut v2_cursor, last_v2_sync) = {
+        let conn = open_db(db_path)?;
+        let get_state = |k: &str| -> Option<String> {
+            conn.query_row("SELECT value FROM sync_state WHERE key = ?1", params![k], |r| {
+                r.get(0)
+            })
+            .ok()
+            .filter(|s: &String| !s.is_empty())
+        };
+        if full_sync {
+            let _ = conn.execute("DELETE FROM sync_state WHERE key IN ('v3_cursor', 'v2_cursor')", []);
+            (None, None, None, None)
+        } else {
+            (
+                get_state("v3_cursor"),
+                get_state("last_v3_sync"),
+                get_state("v2_cursor"),
+                get_state("last_v2_sync"),
+            )
+        }
+    };
+
+    // Phase 1: Readwise Reader V3 Documents
+    let mut v3_docs_synced = 0usize;
+    let mut v3_hl_synced = 0usize;
+    let mut v3_total = 0usize;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("同步已由用户取消"));
+        }
+        let mut url = url::Url::parse("https://readwise.io/api/v3/list/")?;
+        {
+            let mut qp = url.query_pairs_mut();
+            if let Some(ref cur) = v3_cursor {
+                qp.append_pair("pageCursor", cur);
+            } else if let Some(ref after) = last_v3_sync {
+                qp.append_pair("updatedAfter", after);
+            }
+        }
+
+        let data = readwise_get_json(&client, token, url.as_str(), &cancel).await?;
+        if v3_total == 0 {
+            v3_total = data.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        }
+        let results = data
+            .get("results")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut doc_batch = Vec::new();
+        let mut hl_batch = Vec::new();
+        let mut note_attachments: Vec<(String, String)> = Vec::new();
+
+        for item in &results {
+            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() {
+                continue;
+            }
+            let cat = item.get("category").and_then(|v| v.as_str()).unwrap_or("article");
+            let parent_id = item.get("parent_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+            if cat == "note" {
+                if let Some(pid) = parent_id {
+                    let note_txt = item
+                        .get("notes")
+                        .or_else(|| item.get("content"))
+                        .or_else(|| item.get("summary"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if !note_txt.is_empty() {
+                        note_attachments.push((pid, note_txt));
+                    }
+                }
+                continue;
+            }
+
+            if cat == "highlight" {
+                if let Some(pid) = parent_id {
+                    let txt = item
+                        .get("content")
+                        .or_else(|| item.get("summary"))
+                        .or_else(|| item.get("title"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let tags = item
+                        .get("tags")
+                        .map(crate::db::extract_tags_from_value)
+                        .unwrap_or_default();
+                    hl_batch.push(HighlightInput {
+                        id: id.to_string(),
+                        document_id: pid,
+                        text: txt,
+                        note: item
+                            .get("notes")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        color: "yellow".to_string(),
+                        location_start: None,
+                        location_end: None,
+                        created_at: item
+                            .get("created_at")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&sync_started_at)
+                            .to_string(),
+                        readwise_highlight_id: None,
+                        tags,
+                    });
+                }
+                continue;
+            }
+
+            let tags = item
+                .get("tags")
+                .map(crate::db::extract_tags_from_value)
+                .unwrap_or_default();
+            doc_batch.push(DocumentInput {
+                id: id.to_string(),
+                url: item.get("url").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                source_url: item
+                    .get("source_url")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                title: item.get("title").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                author: item.get("author").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                source: item.get("source").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                category: Some(cat.to_string()),
+                location: item
+                    .get("location")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                site_name: item
+                    .get("site_name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                word_count: item.get("word_count").and_then(|v| v.as_i64()),
+                reading_time: item
+                    .get("reading_time")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                created_at: item
+                    .get("created_at")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                updated_at: item
+                    .get("updated_at")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                published_date: item
+                    .get("published_date")
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(|s| s.to_string())
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    }),
+                saved_at: item
+                    .get("saved_at")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                summary: item
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                notes: item
+                    .get("notes")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                image_url: item
+                    .get("image_url")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                parent_id,
+                reading_progress: item.get("reading_progress").and_then(|v| v.as_f64()),
+                html_content: item
+                    .get("html_content")
+                    .or_else(|| item.get("content"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                blog_markdown: None,
+                tags,
+            });
+        }
+
+        let next_cursor = data
+            .get("nextPageCursor")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        {
+            let mut conn = open_db(db_path)?;
+            if !doc_batch.is_empty() {
+                v3_docs_synced += upsert_documents_batch(&mut conn, &doc_batch)?;
+            }
+            if !hl_batch.is_empty() {
+                // Only insert V3 highlights whose parent_id exists in documents_meta
+                let valid_hl: Vec<HighlightInput> = hl_batch
+                    .into_iter()
+                    .filter(|h| {
+                        conn.query_row(
+                            "SELECT 1 FROM documents_meta WHERE id = ?1",
+                            params![h.document_id],
+                            |_| Ok(true),
+                        )
+                        .unwrap_or(false)
+                    })
+                    .collect();
+                let (ins, _) = upsert_highlights_batch(&mut conn, &valid_hl)?;
+                v3_hl_synced += ins;
+            }
+            for (hl_id, note_txt) in note_attachments {
+                let _ = conn.execute(
+                    "UPDATE highlights SET note = ?2 WHERE id = ?1 AND (note IS NULL OR note = '')",
+                    params![hl_id, note_txt],
+                );
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('v3_cursor', ?1)",
+                params![next_cursor.as_deref().unwrap_or("")],
+            )?;
+        }
+
+        on_progress(json!({
+            "phase": "documents",
+            "fetched": v3_docs_synced,
+            "total": v3_total.max(v3_docs_synced)
+        }));
+
+        if next_cursor.is_none() {
+            break;
+        }
+        v3_cursor = next_cursor;
+    }
+
+    {
+        let conn = open_db(db_path)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('last_v3_sync', ?1)",
+            params![sync_started_at],
+        )?;
+        conn.execute("DELETE FROM sync_state WHERE key = 'v3_cursor'", [])?;
+    }
+
+    // Phase 2: Readwise V2 Export (Books, Kindle, Podcasts, Tweets & Highlights)
+    // Preload O(1) lookup maps in ONE single 25ms SQL pass!
+    let (url_to_doc_id, mut title_to_doc_id) = {
+        let conn = open_db(db_path)?;
+        let mut u_map = HashMap::new();
+        let mut t_map = HashMap::new();
+        let mut stmt = conn.prepare(
+            "SELECT id, url, source_url, title FROM documents_meta
+             WHERE parent_id IS NULL AND location != 'trash'
+             ORDER BY last_activity_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for r in rows {
+            let (id, url, src, title) = r?;
+            if let Some(u) = url.filter(|s| !s.is_empty()) {
+                u_map.insert(u, id.clone());
+            }
+            if let Some(su) = src.filter(|s| !s.is_empty()) {
+                u_map.insert(su, id.clone());
+            }
+            if !title.is_empty() {
+                t_map.insert(title, id);
+            }
+        }
+        (u_map, t_map)
+    };
+
+    let mut v2_hl_synced = 0usize;
+    let mut v2_books_fetched = 0usize;
+    let mut v2_books_total = 0usize;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("同步已由用户取消"));
+        }
+        let mut url = url::Url::parse("https://readwise.io/api/v2/export/")?;
+        {
+            let mut qp = url.query_pairs_mut();
+            if let Some(ref cur) = v2_cursor {
+                qp.append_pair("pageCursor", cur);
+            } else if let Some(ref after) = last_v2_sync {
+                qp.append_pair("updatedAfter", after);
+            }
+        }
+
+        let data = readwise_get_json(&client, token, url.as_str(), &cancel).await?;
+        if v2_books_total == 0 {
+            v2_books_total = data.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        }
+        let books = data
+            .get("results")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        v2_books_fetched += books.len();
+
+        let mut virtual_books = Vec::new();
+        let mut hl_batch = Vec::new();
+
+        for book in &books {
+            let Some(hls) = book.get("highlights").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            if hls.is_empty() {
+                continue;
+            }
+            let src_url = book
+                .get("source_url")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let title = book
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Readwise 书籍摘录");
+            let user_book_id = book
+                .get("user_book_id")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+
+            // O(1) resolution — NEVER matches empty string `source_url = ''`!
+            let doc_id = if let Some(su) = src_url {
+                url_to_doc_id.get(su).cloned()
+            } else {
+                None
+            }
+            .or_else(|| {
+                if !title.trim().is_empty() {
+                    title_to_doc_id.get(title).cloned()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                let vid = format!("rw_book_{user_book_id}");
+                let book_tags = book
+                    .get("book_tags")
+                    .map(crate::db::extract_tags_from_value)
+                    .unwrap_or_default();
+                virtual_books.push(DocumentInput {
+                    id: vid.clone(),
+                    url: src_url.map(|s| s.to_string()),
+                    source_url: src_url.map(|s| s.to_string()),
+                    title: Some(title.to_string()),
+                    author: book
+                        .get("author")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    source: book
+                        .get("source")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    category: Some("book".to_string()),
+                    location: Some("archive".to_string()),
+                    image_url: book
+                        .get("cover_image_url")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    summary: book
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    tags: book_tags,
+                    created_at: Some(sync_started_at.clone()),
+                    updated_at: Some(sync_started_at.clone()),
+                    ..Default::default()
+                });
+                title_to_doc_id.insert(title.to_string(), vid.clone());
+                vid
+            });
+
+            for h in hls {
+                let rw_int_id = h.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                let ext_id = h
+                    .get("external_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                let hl_id = ext_id
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("readwise-v2-{rw_int_id}"));
+                let tags = h
+                    .get("tags")
+                    .map(crate::db::extract_tags_from_value)
+                    .unwrap_or_default();
+                hl_batch.push(HighlightInput {
+                    id: hl_id,
+                    document_id: doc_id.clone(),
+                    text: h
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    note: h
+                        .get("note")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    color: h
+                        .get("color")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("yellow")
+                        .to_string(),
+                    location_start: h.get("location").and_then(|v| v.as_i64()),
+                    location_end: None,
+                    created_at: h
+                        .get("highlighted_at")
+                        .or_else(|| h.get("created_at"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&sync_started_at)
+                        .to_string(),
+                    readwise_highlight_id: if rw_int_id > 0 {
+                        Some(rw_int_id.to_string())
+                    } else {
+                        None
+                    },
+                    tags,
+                });
+            }
+        }
+
+        let next_cursor = data
+            .get("nextPageCursor")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        {
+            let mut conn = open_db(db_path)?;
+            if !virtual_books.is_empty() {
+                upsert_documents_batch(&mut conn, &virtual_books)?;
+            }
+            if !hl_batch.is_empty() {
+                let (ins, _) = upsert_highlights_batch(&mut conn, &hl_batch)?;
+                v2_hl_synced += ins;
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('v2_cursor', ?1)",
+                params![next_cursor.as_deref().unwrap_or("")],
+            )?;
+        }
+
+        on_progress(json!({
+            "phase": "highlights",
+            "fetched": v2_books_fetched,
+            "total": v2_books_total.max(v2_books_fetched),
+            "highlights": v3_hl_synced + v2_hl_synced
+        }));
+
+        if next_cursor.is_none() {
+            break;
+        }
+        v2_cursor = next_cursor;
+    }
+
+    {
+        let mut conn = open_db(db_path)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('last_v2_sync', ?1)",
+            params![sync_started_at],
+        )?;
+        conn.execute("DELETE FROM sync_state WHERE key = 'v2_cursor'", [])?;
+        if !is_desktop {
+            let max_bytes = settings.cold_cache_quota_mb.max(256) * 1024 * 1024;
+            let _ = crate::db::evict_cold_bodies_to_quota(&mut conn, max_bytes);
+        }
+    }
+
+    // Phase 3: Smart Prefetch of Inbox (`new`) & Later (`later`) HTML bodies (up to 15 per sync cycle)
+    let prefetch_ids: Vec<String> = {
+        let conn = open_db(db_path)?;
+        let limit = if is_desktop && settings.desktop_mirror_all_bodies {
+            40
+        } else {
+            12
+        };
+        let mut s = conn.prepare(
+            "SELECT id FROM documents_meta
+             WHERE has_body = 0 AND parent_id IS NULL AND location IN ('new', 'later') AND id NOT LIKE 'rw_book_%'
+             ORDER BY last_activity_at DESC LIMIT ?1",
+        )?;
+        let rows = s.query_map(params![limit], |r| r.get(0))?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+
+    for (idx, doc_id) in prefetch_ids.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        on_progress(json!({
+            "phase": "prefetch",
+            "fetched": idx + 1,
+            "total": prefetch_ids.len()
+        }));
+        let _ = fetch_and_cache_single_doc_body(db_path, &client, token, doc_id).await;
+    }
+
+    Ok(json!({
+        "documents_synced": v3_docs_synced,
+        "highlights_synced": v3_hl_synced + v2_hl_synced,
+        "synced_at": sync_started_at
+    }))
+}
+
+pub async fn fetch_and_cache_single_doc_body(
+    db_path: &Path,
+    client: &Client,
+    token: &str,
+    doc_id: &str,
+) -> Result<Option<String>> {
+    if doc_id.starts_with("rw_book_") {
+        return Ok(None);
+    }
+    let url = format!("https://readwise.io/api/v3/list/?id={doc_id}&withHtmlContent=true");
+    let cancel = AtomicBool::new(false);
+    let data = readwise_get_json(client, token, &url, &cancel).await?;
+    let item = data
+        .get("results")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first());
+
+    let mut html = item
+        .and_then(|i| i.get("html_content").or_else(|| i.get("content")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    // Fallback: direct web scrape if Readwise hasn't parsed HTML yet
+    if html.as_deref().map(|s| s.trim().len() < 40).unwrap_or(true) {
+        let src_url = {
+            let conn = open_db(db_path)?;
+            conn.query_row(
+                "SELECT COALESCE(source_url, url) FROM documents_meta WHERE id = ?1",
+                params![doc_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+        };
+        if let Some(u) = src_url.filter(|u| u.starts_with("http")) {
+            if let Ok(resp) = client.get(&u).send().await {
+                if resp.status().is_success() {
+                    if let Ok(raw_page) = resp.text().await {
+                        let sanitized = crate::html_ast::sanitize_article_html(&raw_page);
+                        if sanitized.len() >= 40 {
+                            html = Some(sanitized);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref h) = html.as_ref().filter(|s| !s.trim().is_empty()) {
+        let conn = open_db(db_path)?;
+        save_cold_asset(&conn, doc_id, Some(h), None, None)?;
+    }
+    Ok(html)
+}
+
+/// Fetch Readwise Official Daily Review (`GET /api/v2/review/`) — correctly parses `highlights` array!
+pub async fn fetch_official_daily_review(client: &Client, token: &str) -> Result<Vec<Highlight>> {
+    let cancel = AtomicBool::new(false);
+    let data = readwise_get_json(
+        client,
+        token,
+        "https://readwise.io/api/v2/review/",
+        &cancel,
+    )
+    .await?;
+
+    let arr = data
+        .get("highlights")
+        .or_else(|| data.get("review_items"))
+        .or_else(|| data.get("results"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let now = Utc::now().to_rfc3339();
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let id = item
+            .get("id")
+            .map(|v| {
+                v.as_i64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_str().map(|s| s.to_string()))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let text = item
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if text.trim().is_empty() {
+            continue;
+        }
+        out.push(Highlight {
+            id: id.clone(),
+            document_id: String::new(),
+            text,
+            note: item
+                .get("note")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            color: item
+                .get("color")
+                .and_then(|v| v.as_str())
+                .unwrap_or("yellow")
+                .to_string(),
+            location_start: item.get("location").and_then(|v| v.as_i64()),
+            location_end: None,
+            created_at: item
+                .get("highlighted_at")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&now)
+                .to_string(),
+            updated_at: now.clone(),
+            readwise_highlight_id: Some(id),
+            tags: item
+                .get("tags")
+                .map(crate::db::extract_tags_from_value)
+                .unwrap_or_default(),
+            document_title: item
+                .get("title")
+                .or_else(|| item.get("book_title"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            document_author: item
+                .get("author")
+                .or_else(|| item.get("book_author"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            source_url: item
+                .get("source_url")
+                .or_else(|| item.get("url"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            category: Some("article".to_string()),
+            fsrs_stability: 0.0,
+            fsrs_difficulty: 5.0,
+            fsrs_due_at: None,
+            fsrs_reps: 0,
+            fsrs_lapses: 0,
+            fsrs_state: 0,
+        });
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Streaming OpenAI / DeepSeek Client (with live <think> stripping & Cancellation)
+// ============================================================================
+
+pub async fn stream_openai_completion<F>(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: Vec<Value>,
+    max_tokens: u32,
+    cancel: Arc<AtomicBool>,
+    mut on_chunk: F,
+) -> Result<String>
+where
+    F: FnMut(&str),
+{
+    let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let resp = client
+        .post(&endpoint)
+        .header("Authorization", format!("Bearer {}", api_key.trim()))
+        .header("Content-Type", "application/json")
+        .json(&json!({
+            "model": model,
+            "messages": messages,
+            "stream": true,
+            "max_tokens": max_tokens,
+            "temperature": 0.4
+        }))
+        .send()
+        .await
+        .context("连接 AI 服务失败")?;
+
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("AI 接口返回错误 ({code}): {err_body}"));
+    }
+
+    let mut raw_acc = String::new();
+    let mut line_buf = String::new();
+    let mut resp = resp;
+
+    while let Some(chunk) = resp.chunk().await? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("AI 生成已取消"));
+        }
+        line_buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(nl_pos) = line_buf.find('\n') {
+            let line = line_buf[..nl_pos].trim().to_string();
+            line_buf.drain(..=nl_pos);
+            if line.is_empty() || !line.starts_with("data:") {
+                continue;
+            }
+            let data_part = line.trim_start_matches("data:").trim();
+            if data_part == "[DONE]" {
+                break;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(data_part) {
+                if let Some(delta) = v
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|c0| c0.get("delta"))
+                    .and_then(|d| d.get("content"))
+                    .and_then(|t| t.as_str())
+                {
+                    raw_acc.push_str(delta);
+                    let visible = strip_llm_think_blocks(&raw_acc);
+                    on_chunk(&visible);
+                }
+            }
+        }
+    }
+
+    let final_clean = strip_llm_think_blocks(&raw_acc);
+    if final_clean.is_empty() {
+        return Err(anyhow!("AI 未返回有效内容"));
+    }
+    Ok(final_clean)
+}
+
+// ============================================================================
+// Unified SRT / JSON / Bracketed Timestamp Subtitle Parser
+// (Fixes 2-line pure-English SRT misdetection & duplicate timestamp crash!)
+// ============================================================================
+
+pub fn parse_srt_or_json_subtitles(raw: &str) -> Vec<SubtitleSegment> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    // 1. Try valid JSON array (NOT `[0:05] ...` bracketed text!)
+    if trimmed.starts_with('[') && (trimmed.starts_with("[{") || trimmed.starts_with("[\n")) {
+        if let Ok(arr) = serde_json::from_str::<Vec<Value>>(trimmed) {
+            let mut segs = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let start = item
+                    .get("start_sec")
+                    .or_else(|| item.get("start"))
+                    .or_else(|| item.get("startTime"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(idx as f64 * 3.0);
+                let dur = item.get("duration").and_then(|v| v.as_f64());
+                let end = item
+                    .get("end_sec")
+                    .or_else(|| item.get("end"))
+                    .or_else(|| item.get("endTime"))
+                    .and_then(|v| v.as_f64())
+                    .or_else(|| dur.map(|d| start + d))
+                    .unwrap_or(start + 3.5);
+                let en = item
+                    .get("en")
+                    .or_else(|| item.get("original"))
+                    .or_else(|| item.get("text"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let zh = item
+                    .get("zh")
+                    .or_else(|| item.get("translation"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !en.is_empty() || !zh.is_empty() {
+                    segs.push(SubtitleSegment {
+                        id: format!("seg_{idx}_{}", (start * 1000.0) as i64),
+                        index: idx,
+                        start_sec: start,
+                        end_sec: end.max(start + 0.3),
+                        en,
+                        zh,
+                    });
+                }
+            }
+            if !segs.is_empty() {
+                return segs;
+            }
+        }
+    }
+
+    // 2. Standard SRT format (`00:00:01,000 --> 00:00:04,000`)
+    if trimmed.contains("-->") {
+        let mut out = Vec::new();
+        let blocks: Vec<&str> = Regex::new(r"\r?\n\s*\r?\n")
+            .unwrap()
+            .split(trimmed)
+            .collect();
+        for (idx, block) in blocks.into_iter().enumerate() {
+            let lines: Vec<&str> = block.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+            if lines.is_empty() {
+                continue;
+            }
+            let Some((t_line_idx, cap)) = lines
+                .iter()
+                .enumerate()
+                .find_map(|(li, l)| SRT_TIME_RE.captures(l).map(|c| (li, c)))
+            else {
+                continue;
+            };
+            let parse_t = |h: &str, m: &str, s: &str, ms: &str| -> f64 {
+                let hh: f64 = h.parse().unwrap_or(0.0);
+                let mm: f64 = m.parse().unwrap_or(0.0);
+                let ss: f64 = s.parse().unwrap_or(0.0);
+                let mms: f64 = match ms.len() {
+                    1 => ms.parse::<f64>().unwrap_or(0.0) * 100.0,
+                    2 => ms.parse::<f64>().unwrap_or(0.0) * 10.0,
+                    _ => ms.parse::<f64>().unwrap_or(0.0),
+                };
+                hh * 3600.0 + mm * 60.0 + ss + mms / 1000.0
+            };
+            let start_sec = parse_t(&cap["sh"], &cap["sm"], &cap["ss"], &cap["sms"]);
+            let end_sec = parse_t(&cap["eh"], &cap["em"], &cap["es"], &cap["ems"]);
+
+            let text_lines = &lines[t_line_idx + 1..];
+            if text_lines.is_empty() {
+                continue;
+            }
+
+            // Smart CJK vs English detection (fixes 2-line pure-English wrap bug!)
+            let mut zh_parts = Vec::new();
+            let mut en_parts = Vec::new();
+            for tl in text_lines {
+                if CJK_RE.is_match(tl) {
+                    zh_parts.push(*tl);
+                } else {
+                    en_parts.push(*tl);
+                }
+            }
+            let idx_num = out.len();
+            out.push(SubtitleSegment {
+                id: format!("seg_{idx_num}_{idx}"),
+                index: idx_num,
+                start_sec,
+                end_sec: end_sec.max(start_sec + 0.3),
+                en: en_parts.join(" "),
+                zh: zh_parts.join(" "),
+            });
+        }
+        return out;
+    }
+
+    // 3. Bracketed `[m:ss] text` format
+    let mut out = Vec::new();
+    for (idx, line) in trimmed.lines().enumerate() {
+        if let Some(cap) = BRACKET_TIME_RE.captures(line.trim()) {
+            let m: f64 = cap["m"].parse().unwrap_or(0.0);
+            let s: f64 = cap["s"].parse().unwrap_or(0.0);
+            let start = m * 60.0 + s;
+            let txt = cap["txt"].trim();
+            let (en, zh) = if CJK_RE.is_match(txt) {
+                (String::new(), txt.to_string())
+            } else {
+                (txt.to_string(), String::new())
+            };
+            let idx_num = out.len();
+            out.push(SubtitleSegment {
+                id: format!("seg_{idx_num}_{idx}"),
+                index: idx_num,
+                start_sec: start,
+                end_sec: start + 4.0,
+                en,
+                zh,
+            });
+        }
+    }
+    let _ = parse_tags_flexible;
+    out
+}

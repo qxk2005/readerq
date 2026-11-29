@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
-import { saveZenReadRating, getZenReadExportData } from '@/lib/db';
-import { uploadZenReadProfileToOss } from '@/lib/oss';
+import { saveZenReadRating, getZenReadExportData, importZenReadData } from '@/lib/db';
+import { uploadZenReadProfileToOss, downloadZenReadProfileFromOss } from '@/lib/oss';
 
 export async function POST(request) {
   try {
@@ -19,15 +19,19 @@ export async function POST(request) {
       feedbackTags
     });
 
-    // 2. 异步同步偏好文件至阿里云 OSS
-    try {
-      const exportData = getZenReadExportData();
-      uploadZenReadProfileToOss(exportData).catch(err => {
-        console.warn('禅阅读评价后台上传 OSS 异常 (无碍本地操作):', err.message);
-      });
-    } catch (e) {
-      /* ignore OSS error */
-    }
+    // 2. 异步先拉取合并云端偏好再导出上传至阿里云 OSS，防止多设备覆盖
+    (async () => {
+      try {
+        const pullRes = await downloadZenReadProfileFromOss();
+        if (pullRes.success && pullRes.data) {
+          importZenReadData(pullRes.data);
+        }
+        const exportData = getZenReadExportData();
+        await uploadZenReadProfileToOss(exportData);
+      } catch (err) {
+        console.warn('禅阅读评价后台同步 OSS 异常 (无碍本地操作):', err.message);
+      }
+    })();
 
     return NextResponse.json({
       success: true,

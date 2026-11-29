@@ -1,0 +1,1745 @@
+use crate::compression::{compress_text, decompress_text, text_fingerprint};
+use crate::html_ast::{align_highlights_to_plain_text, parse_html_to_blocks, parse_markdown_to_blocks};
+use crate::models::{
+    AppSettings, DocumentFull, DocumentMeta, DocumentQuery, Highlight, LibraryStats,
+    MigrationReport, SubtitleSegment, TagStat,
+};
+use anyhow::{Context, Result};
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+pub fn open_db(db_path: &Path) -> Result<Connection> {
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    let conn = Connection::open(db_path)
+        .with_context(|| format!("Failed to open SQLite DB at {}", db_path.display()))?;
+
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -64000;
+        PRAGMA mmap_size = 268435456;
+        PRAGMA foreign_keys = ON;
+        PRAGMA busy_timeout = 5000;
+        ",
+    )?;
+
+    init_schema(&conn)?;
+    Ok(conn)
+}
+
+fn init_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        -- 1. Hot metadata table (NO inline html_content or blog_content!)
+        CREATE TABLE IF NOT EXISTS documents_meta (
+            id TEXT PRIMARY KEY,
+            url TEXT,
+            source_url TEXT,
+            title TEXT NOT NULL DEFAULT '',
+            author TEXT,
+            source TEXT,
+            category TEXT NOT NULL DEFAULT 'article',
+            location TEXT NOT NULL DEFAULT 'new',
+            site_name TEXT,
+            word_count INTEGER NOT NULL DEFAULT 0,
+            reading_time TEXT,
+            created_at TEXT,
+            updated_at TEXT,
+            published_date TEXT,
+            summary TEXT,
+            notes TEXT,
+            image_url TEXT,
+            parent_id TEXT,
+            reading_progress REAL NOT NULL DEFAULT 0.0,
+            last_activity_at TEXT NOT NULL DEFAULT '',
+            highlights_count INTEGER NOT NULL DEFAULT 0,
+            has_body INTEGER NOT NULL DEFAULT 0,
+            has_blog INTEGER NOT NULL DEFAULT 0,
+            has_subtitles INTEGER NOT NULL DEFAULT 0,
+            tags_csv TEXT NOT NULL DEFAULT '',
+            synced_at TEXT
+        );
+
+        -- Covering & composite indexes for sub-millisecond 100k+ queries
+        CREATE INDEX IF NOT EXISTS idx_docs_loc_activity
+            ON documents_meta(location, last_activity_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_docs_active_activity
+            ON documents_meta(last_activity_at DESC)
+            WHERE parent_id IS NULL AND location NOT IN ('trash', 'archive');
+        CREATE INDEX IF NOT EXISTS idx_docs_cat_activity
+            ON documents_meta(category, last_activity_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_docs_source_url
+            ON documents_meta(source_url) WHERE source_url IS NOT NULL AND source_url != '';
+        CREATE INDEX IF NOT EXISTS idx_docs_url
+            ON documents_meta(url) WHERE url IS NOT NULL AND url != '';
+        CREATE INDEX IF NOT EXISTS idx_docs_title
+            ON documents_meta(title) WHERE title != '';
+        CREATE INDEX IF NOT EXISTS idx_docs_highlighted
+            ON documents_meta(highlights_count, last_activity_at DESC) WHERE highlights_count > 0;
+
+        -- 2. Cold compressed body storage (zlib RQZ1 blobs)
+        CREATE TABLE IF NOT EXISTS document_bodies (
+            document_id TEXT PRIMARY KEY REFERENCES documents_meta(id) ON DELETE CASCADE,
+            html_z BLOB,
+            blog_z BLOB,
+            subtitles_z BLOB,
+            html_bytes INTEGER NOT NULL DEFAULT 0,
+            last_accessed_at TEXT NOT NULL,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_bodies_lru
+            ON document_bodies(pinned, last_accessed_at ASC);
+
+        -- 3. Highlights table with O(1) fingerprint deduplication & FSRS v4.5 state
+        CREATE TABLE IF NOT EXISTS highlights (
+            id TEXT PRIMARY KEY,
+            document_id TEXT NOT NULL REFERENCES documents_meta(id) ON DELETE CASCADE,
+            text TEXT NOT NULL,
+            text_fp TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            color TEXT NOT NULL DEFAULT 'yellow',
+            location_start INTEGER,
+            location_end INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            readwise_highlight_id TEXT,
+            tags_csv TEXT NOT NULL DEFAULT '',
+            fsrs_stability REAL NOT NULL DEFAULT 0.0,
+            fsrs_difficulty REAL NOT NULL DEFAULT 5.0,
+            fsrs_due_at TEXT,
+            fsrs_reps INTEGER NOT NULL DEFAULT 0,
+            fsrs_lapses INTEGER NOT NULL DEFAULT 0,
+            fsrs_state INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_hl_doc_loc
+            ON highlights(document_id, location_start ASC, created_at ASC);
+        CREATE INDEX IF NOT EXISTS idx_hl_doc_fp
+            ON highlights(document_id, text_fp);
+        CREATE INDEX IF NOT EXISTS idx_hl_rw_id
+            ON highlights(readwise_highlight_id) WHERE readwise_highlight_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_hl_created
+            ON highlights(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_hl_fsrs_due
+            ON highlights(fsrs_due_at ASC);
+
+        -- 4. Normalized tags & join tables (eliminates 200k JSON.parse loops!)
+        CREATE TABLE IF NOT EXISTS tags (
+            key TEXT PRIMARY KEY,
+            name TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS document_tags (
+            document_id TEXT NOT NULL REFERENCES documents_meta(id) ON DELETE CASCADE,
+            tag_key TEXT NOT NULL,
+            used_at TEXT,
+            PRIMARY KEY (document_id, tag_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_doctags_tag ON document_tags(tag_key, document_id);
+
+        CREATE TABLE IF NOT EXISTS highlight_tags (
+            highlight_id TEXT NOT NULL REFERENCES highlights(id) ON DELETE CASCADE,
+            tag_key TEXT NOT NULL,
+            used_at TEXT,
+            PRIMARY KEY (highlight_id, tag_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_hltags_tag ON highlight_tags(tag_key, highlight_id);
+
+        -- 5. FTS5 trigram full-text indexes (instant CJK + English search across 100k+ rows!)
+        CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
+            doc_id UNINDEXED,
+            title,
+            author,
+            summary,
+            notes,
+            tags_text,
+            tokenize = 'trigram'
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS highlights_fts USING fts5(
+            hl_id UNINDEXED,
+            doc_id UNINDEXED,
+            text,
+            note,
+            tags_text,
+            tokenize = 'trigram'
+        );
+
+        -- 6. Offline Outbox Mutation Queue (prevents optimistic race regressions)
+        CREATE TABLE IF NOT EXISTS outbox_mutations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entity_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT
+        );
+
+        -- 7. Daily Review & Zen Reading & Settings & Sync State
+        CREATE TABLE IF NOT EXISTS daily_reviews (
+            id TEXT PRIMARY KEY,
+            review_date TEXT NOT NULL,
+            highlight_id TEXT NOT NULL,
+            rating INTEGER NOT NULL DEFAULT 3,
+            action TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_daily_rev_date ON daily_reviews(review_date, highlight_id);
+
+        CREATE TABLE IF NOT EXISTS review_stats (
+            review_date TEXT PRIMARY KEY,
+            reviewed_count INTEGER NOT NULL DEFAULT 0,
+            target_count INTEGER NOT NULL DEFAULT 15,
+            streak_days INTEGER NOT NULL DEFAULT 0,
+            completed_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS zen_sessions (
+            id TEXT PRIMARY KEY,
+            questions_json TEXT NOT NULL,
+            answers_json TEXT NOT NULL,
+            cards_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS zen_ratings (
+            document_id TEXT PRIMARY KEY,
+            rating INTEGER NOT NULL,
+            comment TEXT NOT NULL DEFAULT '',
+            feedback_tags_json TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        ",
+    )?;
+    Ok(())
+}
+
+/// Parse all 3 historical tag formats (`{"tag": 1}`, `["tag"]`, `{"tag": {"name": "tag"}}`) cleanly.
+pub fn parse_tags_flexible(raw: Option<&str>) -> Vec<String> {
+    let Some(s) = raw else { return Vec::new() };
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "[]" || trimmed == "null" {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+    extract_tags_from_value(&val)
+}
+
+pub fn extract_tags_from_value(val: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                let name = match item {
+                    Value::String(s) => Some(s.as_str()),
+                    Value::Object(map) => map.get("name").and_then(|v| v.as_str()),
+                    _ => None,
+                };
+                if let Some(n) = name {
+                    let clean = n.trim().trim_start_matches('#').to_string();
+                    if !clean.is_empty() && clean != "0" && seen.insert(clean.to_lowercase()) {
+                        out.push(clean);
+                    }
+                }
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                let candidate = if let Value::Object(inner) = v {
+                    inner
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or(k.as_str())
+                } else {
+                    k.as_str()
+                };
+                let clean = candidate.trim().trim_start_matches('#').to_string();
+                if !clean.is_empty() && clean != "0" && seen.insert(clean.to_lowercase()) {
+                    out.push(clean);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn infer_video_category(category: Option<&str>, url: Option<&str>, source_url: Option<&str>) -> String {
+    if let Some("video") = category {
+        return "video".to_string();
+    }
+    for u in [source_url, url].into_iter().flatten() {
+        let lower = u.to_lowercase();
+        if lower.contains("youtube.com/watch")
+            || lower.contains("youtu.be/")
+            || lower.contains("youtube.com/shorts/")
+            || lower.contains("bilibili.com/video/")
+        {
+            return "video".to_string();
+        }
+    }
+    category
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("article")
+        .to_string()
+}
+
+pub fn upsert_documents_batch(
+    conn: &mut Connection,
+    docs: &[DocumentInput],
+) -> Result<usize> {
+    let tx = conn.transaction()?;
+    let now = Utc::now().to_rfc3339();
+    let mut count = 0usize;
+
+    {
+        let mut meta_stmt = tx.prepare_cached(
+            "
+            INSERT INTO documents_meta (
+                id, url, source_url, title, author, source, category, location,
+                site_name, word_count, reading_time, created_at, updated_at,
+                published_date, summary, notes, image_url, parent_id,
+                reading_progress, last_activity_at, has_body, has_blog, tags_csv, synced_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22, ?23, ?24
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                url = COALESCE(excluded.url, documents_meta.url),
+                source_url = COALESCE(excluded.source_url, documents_meta.source_url),
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE documents_meta.title END,
+                author = COALESCE(excluded.author, documents_meta.author),
+                source = COALESCE(excluded.source, documents_meta.source),
+                category = CASE WHEN documents_meta.has_subtitles = 1 THEN 'video' ELSE excluded.category END,
+                location = COALESCE(excluded.location, documents_meta.location),
+                site_name = COALESCE(excluded.site_name, documents_meta.site_name),
+                word_count = CASE WHEN excluded.word_count > 0 THEN excluded.word_count ELSE documents_meta.word_count END,
+                reading_time = COALESCE(excluded.reading_time, documents_meta.reading_time),
+                created_at = COALESCE(excluded.created_at, documents_meta.created_at),
+                updated_at = COALESCE(excluded.updated_at, documents_meta.updated_at),
+                published_date = COALESCE(excluded.published_date, documents_meta.published_date),
+                summary = COALESCE(excluded.summary, documents_meta.summary),
+                notes = COALESCE(excluded.notes, documents_meta.notes),
+                image_url = COALESCE(excluded.image_url, documents_meta.image_url),
+                parent_id = COALESCE(excluded.parent_id, documents_meta.parent_id),
+                reading_progress = MAX(documents_meta.reading_progress, excluded.reading_progress),
+                last_activity_at = MAX(documents_meta.last_activity_at, excluded.last_activity_at),
+                has_body = MAX(documents_meta.has_body, excluded.has_body),
+                has_blog = MAX(documents_meta.has_blog, excluded.has_blog),
+                tags_csv = excluded.tags_csv,
+                synced_at = excluded.synced_at
+            ",
+        )?;
+
+        let mut del_fts = tx.prepare_cached(
+            "DELETE FROM documents_fts WHERE rowid = (SELECT rowid FROM documents_meta WHERE id = ?1)",
+        )?;
+        let mut ins_fts = tx.prepare_cached(
+            "INSERT INTO documents_fts (rowid, doc_id, title, author, summary, notes, tags_text)
+             VALUES ((SELECT rowid FROM documents_meta WHERE id = ?1), ?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        let mut del_doc_tags =
+            tx.prepare_cached("DELETE FROM document_tags WHERE document_id = ?1")?;
+        let mut ins_tag =
+            tx.prepare_cached("INSERT OR IGNORE INTO tags (key, name) VALUES (?1, ?2)")?;
+        let mut ins_doc_tag = tx.prepare_cached(
+            "INSERT OR REPLACE INTO document_tags (document_id, tag_key, used_at) VALUES (?1, ?2, ?3)",
+        )?;
+        let mut upsert_body = tx.prepare_cached(
+            "
+            INSERT INTO document_bodies (document_id, html_z, blog_z, html_bytes, last_accessed_at, pinned, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?5)
+            ON CONFLICT(document_id) DO UPDATE SET
+                html_z = COALESCE(excluded.html_z, document_bodies.html_z),
+                blog_z = COALESCE(excluded.blog_z, document_bodies.blog_z),
+                html_bytes = CASE WHEN excluded.html_bytes > 0 THEN excluded.html_bytes ELSE document_bodies.html_bytes END,
+                pinned = MAX(document_bodies.pinned, excluded.pinned),
+                updated_at = excluded.updated_at
+            ",
+        )?;
+
+        for doc in docs {
+            if doc.id.trim().is_empty() {
+                continue;
+            }
+            let category = infer_video_category(
+                doc.category.as_deref(),
+                doc.url.as_deref(),
+                doc.source_url.as_deref(),
+            );
+            let location = doc
+                .location
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("new");
+            let activity = doc
+                .saved_at
+                .as_deref()
+                .or(doc.updated_at.as_deref())
+                .or(doc.created_at.as_deref())
+                .unwrap_or(&now);
+
+            let has_body = doc
+                .html_content
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false) as i64;
+            let has_blog = doc
+                .blog_markdown
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false) as i64;
+            let tags_csv = doc.tags.join("\t");
+            let tags_space = doc.tags.join(" ");
+
+            meta_stmt.execute(params![
+                doc.id,
+                doc.url,
+                doc.source_url,
+                doc.title.as_deref().unwrap_or(""),
+                doc.author,
+                doc.source,
+                category,
+                location,
+                doc.site_name,
+                doc.word_count.unwrap_or(0),
+                doc.reading_time,
+                doc.created_at,
+                doc.updated_at,
+                doc.published_date,
+                doc.summary,
+                doc.notes,
+                doc.image_url,
+                doc.parent_id,
+                doc.reading_progress.unwrap_or(0.0),
+                activity,
+                has_body,
+                has_blog,
+                tags_csv,
+                now,
+            ])?;
+
+            del_fts.execute(params![doc.id])?;
+            ins_fts.execute(params![
+                doc.id,
+                doc.title.as_deref().unwrap_or(""),
+                doc.author.as_deref().unwrap_or(""),
+                doc.summary.as_deref().unwrap_or(""),
+                doc.notes.as_deref().unwrap_or(""),
+                tags_space,
+            ])?;
+
+            del_doc_tags.execute(params![doc.id])?;
+            for t in &doc.tags {
+                let key = t.trim().to_lowercase();
+                if !key.is_empty() {
+                    ins_tag.execute(params![key, t.trim()])?;
+                    ins_doc_tag.execute(params![doc.id, key, activity])?;
+                }
+            }
+
+            if has_body == 1 || has_blog == 1 {
+                let html_z = match doc.html_content.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(h) => Some(compress_text(h)?),
+                    None => None,
+                };
+                let blog_z = match doc.blog_markdown.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(b) => Some(compress_text(b)?),
+                    None => None,
+                };
+                let html_bytes = html_z.as_ref().map(|v| v.len() as i64).unwrap_or(0);
+                let pinned = (location == "new" || location == "later" || has_blog == 1) as i64;
+                upsert_body.execute(params![doc.id, html_z, blog_z, html_bytes, now, pinned])?;
+            }
+
+            count += 1;
+        }
+    }
+
+    tx.commit()?;
+    Ok(count)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DocumentInput {
+    pub id: String,
+    pub url: Option<String>,
+    pub source_url: Option<String>,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub source: Option<String>,
+    pub category: Option<String>,
+    pub location: Option<String>,
+    pub site_name: Option<String>,
+    pub word_count: Option<i64>,
+    pub reading_time: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub published_date: Option<String>,
+    pub saved_at: Option<String>,
+    pub summary: Option<String>,
+    pub notes: Option<String>,
+    pub image_url: Option<String>,
+    pub parent_id: Option<String>,
+    pub reading_progress: Option<f64>,
+    pub html_content: Option<String>,
+    pub blog_markdown: Option<String>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HighlightInput {
+    pub id: String,
+    pub document_id: String,
+    pub text: String,
+    pub note: String,
+    pub color: String,
+    pub location_start: Option<i64>,
+    pub location_end: Option<i64>,
+    pub created_at: String,
+    pub readwise_highlight_id: Option<String>,
+    pub tags: Vec<String>,
+}
+
+fn id_priority(id: &str) -> u8 {
+    if id.starts_with("local_") {
+        1
+    } else if id.starts_with("readwise-v2-") || id.chars().all(|c| c.is_ascii_digit()) {
+        2
+    } else {
+        3 // Readwise V3 ULID / UUID
+    }
+}
+
+/// O(1) indexed highlight batch upsert with automatic deduplication across V3 ULID and V2 integer IDs.
+pub fn upsert_highlights_batch(
+    conn: &mut Connection,
+    items: &[HighlightInput],
+) -> Result<(usize, usize)> {
+    let tx = conn.transaction()?;
+    let now = Utc::now().to_rfc3339();
+    let mut upserted = 0usize;
+    let mut deduplicated = 0usize;
+    let mut affected_docs: HashSet<String> = HashSet::new();
+
+    {
+        let mut find_dup = tx.prepare_cached(
+            "SELECT id, note, tags_csv, readwise_highlight_id, location_start, location_end FROM highlights WHERE document_id = ?1 AND text_fp = ?2 LIMIT 1",
+        )?;
+        let mut find_by_rwid = tx.prepare_cached(
+            "SELECT id, note, tags_csv, location_start, location_end FROM highlights WHERE readwise_highlight_id = ?1 LIMIT 1",
+        )?;
+        let mut upsert_stmt = tx.prepare_cached(
+            "
+            INSERT INTO highlights (
+                id, document_id, text, text_fp, note, color, location_start, location_end,
+                created_at, updated_at, readwise_highlight_id, tags_csv, fsrs_due_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?9)
+            ON CONFLICT(id) DO UPDATE SET
+                document_id = excluded.document_id,
+                text = excluded.text,
+                text_fp = excluded.text_fp,
+                note = CASE WHEN excluded.note != '' THEN excluded.note ELSE highlights.note END,
+                color = COALESCE(excluded.color, highlights.color),
+                location_start = COALESCE(excluded.location_start, highlights.location_start),
+                location_end = COALESCE(excluded.location_end, highlights.location_end),
+                updated_at = excluded.updated_at,
+                readwise_highlight_id = COALESCE(excluded.readwise_highlight_id, highlights.readwise_highlight_id),
+                tags_csv = excluded.tags_csv
+            ",
+        )?;
+        let mut del_hl = tx.prepare_cached("DELETE FROM highlights WHERE id = ?1")?;
+        let mut del_fts_by_rowid = tx.prepare_cached(
+            "DELETE FROM highlights_fts WHERE rowid = (SELECT rowid FROM highlights WHERE id = ?1)",
+        )?;
+        let mut ins_fts = tx.prepare_cached(
+            "INSERT INTO highlights_fts (rowid, hl_id, doc_id, text, note, tags_text)
+             VALUES ((SELECT rowid FROM highlights WHERE id = ?1), ?1, ?2, ?3, ?4, ?5)",
+        )?;
+        let mut del_hl_tags =
+            tx.prepare_cached("DELETE FROM highlight_tags WHERE highlight_id = ?1")?;
+        let mut ins_tag =
+            tx.prepare_cached("INSERT OR IGNORE INTO tags (key, name) VALUES (?1, ?2)")?;
+        let mut ins_hl_tag = tx.prepare_cached(
+            "INSERT OR REPLACE INTO highlight_tags (highlight_id, tag_key, used_at) VALUES (?1, ?2, ?3)",
+        )?;
+
+        for hl in items {
+            if hl.document_id.is_empty() || hl.text.trim().is_empty() {
+                continue;
+            }
+            let fp = text_fingerprint(&hl.text);
+            let mut target_id = hl.id.clone();
+            let mut merged_note = hl.note.clone();
+            let mut merged_rw_id = hl.readwise_highlight_id.clone();
+            let mut merged_loc_start = hl.location_start;
+            let mut merged_loc_end = hl.location_end;
+            let mut merged_tags: Vec<String> = hl.tags.clone();
+
+            // Check duplicate by readwise_highlight_id or (document_id, text_fp)
+            let existing: Option<(String, String, String, Option<String>, Option<i64>, Option<i64>)> =
+                if let Some(ref rwid) = hl.readwise_highlight_id {
+                    find_by_rwid
+                        .query_row(params![rwid], |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                Some(rwid.clone()),
+                                r.get(3)?,
+                                r.get(4)?,
+                            ))
+                        })
+                        .optional()?
+                } else {
+                    None
+                }
+                .or(find_dup
+                    .query_row(params![hl.document_id, fp], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    })
+                    .optional()?);
+
+            if let Some((ex_id, ex_note, ex_tags_csv, ex_rwid, ex_ls, ex_le)) = existing {
+                if ex_id != hl.id {
+                    deduplicated += 1;
+                    if merged_note.is_empty() {
+                        merged_note = ex_note;
+                    }
+                    if merged_rw_id.is_none() {
+                        merged_rw_id = ex_rwid;
+                    }
+                    if merged_loc_start.is_none() {
+                        merged_loc_start = ex_ls;
+                    }
+                    if merged_loc_end.is_none() {
+                        merged_loc_end = ex_le;
+                    }
+                    for t in ex_tags_csv.split('\t').filter(|s| !s.is_empty()) {
+                        if !merged_tags.iter().any(|m| m.eq_ignore_ascii_case(t)) {
+                            merged_tags.push(t.to_string());
+                        }
+                    }
+                    if id_priority(&ex_id) >= id_priority(&hl.id) {
+                        target_id = ex_id;
+                    } else {
+                        del_fts_by_rowid.execute(params![ex_id])?;
+                        del_hl.execute(params![ex_id])?;
+                    }
+                }
+            }
+
+            let tags_csv = merged_tags.join("\t");
+            let tags_space = merged_tags.join(" ");
+
+            del_fts_by_rowid.execute(params![target_id])?;
+            upsert_stmt.execute(params![
+                target_id,
+                hl.document_id,
+                hl.text,
+                fp,
+                merged_note,
+                if hl.color.is_empty() {
+                    "yellow"
+                } else {
+                    &hl.color
+                },
+                merged_loc_start,
+                merged_loc_end,
+                hl.created_at,
+                now,
+                merged_rw_id,
+                tags_csv,
+            ])?;
+
+            ins_fts.execute(params![
+                target_id,
+                hl.document_id,
+                hl.text,
+                merged_note,
+                tags_space
+            ])?;
+
+            del_hl_tags.execute(params![target_id])?;
+            for t in &merged_tags {
+                let key = t.trim().to_lowercase();
+                if !key.is_empty() {
+                    ins_tag.execute(params![key, t.trim()])?;
+                    ins_hl_tag.execute(params![target_id, key, hl.created_at])?;
+                }
+            }
+
+            affected_docs.insert(hl.document_id.clone());
+            upserted += 1;
+        }
+
+        // Maintain precomputed highlights_count & last_activity_at on affected documents!
+        let mut sync_doc_stats = tx.prepare_cached(
+            "
+            UPDATE documents_meta
+            SET highlights_count = (SELECT COUNT(*) FROM highlights WHERE document_id = ?1),
+                last_activity_at = MAX(
+                    documents_meta.last_activity_at,
+                    COALESCE((SELECT MAX(created_at) FROM highlights WHERE document_id = ?1), '')
+                )
+            WHERE id = ?1
+            ",
+        )?;
+        for doc_id in affected_docs {
+            sync_doc_stats.execute(params![doc_id])?;
+        }
+    }
+
+    tx.commit()?;
+    Ok((upserted, deduplicated))
+}
+
+/// Sub-millisecond paginated document query across 100,000+ rows!
+pub fn query_documents(conn: &Connection, q: &DocumentQuery) -> Result<Vec<DocumentMeta>> {
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0).max(0);
+
+    let mut sql = String::from(
+        "SELECT d.id, d.url, d.source_url, d.title, d.author, d.source, d.category, d.location,
+                d.site_name, d.word_count, d.reading_time, d.created_at, d.updated_at,
+                d.published_date, d.summary, d.notes, d.image_url, d.parent_id,
+                d.reading_progress, d.last_activity_at, d.highlights_count,
+                d.has_body, d.has_blog, d.has_subtitles, d.tags_csv
+         FROM documents_meta d ",
+    );
+
+    let mut where_clauses = vec!["d.parent_id IS NULL".to_string(), "d.title != ''".to_string()];
+    let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
+
+    // Tag join (uses covering index idx_doctags_tag!)
+    if let Some(ref tag) = q.tag.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        sql.push_str("INNER JOIN document_tags dt ON dt.document_id = d.id ");
+        bind_values.push(rusqlite::types::Value::Text(tag.to_lowercase()));
+        where_clauses.push(format!("dt.tag_key = ?{}", bind_values.len()));
+    }
+
+    // FTS5 trigram search (>= 3 chars uses FTS5 index; 1-2 chars uses fast substring fallback)
+    if let Some(ref raw_search) = q.search.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let char_count = raw_search.chars().count();
+        if char_count >= 3 {
+            let escaped = format!("\"{}\"", raw_search.replace('"', "\"\""));
+            bind_values.push(rusqlite::types::Value::Text(escaped));
+            let p_idx = bind_values.len();
+            where_clauses.push(format!(
+                "d.id IN (SELECT doc_id FROM documents_fts WHERE documents_fts MATCH ?{p_idx})"
+            ));
+        } else {
+            let pat = format!("%{raw_search}%");
+            bind_values.push(rusqlite::types::Value::Text(pat));
+            let p_idx = bind_values.len();
+            where_clauses.push(format!(
+                "(d.title LIKE ?{p_idx} OR d.author LIKE ?{p_idx} OR d.tags_csv LIKE ?{p_idx})"
+            ));
+        }
+    }
+
+    if let Some(ref loc) = q
+        .location
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "all" && *s != "home")
+    {
+        bind_values.push(rusqlite::types::Value::Text(loc.to_string()));
+        where_clauses.push(format!("d.location = ?{}", bind_values.len()));
+    } else {
+        where_clauses.push("d.location NOT IN ('trash', 'archive')".to_string());
+    }
+
+    if let Some(ref cat) = q
+        .category
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "all")
+    {
+        bind_values.push(rusqlite::types::Value::Text(cat.to_string()));
+        where_clauses.push(format!("d.category = ?{}", bind_values.len()));
+    }
+
+    if q.only_with_highlights == Some(true) {
+        where_clauses.push("d.highlights_count > 0".to_string());
+    }
+
+    sql.push_str("WHERE ");
+    sql.push_str(&where_clauses.join(" AND "));
+
+    if q.prioritize_inbox == Some(true) {
+        sql.push_str(
+            " ORDER BY (CASE WHEN d.location = 'new' THEN 0 ELSE 1 END) ASC, d.last_activity_at DESC",
+        );
+    } else {
+        sql.push_str(" ORDER BY d.last_activity_at DESC");
+    }
+
+    bind_values.push(rusqlite::types::Value::Integer(limit));
+    let lim_idx = bind_values.len();
+    bind_values.push(rusqlite::types::Value::Integer(offset));
+    let off_idx = bind_values.len();
+    sql.push_str(&format!(" LIMIT ?{lim_idx} OFFSET ?{off_idx}"));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(bind_values), row_to_doc_meta)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn row_to_doc_meta(row: &rusqlite::Row) -> rusqlite::Result<DocumentMeta> {
+    let tags_csv: String = row.get(24)?;
+    let tags = if tags_csv.is_empty() {
+        Vec::new()
+    } else {
+        tags_csv.split('\t').map(|s| s.to_string()).collect()
+    };
+    Ok(DocumentMeta {
+        id: row.get(0)?,
+        url: row.get(1)?,
+        source_url: row.get(2)?,
+        title: row.get(3)?,
+        author: row.get(4)?,
+        source: row.get(5)?,
+        category: row.get(6)?,
+        location: row.get(7)?,
+        site_name: row.get(8)?,
+        word_count: row.get(9)?,
+        reading_time: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+        published_date: row.get(13)?,
+        summary: row.get(14)?,
+        notes: row.get(15)?,
+        image_url: row.get(16)?,
+        parent_id: row.get(17)?,
+        reading_progress: row.get(18)?,
+        last_activity_at: row.get(19)?,
+        highlights_count: row.get(20)?,
+        has_body: row.get::<_, i64>(21)? != 0,
+        has_blog: row.get::<_, i64>(22)? != 0,
+        has_subtitles: row.get::<_, i64>(23)? != 0,
+        tags,
+    })
+}
+
+/// Fetch full article + decompressed HTML/Blog + pre-parsed AST blocks + aligned highlights!
+pub fn get_document_full(conn: &Connection, doc_id: &str) -> Result<Option<DocumentFull>> {
+    let meta = conn
+        .query_row(
+            "SELECT id, url, source_url, title, author, source, category, location,
+                    site_name, word_count, reading_time, created_at, updated_at,
+                    published_date, summary, notes, image_url, parent_id,
+                    reading_progress, last_activity_at, highlights_count,
+                    has_body, has_blog, has_subtitles, tags_csv
+             FROM documents_meta WHERE id = ?1",
+            params![doc_id],
+            row_to_doc_meta,
+        )
+        .optional()?;
+
+    let Some(meta) = meta else {
+        return Ok(None);
+    };
+
+    let now = Utc::now().to_rfc3339();
+    let body_row: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = conn
+        .query_row(
+            "SELECT html_z, blog_z FROM document_bodies WHERE document_id = ?1",
+            params![doc_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    if body_row.is_some() {
+        let _ = conn.execute(
+            "UPDATE document_bodies SET last_accessed_at = ?2 WHERE document_id = ?1",
+            params![doc_id, now],
+        );
+    }
+
+    let html_content = match body_row.as_ref().and_then(|b| b.0.as_deref()) {
+        Some(bytes) if !bytes.is_empty() => Some(decompress_text(bytes)?),
+        _ => None,
+    };
+    let blog_markdown = match body_row.as_ref().and_then(|b| b.1.as_deref()) {
+        Some(bytes) if !bytes.is_empty() => Some(decompress_text(bytes)?),
+        _ => None,
+    };
+
+    let base_url = meta.source_url.as_deref().or(meta.url.as_deref());
+    let (plain_text, blocks) = match html_content.as_deref() {
+        Some(html) if !html.trim().is_empty() => parse_html_to_blocks(html, base_url),
+        _ => {
+            let fallback = meta.summary.as_deref().unwrap_or("");
+            parse_markdown_to_blocks(fallback, base_url)
+        }
+    };
+
+    let (_, blog_blocks) = match blog_markdown.as_deref() {
+        Some(md) if !md.trim().is_empty() => parse_markdown_to_blocks(md, base_url),
+        _ => (String::new(), Vec::new()),
+    };
+
+    let mut highlights = get_highlights_for_document(conn, doc_id)?;
+    align_highlights_to_plain_text(&plain_text, &mut highlights);
+
+    Ok(Some(DocumentFull {
+        meta,
+        html_content,
+        blog_markdown,
+        plain_text,
+        blocks,
+        blog_blocks,
+        highlights,
+    }))
+}
+
+pub fn get_highlights_for_document(conn: &Connection, doc_id: &str) -> Result<Vec<Highlight>> {
+    let mut stmt = conn.prepare(
+        "SELECT h.id, h.document_id, h.text, h.note, h.color, h.location_start, h.location_end,
+                h.created_at, h.updated_at, h.readwise_highlight_id, h.tags_csv,
+                d.title, d.author, d.source_url, d.category,
+                h.fsrs_stability, h.fsrs_difficulty, h.fsrs_due_at, h.fsrs_reps, h.fsrs_lapses, h.fsrs_state
+         FROM highlights h
+         LEFT JOIN documents_meta d ON d.id = h.document_id
+         WHERE h.document_id = ?1
+         ORDER BY COALESCE(h.location_start, 999999999) ASC, h.created_at ASC",
+    )?;
+    let rows = stmt.query_map(params![doc_id], row_to_highlight)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn query_highlights(
+    conn: &Connection,
+    search: Option<&str>,
+    tag: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<Highlight>> {
+    let mut sql = String::from(
+        "SELECT h.id, h.document_id, h.text, h.note, h.color, h.location_start, h.location_end,
+                h.created_at, h.updated_at, h.readwise_highlight_id, h.tags_csv,
+                d.title, d.author, d.source_url, d.category,
+                h.fsrs_stability, h.fsrs_difficulty, h.fsrs_due_at, h.fsrs_reps, h.fsrs_lapses, h.fsrs_state
+         FROM highlights h
+         LEFT JOIN documents_meta d ON d.id = h.document_id ",
+    );
+    let mut wheres = vec!["1=1".to_string()];
+    let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+
+    if let Some(t) = tag.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        sql.push_str("INNER JOIN highlight_tags ht ON ht.highlight_id = h.id ");
+        binds.push(rusqlite::types::Value::Text(t.to_lowercase()));
+        wheres.push(format!("ht.tag_key = ?{}", binds.len()));
+    }
+
+    if let Some(q) = search.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if q.chars().count() >= 3 {
+            let escaped = format!("\"{}\"", q.replace('"', "\"\""));
+            binds.push(rusqlite::types::Value::Text(escaped));
+            wheres.push(format!(
+                "h.id IN (SELECT hl_id FROM highlights_fts WHERE highlights_fts MATCH ?{})",
+                binds.len()
+            ));
+        } else {
+            binds.push(rusqlite::types::Value::Text(format!("%{q}%")));
+            let idx = binds.len();
+            wheres.push(format!("(h.text LIKE ?{idx} OR h.note LIKE ?{idx})"));
+        }
+    }
+
+    sql.push_str("WHERE ");
+    sql.push_str(&wheres.join(" AND "));
+    binds.push(rusqlite::types::Value::Integer(limit.clamp(1, 500)));
+    let l_idx = binds.len();
+    binds.push(rusqlite::types::Value::Integer(offset.max(0)));
+    let o_idx = binds.len();
+    sql.push_str(&format!(" ORDER BY h.created_at DESC LIMIT ?{l_idx} OFFSET ?{o_idx}"));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(binds), row_to_highlight)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn row_to_highlight(row: &rusqlite::Row) -> rusqlite::Result<Highlight> {
+    let tags_csv: String = row.get(10)?;
+    let tags = if tags_csv.is_empty() {
+        Vec::new()
+    } else {
+        tags_csv.split('\t').map(|s| s.to_string()).collect()
+    };
+    Ok(Highlight {
+        id: row.get(0)?,
+        document_id: row.get(1)?,
+        text: row.get(2)?,
+        note: row.get(3)?,
+        color: row.get(4)?,
+        location_start: row.get(5)?,
+        location_end: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+        readwise_highlight_id: row.get(9)?,
+        tags,
+        document_title: row.get(11)?,
+        document_author: row.get(12)?,
+        source_url: row.get(13)?,
+        category: row.get(14)?,
+        fsrs_stability: row.get(15)?,
+        fsrs_difficulty: row.get(16)?,
+        fsrs_due_at: row.get(17)?,
+        fsrs_reps: row.get(18)?,
+        fsrs_lapses: row.get(19)?,
+        fsrs_state: row.get(20)?,
+    })
+}
+
+/// Instant SQL-aggregated tag statistics (replaces the old 200,000x JSON.parse loop!).
+pub fn get_tag_stats(conn: &Connection) -> Result<Vec<TagStat>> {
+    let mut stmt = conn.prepare(
+        "
+        SELECT t.key,
+               t.name,
+               COALESCE(dc.cnt, 0) AS doc_cnt,
+               COALESCE(hc.cnt, 0) AS hl_cnt,
+               COALESCE(dc.cnt, 0) + COALESCE(hc.cnt, 0) AS total_cnt,
+               MAX(COALESCE(dc.max_used, ''), COALESCE(hc.max_used, '')) AS last_used
+        FROM tags t
+        LEFT JOIN (
+            SELECT tag_key, COUNT(*) AS cnt, MAX(used_at) AS max_used
+            FROM document_tags GROUP BY tag_key
+        ) dc ON dc.tag_key = t.key
+        LEFT JOIN (
+            SELECT tag_key, COUNT(*) AS cnt, MAX(used_at) AS max_used
+            FROM highlight_tags GROUP BY tag_key
+        ) hc ON hc.tag_key = t.key
+        WHERE COALESCE(dc.cnt, 0) + COALESCE(hc.cnt, 0) > 0
+        ORDER BY last_used DESC, total_cnt DESC
+        ",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let last: String = r.get(5)?;
+        Ok(TagStat {
+            key: r.get(0)?,
+            name: r.get(1)?,
+            document_count: r.get(2)?,
+            highlight_count: r.get(3)?,
+            total_count: r.get(4)?,
+            last_used_at: if last.is_empty() { None } else { Some(last) },
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn get_library_stats(conn: &Connection) -> Result<LibraryStats> {
+    let total_documents: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM documents_meta WHERE parent_id IS NULL AND location != 'trash' AND title != ''",
+        [],
+        |r| r.get(0),
+    )?;
+    let total_highlights: i64 =
+        conn.query_row("SELECT COUNT(*) FROM highlights", [], |r| r.get(0))?;
+    let total_tags: i64 = conn.query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))?;
+    let (cached_bodies_count, cold_storage_bytes): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(html_bytes + COALESCE(length(blog_z),0) + COALESCE(length(subtitles_z),0)), 0) FROM document_bodies",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let pending_outbox_count: i64 =
+        conn.query_row("SELECT COUNT(*) FROM outbox_mutations", [], |r| r.get(0))?;
+
+    let mut by_location = HashMap::new();
+    {
+        let mut s = conn.prepare(
+            "SELECT location, COUNT(*) FROM documents_meta WHERE parent_id IS NULL AND title != '' GROUP BY location",
+        )?;
+        let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for r in rows {
+            let (k, v) = r?;
+            by_location.insert(k, v);
+        }
+    }
+
+    let mut by_category = HashMap::new();
+    {
+        let mut s = conn.prepare(
+            "SELECT category, COUNT(*) FROM documents_meta WHERE parent_id IS NULL AND location != 'trash' AND title != '' GROUP BY category",
+        )?;
+        let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for r in rows {
+            let (k, v) = r?;
+            by_category.insert(k, v);
+        }
+    }
+
+    Ok(LibraryStats {
+        total_documents,
+        total_highlights,
+        total_tags,
+        cold_storage_bytes,
+        cached_bodies_count,
+        pending_outbox_count,
+        by_location,
+        by_category,
+    })
+}
+
+/// Save compressed HTML, Blog Markdown, or Subtitles into cold storage.
+pub fn save_cold_asset(
+    conn: &Connection,
+    doc_id: &str,
+    html: Option<&str>,
+    blog_md: Option<&str>,
+    subtitles: Option<&[SubtitleSegment]>,
+) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    let html_z = match html.filter(|s| !s.trim().is_empty()) {
+        Some(h) => Some(compress_text(h)?),
+        None => None,
+    };
+    let blog_z = match blog_md.filter(|s| !s.trim().is_empty()) {
+        Some(b) => Some(compress_text(b)?),
+        None => None,
+    };
+    let sub_z = match subtitles.filter(|s| !s.is_empty()) {
+        Some(segs) => Some(compress_text(&serde_json::to_string(segs)?)?),
+        None => None,
+    };
+    let html_bytes = html_z.as_ref().map(|v| v.len() as i64).unwrap_or(0);
+    let pin = (blog_z.is_some() || sub_z.is_some()) as i64;
+
+    conn.execute(
+        "
+        INSERT INTO document_bodies (document_id, html_z, blog_z, subtitles_z, html_bytes, last_accessed_at, pinned, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6)
+        ON CONFLICT(document_id) DO UPDATE SET
+            html_z = COALESCE(excluded.html_z, document_bodies.html_z),
+            blog_z = COALESCE(excluded.blog_z, document_bodies.blog_z),
+            subtitles_z = COALESCE(excluded.subtitles_z, document_bodies.subtitles_z),
+            html_bytes = CASE WHEN excluded.html_bytes > 0 THEN excluded.html_bytes ELSE document_bodies.html_bytes END,
+            last_accessed_at = excluded.last_accessed_at,
+            pinned = MAX(document_bodies.pinned, excluded.pinned),
+            updated_at = excluded.updated_at
+        ",
+        params![doc_id, html_z, blog_z, sub_z, html_bytes, now, pin],
+    )?;
+
+    conn.execute(
+        "UPDATE documents_meta SET
+            has_body = CASE WHEN ?2 = 1 THEN 1 ELSE has_body END,
+            has_blog = CASE WHEN ?3 = 1 THEN 1 ELSE has_blog END,
+            has_subtitles = CASE WHEN ?4 = 1 THEN 1 ELSE has_subtitles END,
+            category = CASE WHEN ?4 = 1 THEN 'video' ELSE category END
+         WHERE id = ?1",
+        params![
+            doc_id,
+            html_z.is_some() as i64,
+            blog_z.is_some() as i64,
+            sub_z.is_some() as i64
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn load_subtitles(conn: &Connection, doc_id: &str) -> Result<Vec<SubtitleSegment>> {
+    let raw: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT subtitles_z FROM document_bodies WHERE document_id = ?1",
+            params![doc_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(bytes) = raw else {
+        return Ok(Vec::new());
+    };
+    let json_str = decompress_text(&bytes)?;
+    Ok(serde_json::from_str(&json_str).unwrap_or_default())
+}
+
+/// LRU cold-body quota eviction for mobile/iPad:
+/// Evicts ONLY `html_z` of archived/old read articles while NEVER deleting metadata, highlights,
+/// `blog_z`, `subtitles_z`, Inbox (`new`), Later (`later`), or highlighted articles!
+pub fn evict_cold_bodies_to_quota(conn: &mut Connection, max_bytes: i64) -> Result<usize> {
+    if max_bytes <= 0 {
+        return Ok(0);
+    }
+    let current_bytes: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(html_bytes), 0) FROM document_bodies",
+        [],
+        |r| r.get(0),
+    )?;
+    if current_bytes <= max_bytes {
+        return Ok(0);
+    }
+
+    let mut freed = 0i64;
+    let need_to_free = current_bytes - max_bytes;
+    let mut candidates = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "
+            SELECT b.document_id, b.html_bytes
+            FROM document_bodies b
+            INNER JOIN documents_meta d ON d.id = b.document_id
+            WHERE b.pinned = 0
+              AND b.html_bytes > 0
+              AND d.location NOT IN ('new', 'later')
+              AND d.highlights_count = 0
+            ORDER BY b.last_accessed_at ASC
+            LIMIT 2000
+            ",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for r in rows {
+            let (id, sz) = r?;
+            candidates.push((id, sz));
+            freed += sz;
+            if freed >= need_to_free {
+                break;
+            }
+        }
+    }
+
+    let tx = conn.transaction()?;
+    for (doc_id, _) in &candidates {
+        tx.execute(
+            "UPDATE document_bodies SET html_z = NULL, html_bytes = 0 WHERE document_id = ?1",
+            params![doc_id],
+        )?;
+        tx.execute(
+            "UPDATE documents_meta SET has_body = 0 WHERE id = ?1",
+            params![doc_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(candidates.len())
+}
+
+pub fn enqueue_outbox_mutation(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    action: &str,
+    payload: &Value,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO outbox_mutations (entity_type, entity_id, action, payload_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            entity_type,
+            entity_id,
+            action,
+            serde_json::to_string(payload)?,
+            Utc::now().to_rfc3339()
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn update_reading_progress(conn: &Connection, doc_id: &str, progress: f64) -> Result<()> {
+    let clamped = progress.clamp(0.0, 1.0);
+    conn.execute(
+        "UPDATE documents_meta SET reading_progress = MAX(reading_progress, ?2) WHERE id = ?1",
+        params![doc_id, clamped],
+    )?;
+    Ok(())
+}
+
+pub fn move_documents(conn: &mut Connection, ids: &[String], location: &str) -> Result<usize> {
+    let tx = conn.transaction()?;
+    let now = Utc::now().to_rfc3339();
+    for id in ids {
+        tx.execute(
+            "UPDATE documents_meta SET location = ?2, updated_at = ?3, last_activity_at = ?3 WHERE id = ?1",
+            params![id, location, now],
+        )?;
+        tx.execute(
+            "INSERT INTO outbox_mutations (entity_type, entity_id, action, payload_json, created_at)
+             VALUES ('document', ?1, 'move', ?2, ?3)",
+            params![id, serde_json::json!({ "location": location }).to_string(), now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(ids.len())
+}
+
+pub fn empty_trash(conn: &mut Connection) -> Result<usize> {
+    let trash_ids: Vec<String> = {
+        let mut s = conn.prepare("SELECT id FROM documents_meta WHERE location = 'trash'")?;
+        let rows = s.query_map([], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let tx = conn.transaction()?;
+    let now = Utc::now().to_rfc3339();
+    for id in &trash_ids {
+        tx.execute(
+            "DELETE FROM documents_fts WHERE rowid = (SELECT rowid FROM documents_meta WHERE id = ?1)",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM highlights_fts WHERE rowid IN (SELECT rowid FROM highlights WHERE document_id = ?1)",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM documents_meta WHERE id = ?1", params![id])?;
+        tx.execute(
+            "INSERT INTO outbox_mutations (entity_type, entity_id, action, payload_json, created_at)
+             VALUES ('document', ?1, 'delete', '{}', ?2)",
+            params![id, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(trash_ids.len())
+}
+
+pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
+    let mut map = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for r in rows {
+            let (k, v) = r?;
+            let unquoted = serde_json::from_str::<String>(&v).unwrap_or(v);
+            map.insert(k, unquoted);
+        }
+    }
+    Ok(AppSettings {
+        readwise_token: map.get("readwise_token").cloned().filter(|s| !s.is_empty()),
+        openai_api_key: map.get("openai_api_key").cloned().filter(|s| !s.is_empty()),
+        openai_base_url: map
+            .get("openai_base_url")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some("https://api.openai.com/v1".to_string())),
+        openai_model: map
+            .get("openai_model")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some("gpt-4o-mini".to_string())),
+        oss_region: map.get("oss_region").cloned().filter(|s| !s.is_empty()),
+        oss_bucket: map.get("oss_bucket").cloned().filter(|s| !s.is_empty()),
+        oss_access_key_id: map
+            .get("oss_access_key_id")
+            .cloned()
+            .filter(|s| !s.is_empty()),
+        oss_access_key_secret: map
+            .get("oss_access_key_secret")
+            .cloned()
+            .filter(|s| !s.is_empty()),
+        oss_custom_domain: map
+            .get("oss_custom_domain")
+            .cloned()
+            .filter(|s| !s.is_empty()),
+        oss_path_prefix: Some(
+            map.get("oss_path_prefix")
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "readerq".to_string()),
+        ),
+        youtube_cookie: map.get("youtube_cookie").cloned().filter(|s| !s.is_empty()),
+        bilibili_cookie: map.get("bilibili_cookie").cloned().filter(|s| !s.is_empty()),
+        theme: map
+            .get("theme")
+            .cloned()
+            .unwrap_or_else(|| "light".to_string()),
+        font_size: map
+            .get("font_size")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(17.0),
+        line_height: map
+            .get("line_height")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1.75),
+        content_width: map
+            .get("content_width")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(720.0),
+        font_family: map
+            .get("font_family")
+            .cloned()
+            .unwrap_or_else(|| "serif".to_string()),
+        doc_list_mode: map
+            .get("doc_list_mode")
+            .cloned()
+            .unwrap_or_else(|| "full".to_string()),
+        cold_cache_quota_mb: map
+            .get("cold_cache_quota_mb")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2048),
+        desktop_mirror_all_bodies: map
+            .get("desktop_mirror_all_bodies")
+            .map(|s| s == "true")
+            .unwrap_or(false),
+        auto_add_readerq_tag: map
+            .get("auto_add_readerq_tag")
+            .map(|s| s == "true")
+            .unwrap_or(false),
+        daily_review_target: map
+            .get("daily_review_target")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(15),
+        tts_provider: map
+            .get("tts_provider")
+            .cloned()
+            .unwrap_or_else(|| "system".to_string()),
+        tts_voice: map.get("tts_voice").cloned().filter(|s| !s.is_empty()),
+        tts_speed: map
+            .get("tts_speed")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1.0),
+    })
+}
+
+pub fn save_settings_map(conn: &Connection, updates: &HashMap<String, String>) -> Result<()> {
+    let mut stmt = conn.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)")?;
+    for (k, v) in updates {
+        stmt.execute(params![k, v])?;
+    }
+    Ok(())
+}
+
+/// One-click lossless migration from legacy Desktop (`data/readerq.db`) OR Android Room (`readerq_database`).
+/// Automatically purges ghost untitled placeholder rows, merges V3 `category='note'` rows back into parent highlights,
+/// deduplicates 2x Android V3/V2 highlights, and compresses all bodies/blogs/subtitles into cold storage!
+pub fn migrate_legacy_db(conn: &mut Connection, legacy_path: &Path) -> Result<MigrationReport> {
+    let legacy = Connection::open_with_flags(
+        legacy_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .with_context(|| format!("Cannot open legacy DB at {}", legacy_path.display()))?;
+
+    let mut report = MigrationReport {
+        source_path: legacy_path.display().to_string(),
+        migrated_documents: 0,
+        migrated_highlights: 0,
+        migrated_subtitles: 0,
+        migrated_blogs: 0,
+        cleaned_orphan_docs: 0,
+        merged_v3_notes: 0,
+        deduplicated_highlights: 0,
+    };
+
+    // Detect optional columns in legacy documents table (Desktop vs Android Room)
+    let doc_cols: HashSet<String> = {
+        let mut s = legacy.prepare("PRAGMA table_info(documents)")?;
+        let rows = s.query_map([], |r| r.get::<_, String>(1))?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    if doc_cols.is_empty() {
+        return Ok(report);
+    }
+
+    let has_parent_id = doc_cols.contains("parent_id");
+    let has_saved_at = doc_cols.contains("saved_at");
+    let has_blog_col = doc_cols.contains("blog_content");
+
+    let mut pending_v3_notes: HashMap<String, String> = HashMap::new();
+    let mut doc_batch: Vec<DocumentInput> = Vec::with_capacity(500);
+
+    let select_docs_sql = format!(
+        "SELECT id, url, source_url, title, author, source, category, location, site_name,
+                word_count, reading_time, created_at, updated_at, published_date,
+                summary, notes, image_url, reading_progress, html_content, tags_json,
+                {}, {}, {}
+         FROM documents",
+        if has_parent_id { "parent_id" } else { "NULL" },
+        if has_saved_at { "saved_at" } else { "NULL" },
+        if has_blog_col { "blog_content" } else { "NULL" },
+    );
+
+    {
+        let mut s = legacy.prepare(&select_docs_sql)?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let url: Option<String> = r.get(1)?;
+            let source_url: Option<String> = r.get(2)?;
+            let title: Option<String> = r.get(3)?;
+            let category: Option<String> = r.get(6)?;
+            let notes: Option<String> = r.get(15)?;
+            let html_content: Option<String> = r.get(18)?;
+            let tags_json: Option<String> = r.get(19)?;
+            let parent_id: Option<String> = r.get(20)?;
+            let saved_at: Option<String> = r.get(21)?;
+            let blog_content: Option<String> = r.get(22)?;
+
+            // Clean 1: V3 `category = 'note'` rows belong to their parent highlight!
+            if category.as_deref() == Some("note") {
+                if let Some(pid) = parent_id {
+                    let note_body = notes
+                        .or(html_content)
+                        .or_else(|| r.get::<_, Option<String>>(14).ok().flatten())
+                        .unwrap_or_default();
+                    if !note_body.trim().is_empty() {
+                        pending_v3_notes.insert(pid, note_body.trim().to_string());
+                        report.merged_v3_notes += 1;
+                    }
+                }
+                continue;
+            }
+
+            // Clean 2: Ghost untitled placeholder documents created by old `INSERT OR IGNORE INTO documents (id)`
+            let title_empty = title.as_deref().map(|t| t.trim().is_empty()).unwrap_or(true);
+            if title_empty && url.is_none() && source_url.is_none() && html_content.is_none() {
+                report.cleaned_orphan_docs += 1;
+                continue;
+            }
+
+            if blog_content
+                .as_deref()
+                .map(|b| !b.trim().is_empty())
+                .unwrap_or(false)
+            {
+                report.migrated_blogs += 1;
+            }
+
+            doc_batch.push(DocumentInput {
+                id,
+                url,
+                source_url,
+                title: Some(title.unwrap_or_else(|| "无标题文档".to_string())),
+                author: r.get(4)?,
+                source: r.get(5)?,
+                category,
+                location: r.get(7)?,
+                site_name: r.get(8)?,
+                word_count: r.get(9)?,
+                reading_time: r.get(10)?,
+                created_at: r.get(11)?,
+                updated_at: r.get(12)?,
+                published_date: r.get(13)?,
+                saved_at,
+                summary: r.get(14)?,
+                notes,
+                image_url: r.get(16)?,
+                parent_id,
+                reading_progress: r.get(17)?,
+                html_content,
+                blog_markdown: blog_content,
+                tags: parse_tags_flexible(tags_json.as_deref()),
+            });
+
+            if doc_batch.len() >= 500 {
+                report.migrated_documents += upsert_documents_batch(conn, &doc_batch)?;
+                doc_batch.clear();
+            }
+        }
+    }
+    if !doc_batch.is_empty() {
+        report.migrated_documents += upsert_documents_batch(conn, &doc_batch)?;
+    }
+
+    // Migrate highlights (supporting both Desktop location_start/end and Android location)
+    let hl_cols: HashSet<String> = {
+        let mut s = legacy.prepare("PRAGMA table_info(highlights)")?;
+        let rows = s.query_map([], |r| r.get::<_, String>(1))?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    if !hl_cols.is_empty() {
+        let has_loc_start = hl_cols.contains("location_start");
+        let loc_expr = if has_loc_start {
+            "location_start, location_end"
+        } else {
+            "location, NULL"
+        };
+        let sql = format!(
+            "SELECT id, document_id, text, note, color, {loc_expr}, created_at, tags_json, readwise_highlight_id FROM highlights"
+        );
+        let mut s = legacy.prepare(&sql)?;
+        let mut rows = s.query([])?;
+        let mut hl_batch = Vec::with_capacity(500);
+        let now = Utc::now().to_rfc3339();
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let doc_id: Option<String> = r.get(1)?;
+            let Some(document_id) = doc_id.filter(|d| !d.is_empty()) else {
+                continue;
+            };
+            // Ensure parent document exists so FK never fails
+            let parent_exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM documents_meta WHERE id = ?1",
+                    params![document_id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !parent_exists {
+                continue;
+            }
+            let text: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let mut note: String = r.get::<_, Option<String>>(3)?.unwrap_or_default();
+            if note.trim().is_empty() {
+                if let Some(attached) = pending_v3_notes.get(&id) {
+                    note = attached.clone();
+                }
+            }
+            let tags_json: Option<String> = r.get(8)?;
+            hl_batch.push(HighlightInput {
+                id,
+                document_id,
+                text,
+                note,
+                color: r
+                    .get::<_, Option<String>>(4)?
+                    .unwrap_or_else(|| "yellow".to_string()),
+                location_start: r.get(5)?,
+                location_end: r.get(6)?,
+                created_at: r.get::<_, Option<String>>(7)?.unwrap_or_else(|| now.clone()),
+                readwise_highlight_id: r.get(9)?,
+                tags: parse_tags_flexible(tags_json.as_deref()),
+            });
+            if hl_batch.len() >= 500 {
+                let (ins, dedup) = upsert_highlights_batch(conn, &hl_batch)?;
+                report.migrated_highlights += ins;
+                report.deduplicated_highlights += dedup;
+                hl_batch.clear();
+            }
+        }
+        if !hl_batch.is_empty() {
+            let (ins, dedup) = upsert_highlights_batch(conn, &hl_batch)?;
+            report.migrated_highlights += ins;
+            report.deduplicated_highlights += dedup;
+        }
+    }
+
+    // Migrate Desktop `subtitles` table if present
+    let has_subtitles_table: bool = legacy
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='subtitles'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if has_subtitles_table {
+        let mut s = legacy.prepare("SELECT document_id, srt_content, bilingual_json FROM subtitles")?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            let doc_id: String = r.get(0)?;
+            let srt: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
+            let bi_json: Option<String> = r.get(2)?;
+            let segments = crate::sync_ai::parse_srt_or_json_subtitles(
+                bi_json.as_deref().unwrap_or(&srt),
+            );
+            if !segments.is_empty() {
+                let _ = save_cold_asset(conn, &doc_id, None, None, Some(&segments));
+                report.migrated_subtitles += 1;
+            }
+        }
+    }
+
+    // Migrate settings (and Android `subtitle_$docId` / `blog_$docId` stuffed in settings!)
+    let has_settings_table: bool = legacy
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if has_settings_table {
+        let mut s = legacy.prepare("SELECT key, value FROM settings")?;
+        let mut rows = s.query([])?;
+        let mut settings_map = HashMap::new();
+        while let Some(r) = rows.next()? {
+            let k: String = r.get(0)?;
+            let raw_v: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
+            let v = serde_json::from_str::<String>(&raw_v).unwrap_or(raw_v);
+            if let Some(doc_id) = k.strip_prefix("subtitle_") {
+                let segs = crate::sync_ai::parse_srt_or_json_subtitles(&v);
+                if !segs.is_empty() {
+                    let _ = save_cold_asset(conn, doc_id, None, None, Some(&segs));
+                    report.migrated_subtitles += 1;
+                }
+            } else if let Some(doc_id) = k.strip_prefix("blog_") {
+                if !v.trim().is_empty() {
+                    let _ = save_cold_asset(conn, doc_id, None, Some(&v), None);
+                    report.migrated_blogs += 1;
+                }
+            } else {
+                settings_map.insert(k, v);
+            }
+        }
+        save_settings_map(conn, &settings_map)?;
+    }
+
+    // Migrate ZenRead ratings if present
+    let has_zen_ratings: bool = legacy
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='zen_read_ratings'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if has_zen_ratings {
+        let mut s = legacy.prepare("SELECT document_id, rating, comment, feedback_tags_json, created_at FROM zen_read_ratings ORDER BY created_at ASC")?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            let doc_id: Option<String> = r.get(0)?;
+            if let Some(did) = doc_id.filter(|d| !d.is_empty()) {
+                let rating: i64 = r.get::<_, Option<i64>>(1)?.unwrap_or(5);
+                let comment: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+                let fb: String = r
+                    .get::<_, Option<String>>(3)?
+                    .unwrap_or_else(|| "[]".to_string());
+                let ts: String = r
+                    .get::<_, Option<String>>(4)?
+                    .unwrap_or_else(|| Utc::now().to_rfc3339());
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO zen_ratings (document_id, rating, comment, feedback_tags_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![did, rating, comment, fb, ts],
+                );
+            }
+        }
+    }
+
+    Ok(report)
+}

@@ -3,7 +3,7 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useApp } from '@/context/AppContext';
 import { formatDate } from '@/lib/utils';
-import { Tag, Search, RefreshCw, X, FileText, HighlightingIcon, Clock, ArrowUpDown, Filter, Layers } from 'lucide-react';
+import { Tag, Search, RefreshCw, X, FileText, Highlighter, Clock, ArrowUpDown, Filter, Layers } from 'lucide-react';
 
 export default function TagsManagerModal() {
   const {

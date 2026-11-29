@@ -51,6 +51,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.readerq.app.data.DocumentEntity
 import com.readerq.app.data.HighlightEntity
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import com.readerq.app.api.HighlightImage
 import com.readerq.app.R
@@ -197,7 +199,7 @@ fun ReadingPane(
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                     shape = RoundedCornerShape(8.dp)
                 ) {
-                    Text("在默认浏览器中打开", color = Color.White, fontSize = 13.5.sp)
+                    Text("在默认浏览器中打开", color = MaterialTheme.colorScheme.onPrimary, fontSize = 13.5.sp)
                 }
             },
             dismissButton = {
@@ -364,12 +366,12 @@ fun ReadingPane(
                                                 text = currentModeLabel,
                                                 fontSize = 12.sp,
                                                 fontWeight = FontWeight.Bold,
-                                                color = if (isBlog) Color.White else MaterialTheme.colorScheme.onSurface
+                                                color = if (isBlog) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
                                             )
                                             Icon(
                                                 imageVector = Icons.Default.ArrowDropDown,
                                                 contentDescription = "切换视频模式",
-                                                tint = if (isBlog) Color.White else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                                                tint = if (isBlog) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
                                                 modifier = Modifier.size(16.dp)
                                             )
                                         }
@@ -496,7 +498,7 @@ fun ReadingPane(
                                                 "✨ 博客",
                                                 fontSize = 12.sp,
                                                 fontWeight = if (videoReadingMode == "blog") FontWeight.Bold else FontWeight.Normal,
-                                                color = if (videoReadingMode == "blog") Color.White else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                                                color = if (videoReadingMode == "blog") MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                                                 modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
                                             )
                                         }
@@ -545,12 +547,12 @@ fun ReadingPane(
                                                 text = currentModeLabel,
                                                 fontSize = 12.sp,
                                                 fontWeight = FontWeight.Bold,
-                                                color = if (isBlog) Color.White else MaterialTheme.colorScheme.onSurface
+                                                color = if (isBlog) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
                                             )
                                             Icon(
                                                 imageVector = Icons.Default.ArrowDropDown,
                                                 contentDescription = "切换阅读模式",
-                                                tint = if (isBlog) Color.White else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                                                tint = if (isBlog) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
                                                 modifier = Modifier.size(16.dp)
                                             )
                                         }
@@ -642,7 +644,7 @@ fun ReadingPane(
                                                 "✨ 博客",
                                                 fontSize = 12.sp,
                                                 fontWeight = if (readingModeTab == "blog") FontWeight.Bold else FontWeight.Normal,
-                                                color = if (readingModeTab == "blog") Color.White else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                                                color = if (readingModeTab == "blog") MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                             )
                                         }
@@ -967,12 +969,12 @@ fun ReadingPane(
                 )
             )
 
-            // WebView container
-            var readingProgress by remember { mutableStateOf(currentDoc.reading_progress) }
-            val maxProgressRef = remember { mutableStateOf(currentDoc.reading_progress) }
-            // 文档切换时重置进度
+            // WebView container (将阅读进度状态封装为独立 State，仅在子组件 ReadingProgressHeader 内读取，彻底阻断滚动 1px 触发 HtmlContentViewer 重组)
+            val readingProgressState = remember(currentDoc.id) { mutableStateOf(currentDoc.reading_progress) }
+            val maxProgressRef = remember(currentDoc.id) { mutableStateOf(currentDoc.reading_progress) }
+            // 文档切换时重置进度并拉取博客/字幕
             LaunchedEffect(currentDoc.id) {
-                readingProgress = currentDoc.reading_progress
+                readingProgressState.value = currentDoc.reading_progress
                 maxProgressRef.value = currentDoc.reading_progress
                 // 加载博客（支持所有文章类型的 AI 博客同步与校验）
                 viewModel.loadBlog(currentDoc.id)
@@ -1001,6 +1003,8 @@ fun ReadingPane(
                 }
 
                 val pendingQuoteQuery by viewModel.pendingQuoteQuery.collectAsState()
+                val docBaseUrl = currentDoc.source_url?.takeIf { it.isNotBlank() }
+                    ?: currentDoc.url.takeIf { it.isNotBlank() }
 
                 // Render WebView content
                 HtmlContentViewer(
@@ -1012,6 +1016,7 @@ fun ReadingPane(
                     lineHeight = lineHeight,
                     contentWidth = contentWidth,
                     docId = currentDoc.id,
+                    baseUrl = docBaseUrl,
                     viewModel = viewModel,
                     onWebViewCreated = { webViewRefState = it },
                     onSeekTo = seekCb,
@@ -1023,7 +1028,7 @@ fun ReadingPane(
                     onProgressChanged = { progress ->
                         val max = maxOf(progress, maxProgressRef.value)
                         maxProgressRef.value = max
-                        readingProgress = max
+                        readingProgressState.value = max
                     },
                     initialProgress = currentDoc.reading_progress,
                     isVideo = currentDoc.category == "video",
@@ -1097,6 +1102,7 @@ fun ReadingPane(
                                 ) {
                                     Text(
                                         text = if (currentDoc.category == "video") "✨ 生成 AI 视频博客" else "✨ 生成 AI 博客",
+                                        color = MaterialTheme.colorScheme.onPrimary,
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 14.5.sp
                                     )
@@ -1106,61 +1112,14 @@ fun ReadingPane(
                     }
                 }
 
-
-
-                // 阅读进度条 - 覆盖在 WebView 顶部
+                // 阅读进度条 - 独立子组件订阅 readingProgressState，覆盖在 WebView 顶部，不引起父级或 WebView 重组
                 if (currentDoc.html_content != null && currentDoc.html_content != "加载中...") {
-                    val progressPercent = (readingProgress * 100).toInt().coerceIn(0, 100)
-                    val accentColor = MaterialTheme.colorScheme.primary
-                    val completedColor = Color(0xFF22C55E)
-                    val isCompleted = progressPercent >= 100
-
-                    Column(
+                    ReadingProgressHeader(
+                        progressProvider = { readingProgressState.value },
                         modifier = Modifier
                             .fillMaxWidth()
                             .align(Alignment.TopCenter)
-                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.95f))
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            // 进度条
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(3.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxHeight()
-                                        .fillMaxWidth(fraction = readingProgress.coerceIn(0f, 1f))
-                                        .clip(RoundedCornerShape(2.dp))
-                                        .background(
-                                            if (isCompleted) completedColor
-                                            else accentColor
-                                        )
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            // 百分比文字
-                            Text(
-                                text = if (isCompleted) "✓ 已读完" else "$progressPercent%",
-                                fontSize = 11.sp,
-                                color = if (isCompleted) completedColor
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        // 底部细线分隔
-                        Divider(
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                            thickness = 0.5.dp
-                        )
-                    }
+                    )
                 }
 
                 // Highlight Floating dialog
@@ -1687,7 +1646,7 @@ fun ReadingPane(
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
                         ) {
-                            Text("📍 定位跳转至正文该处", color = Color.White, fontWeight = FontWeight.SemiBold)
+                            Text("📍 定位跳转至正文该处", color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -1757,6 +1716,65 @@ fun ReadingPane(
     }
 }
 
+@Composable
+private fun ReadingProgressHeader(
+    progressProvider: () -> Float,
+    modifier: Modifier = Modifier
+) {
+    val readingProgress = progressProvider()
+    val progressPercent = (readingProgress * 100).toInt().coerceIn(0, 100)
+    val accentColor = MaterialTheme.colorScheme.primary
+    val completedColor = Color(0xFF22C55E)
+    val isCompleted = progressPercent >= 100
+
+    Column(
+        modifier = modifier
+            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.95f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(fraction = readingProgress.coerceIn(0f, 1f))
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(if (isCompleted) completedColor else accentColor)
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Text(
+                text = if (isCompleted) "✓ 已读完" else "$progressPercent%",
+                fontSize = 11.sp,
+                color = if (isCompleted) completedColor else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Divider(
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+            thickness = 0.5.dp
+        )
+    }
+}
+
+@Serializable
+private data class WebHighlightPayload(
+    val id: String,
+    val text: String,
+    val note: String = "",
+    val color: String = "yellow",
+    val location_start: Int? = null
+)
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun HtmlContentViewer(
@@ -1768,12 +1786,13 @@ fun HtmlContentViewer(
     lineHeight: Float,
     contentWidth: Int,
     docId: String,
+    baseUrl: String? = null,
     viewModel: MainViewModel,
     onTextSelected: (String, List<HighlightImage>) -> Unit,
     onProgressChanged: (Float) -> Unit = {},
     initialProgress: Float = 0f,
     isVideo: Boolean = false,
-    onWebViewCreated: (WebView) -> Unit = {},
+    onWebViewCreated: (WebView?) -> Unit = {},
     onSeekTo: ((Float) -> Unit)? = null,
     pendingQuoteQuery: String? = null,
     quoteJumpTrigger: Int = 0,
@@ -1783,31 +1802,51 @@ fun HtmlContentViewer(
     // 防抖定时器用于延迟持久化进度
     val progressSaveJob = remember { mutableStateOf<Job?>(null) }
     val coroutineScope = rememberCoroutineScope()
-    val highlightsJson = highlights.joinToString(separator = ",", prefix = "[", postfix = "]") { hl ->
-        val escapedText = hl.text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "")
-        val escapedNote = hl.note?.replace("\\", "\\\\")?.replace("\"", "\\\"")?.replace("\n", "\\n")?.replace("\r", "") ?: ""
-        val color = hl.color ?: "yellow"
-        val loc = if (isVideo) "null" else hl.location.toString()
-        """{"id":"${hl.id}","text":"$escapedText","note":"$escapedNote","color":"$color","location_start":$loc}"""
+
+    val currentDocId by rememberUpdatedState(docId)
+    val currentBaseUrl by rememberUpdatedState(baseUrl)
+    val currentOnTextSelected by rememberUpdatedState(onTextSelected)
+    val currentOnProgressChanged by rememberUpdatedState(onProgressChanged)
+    val currentOnSeekTo by rememberUpdatedState(onSeekTo)
+    val currentOnExternalLinkClick by rememberUpdatedState(onExternalLinkClick)
+    val currentOnWebViewCreated by rememberUpdatedState(onWebViewCreated)
+
+    val highlightsJson = remember(highlights, isVideo) {
+        val payloads = highlights.map { hl ->
+            WebHighlightPayload(
+                id = hl.id,
+                text = hl.text,
+                note = hl.note ?: "",
+                color = hl.color ?: "yellow",
+                location_start = if (isVideo) null else hl.location
+            )
+        }
+        Json.encodeToString(payloads)
+            .replace("</", "<\\/")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
     }
 
     val webViewRef = remember { mutableStateOf<WebView?>(null) }
-    
-    val cleanHtml = if (
-        html.trim().equals("undefined", ignoreCase = true) ||
-        html.trim().equals("null", ignoreCase = true) ||
-        html.trim().isEmpty() ||
-        html == "加载中..."
-    ) {
-        "<div style='display:flex;flex-direction:column;align-items:center;justify-content:center;height:80vh;color:#888;font-style:italic;'><p>内容正在加载中...</p></div>"
-    } else {
-        html
-            .replace(Regex("<script[^>]*>.*?</script>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
-            .replace(Regex("<style[^>]*>.*?</style>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
-            .replace(Regex("<head[^>]*>.*?</head>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
-            .replace(Regex("<!DOCTYPE[^>]*>", setOf(RegexOption.IGNORE_CASE)), "")
-            .replace(Regex("</?html[^>]*>", setOf(RegexOption.IGNORE_CASE)), "")
-            .replace(Regex("</?body[^>]*>", setOf(RegexOption.IGNORE_CASE)), "")
+    val lastHighlightsJsonRef = remember { mutableStateOf("") }
+
+    val cleanHtml = remember(html) {
+        if (
+            html.trim().equals("undefined", ignoreCase = true) ||
+            html.trim().equals("null", ignoreCase = true) ||
+            html.trim().isEmpty() ||
+            html == "加载中..."
+        ) {
+            "<div style='display:flex;flex-direction:column;align-items:center;justify-content:center;height:80vh;color:#888;font-style:italic;'><p>内容正在加载中...</p></div>"
+        } else {
+            html
+                .replace(Regex("<script[^>]*>.*?</script>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
+                .replace(Regex("<style[^>]*>.*?</style>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
+                .replace(Regex("<head[^>]*>.*?</head>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
+                .replace(Regex("<!DOCTYPE[^>]*>", setOf(RegexOption.IGNORE_CASE)), "")
+                .replace(Regex("</?html[^>]*>", setOf(RegexOption.IGNORE_CASE)), "")
+                .replace(Regex("</?body[^>]*>", setOf(RegexOption.IGNORE_CASE)), "")
+        }
     }
 
     val lastLoadedKey = remember { mutableStateOf("") }
@@ -1991,83 +2030,67 @@ fun HtmlContentViewer(
         factory = { context ->
             WebView(context).apply {
                 webViewRef.value = this
-                onWebViewCreated(this)
-                
+                currentOnWebViewCreated(this)
+
                 webChromeClient = object : android.webkit.WebChromeClient() {}
-                
-                webViewClient = object : android.webkit.WebViewClient() {
-                    override fun onPageFinished(view: WebView?, url: String?) {
-                        super.onPageFinished(view, url)
-                        // pageReady 改由 JS 端通过 AndroidBridge.onPageReady() 在
-                        // window.originalHtml 初始化完毕后再设置，避免竞态
-                    }
-                }
-                
+
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
-                
+                settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+
                 // 将 WebView 背景色设为透明，使其无缝继承 Compose 底色，防止切换主题或加载时发生闪烁
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                
+
                 // 原生滚动阻尼参数：降低 WebView 滚动惯性，配合 JS 层减速逻辑
                 overScrollMode = android.view.View.OVER_SCROLL_NEVER
                 isVerticalScrollBarEnabled = true
                 scrollBarFadeDuration = 300
-                
+
                 // 显式关闭 Android 9+ 在系统深色模式下对 WebView 的强制变暗处理，完全交由我们的 CSS 控制
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                     @Suppress("DEPRECATION")
                     settings.forceDark = android.webkit.WebSettings.FORCE_DARK_OFF
                 }
-                
+
                 // 解决 Android 13 (API 33) 及以上在系统深色模式下自动进行算法变暗从而覆盖网页浅色背景的问题
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
                     settings.isAlgorithmicDarkeningAllowed = false
                 }
 
                 webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(view: WebView?, request: android.webkit.WebResourceRequest?): Boolean {
-                        val urlStr = request?.url?.toString() ?: ""
+                    private fun handleUrlNavigation(urlStr: String): Boolean {
                         if (urlStr.startsWith("seekto:")) {
                             val secs = urlStr.removePrefix("seekto:").toFloatOrNull() ?: 0f
                             viewModel.seekVideoTo(secs)
-                            onSeekTo?.invoke(secs)
+                            currentOnSeekTo?.invoke(secs)
                             return true
-                        } else if (urlStr.contains("#quote-") || urlStr.startsWith("quote:")) {
+                        }
+                        if (urlStr.contains("#quote-") || urlStr.startsWith("quote:")) {
                             val rawQuery = urlStr.substringAfter("#quote-").substringAfter("quote:")
-                            val query = try { java.net.URLDecoder.decode(rawQuery, "UTF-8") } catch (e: Exception) { rawQuery }
+                            val query = try { java.net.URLDecoder.decode(rawQuery, "UTF-8") } catch (_: Exception) { rawQuery }
                             viewModel.onBlogQuoteClick(query, viewModel.selectedDoc.value)
                             return true
-                        } else if (urlStr.startsWith("http://") || urlStr.startsWith("https://") || urlStr.startsWith("mailto:") || urlStr.startsWith("tel:")) {
-                            onExternalLinkClick(urlStr)
-                            return true
-                        } else if (urlStr.startsWith("#")) {
+                        }
+                        val activeBase = currentBaseUrl?.substringBefore("#")
+                        if (urlStr.startsWith("#") || (!activeBase.isNullOrBlank() && urlStr.startsWith("$activeBase#"))) {
                             return false
+                        }
+                        if (urlStr.startsWith("http://") || urlStr.startsWith("https://") || urlStr.startsWith("mailto:") || urlStr.startsWith("tel:")) {
+                            currentOnExternalLinkClick(urlStr)
+                            return true
                         }
                         return true
                     }
 
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: android.webkit.WebResourceRequest?): Boolean {
+                        val urlStr = request?.url?.toString() ?: return true
+                        return handleUrlNavigation(urlStr)
+                    }
+
                     @Deprecated("Deprecated in Java")
                     override fun shouldOverrideUrlLoading(view: WebView?, urlStr: String?): Boolean {
-                        if (urlStr != null) {
-                            if (urlStr.startsWith("seekto:")) {
-                                val secs = urlStr.removePrefix("seekto:").toFloatOrNull() ?: 0f
-                                viewModel.seekVideoTo(secs)
-                                onSeekTo?.invoke(secs)
-                                return true
-                            } else if (urlStr.contains("#quote-") || urlStr.startsWith("quote:")) {
-                                val rawQuery = urlStr.substringAfter("#quote-").substringAfter("quote:")
-                                val query = try { java.net.URLDecoder.decode(rawQuery, "UTF-8") } catch (e: Exception) { rawQuery }
-                                viewModel.onBlogQuoteClick(query, viewModel.selectedDoc.value)
-                                return true
-                            } else if (urlStr.startsWith("http://") || urlStr.startsWith("https://") || urlStr.startsWith("mailto:") || urlStr.startsWith("tel:")) {
-                                onExternalLinkClick(urlStr)
-                                return true
-                            } else if (urlStr.startsWith("#")) {
-                                return false
-                            }
-                        }
-                        return true
+                        if (urlStr == null) return true
+                        return handleUrlNavigation(urlStr)
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
@@ -2086,17 +2109,17 @@ fun HtmlContentViewer(
                         )
                     }
                 }
-                
+
                 addJavascriptInterface(object {
                     @JavascriptInterface
                     fun onTextSelected(text: String, imagesJson: String) {
                         post {
                             val images = try {
                                 Json.decodeFromString<List<HighlightImage>>(imagesJson)
-                            } catch (e: Exception) {
+                            } catch (_: Exception) {
                                 emptyList()
                             }
-                            onTextSelected(text, images)
+                            currentOnTextSelected(text, images)
                         }
                     }
 
@@ -2118,19 +2141,20 @@ fun HtmlContentViewer(
                     fun seekTo(seconds: Float) {
                         post {
                             viewModel.seekVideoTo(seconds)
-                            onSeekTo?.invoke(seconds)
+                            currentOnSeekTo?.invoke(seconds)
                         }
                     }
 
                     @JavascriptInterface
                     fun onScrollProgress(progress: Float) {
                         post {
-                            onProgressChanged(progress)
+                            currentOnProgressChanged(progress)
+                            val targetDocId = currentDocId
                             // 防抖 2 秒后持久化进度
                             progressSaveJob.value?.cancel()
                             progressSaveJob.value = coroutineScope.launch {
                                 kotlinx.coroutines.delay(2000)
-                                viewModel.updateReadingProgress(docId, progress)
+                                viewModel.updateReadingProgress(targetDocId, progress)
                             }
                         }
                     }
@@ -2141,7 +2165,7 @@ fun HtmlContentViewer(
                             try {
                                 val posMap = Json.decodeFromString<Map<String, Int>>(positionsJson)
                                 viewModel.updateHighlightPositions(posMap)
-                            } catch (e: Exception) {
+                            } catch (_: Exception) {
                                 // 忽略解析错误
                             }
                         }
@@ -2175,14 +2199,28 @@ fun HtmlContentViewer(
                     @JavascriptInterface
                     fun onExternalLinkClick(url: String) {
                         post {
-                            onExternalLinkClick(url)
+                            currentOnExternalLinkClick(url)
                         }
                     }
                 }, "AndroidBridge")
             }
         },
+        onRelease = { wv ->
+            progressSaveJob.value?.cancel()
+            if (webViewRef.value === wv) {
+                webViewRef.value = null
+            }
+            currentOnWebViewCreated(null)
+            wv.onPause()
+            wv.stopLoading()
+            wv.loadUrl("about:blank")
+            wv.removeAllViews()
+            wv.destroy()
+        },
         update = { webView ->
-            val styledHtml = """
+            val keyChanged = lastLoadedKey.value != currentKey
+            if (keyChanged) {
+                val styledHtml = """
                 <html>
                 <head>
                 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
@@ -3190,12 +3228,15 @@ fun HtmlContentViewer(
                 </html>
             """.trimIndent()
 
-            val keyChanged = lastLoadedKey.value != currentKey
-            if (keyChanged) {
                 pageReady.value = false
                 lastLoadedKey.value = currentKey
-                webView.loadDataWithBaseURL(null, styledHtml, "text/html", "UTF-8", null)
-            } else if (pageReady.value) {
+                lastHighlightsJsonRef.value = highlightsJson
+                webView.tag = highlightsJson
+                val effectiveBaseUrl = baseUrl?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                webView.loadDataWithBaseURL(effectiveBaseUrl, styledHtml, "text/html", "UTF-8", null)
+            } else if (pageReady.value && (lastHighlightsJsonRef.value != highlightsJson || webView.tag != highlightsJson)) {
+                lastHighlightsJsonRef.value = highlightsJson
+                webView.tag = highlightsJson
                 webView.evaluateJavascript("if (typeof window.updateHighlights === 'function') { window.updateHighlights($highlightsJson); }", null)
             }
         },
@@ -3467,6 +3508,16 @@ fun VideoReadingContent(
                                     }
                                 }, "AndroidApp")
                             }
+                        },
+                        onRelease = { wv ->
+                            if (webView === wv) {
+                                webView = null
+                            }
+                            wv.onPause()
+                            wv.stopLoading()
+                            wv.loadUrl("about:blank")
+                            wv.removeAllViews()
+                            wv.destroy()
                         },
                         modifier = Modifier.fillMaxSize().alpha(0.99f)
                     )

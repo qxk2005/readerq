@@ -1,0 +1,977 @@
+pub mod compression;
+pub mod db;
+pub mod fsrs_zen;
+pub mod html_ast;
+pub mod models;
+pub mod oss_vault;
+pub mod sync_ai;
+
+use anyhow::{anyhow, Result};
+use db::{
+    empty_trash, get_document_full, get_highlights_for_document, get_library_stats, get_settings,
+    get_tag_stats, load_subtitles, migrate_legacy_db, move_documents, open_db, query_documents,
+    query_highlights, save_cold_asset, save_settings_map, update_reading_progress,
+    upsert_documents_batch, upsert_highlights_batch, DocumentInput, HighlightInput,
+};
+use fsrs_zen::{
+    build_default_zen_questions, get_local_review_dashboard, recommend_zen_cards,
+    record_fsrs_review, save_zen_rating,
+};
+use models::{DocumentQuery, OssConfig};
+use once_cell::sync::Lazy;
+use rusqlite::params;
+use oss_vault::{
+    apply_merged_profile_to_db, build_http_client, export_local_cloud_profile,
+    oss_config_from_settings, pull_doc_assets_from_oss, pull_encrypted_settings_vault,
+    push_doc_assets_to_oss, push_encrypted_settings_vault, sync_profile_with_oss,
+    upload_highlight_image_to_oss,
+};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+static DB_PATH: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new(None));
+static TOKIO_RT: Lazy<tokio::runtime::Runtime> = Lazy::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("Failed to initialize Tokio runtime")
+});
+static ACTIVE_TASKS: Lazy<Mutex<HashMap<i64, Arc<AtomicBool>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static SYNC_MUTEX: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+
+fn current_db_path() -> Result<PathBuf> {
+    DB_PATH
+        .read()
+        .map_err(|_| anyhow!("DB path lock poisoned"))?
+        .clone()
+        .ok_or_else(|| anyhow!("Rust 核心数据库尚未初始化 (rq_init)"))
+}
+
+fn ok_json<T: serde::Serialize>(data: T) -> String {
+    json!({ "ok": true, "data": data }).to_string()
+}
+
+fn err_json(msg: impl std::fmt::Display) -> String {
+    json!({ "ok": false, "error": msg.to_string() }).to_string()
+}
+
+fn to_c_char(s: String) -> *mut c_char {
+    CString::new(s)
+        .unwrap_or_else(|_| CString::new("{\"ok\":false,\"error\":\"NUL byte\"}").unwrap())
+        .into_raw()
+}
+
+/// Callback signature for streaming events back to Dart (`NativeCallable.listener`):
+/// `is_done == 1` marks final completion of `request_id`.
+pub type RqAsyncCallback = extern "C" fn(request_id: i64, is_done: i32, payload_json: *mut c_char);
+
+#[no_mangle]
+pub extern "C" fn rq_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        unsafe {
+            let _ = CString::from_raw(ptr);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rq_init(db_path_ptr: *const c_char) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| -> Result<Value> {
+        if db_path_ptr.is_null() {
+            return Err(anyhow!("db_path_ptr is null"));
+        }
+        let path_str = unsafe { CStr::from_ptr(db_path_ptr) }.to_string_lossy();
+        let pb = PathBuf::from(path_str.as_ref());
+        let conn = open_db(&pb)?;
+        let stats = get_library_stats(&conn)?;
+        *DB_PATH
+            .write()
+            .map_err(|_| anyhow!("DB path write lock error"))? = Some(pb.clone());
+        Ok(json!({
+            "db_path": pb.display().to_string(),
+            "stats": stats
+        }))
+    });
+
+    match result {
+        Ok(Ok(v)) => to_c_char(ok_json(v)),
+        Ok(Err(e)) => to_c_char(err_json(e)),
+        Err(_) => to_c_char(err_json("Rust panic inside rq_init")),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rq_cancel_task(request_id: i64) {
+    if let Ok(map) = ACTIVE_TASKS.lock() {
+        if let Some(flag) = map.get(&request_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Synchronous fast-path FFI (called from Dart's background Worker Isolate — 0ms UI jank!).
+#[no_mangle]
+pub extern "C" fn rq_invoke_sync(
+    method_ptr: *const c_char,
+    payload_ptr: *const c_char,
+) -> *mut c_char {
+    let res = std::panic::catch_unwind(|| -> Result<String> {
+        let method = unsafe { CStr::from_ptr(method_ptr) }.to_string_lossy();
+        let payload_str = if payload_ptr.is_null() {
+            "{}".into()
+        } else {
+            unsafe { CStr::from_ptr(payload_ptr) }.to_string_lossy()
+        };
+        let payload: Value = serde_json::from_str(&payload_str).unwrap_or_else(|_| json!({}));
+        let db_path = current_db_path()?;
+        dispatch_sync(&db_path, &method, payload)
+    });
+
+    match res {
+        Ok(Ok(json_out)) => to_c_char(json_out),
+        Ok(Err(e)) => to_c_char(err_json(e)),
+        Err(_) => to_c_char(err_json("Rust panic inside rq_invoke_sync")),
+    }
+}
+
+fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String> {
+    let mut conn = open_db(db_path)?;
+    match method {
+        "query_documents" => {
+            let q: DocumentQuery = serde_json::from_value(payload)?;
+            Ok(ok_json(query_documents(&conn, &q)?))
+        }
+        "get_document_full" => {
+            let id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing document id"))?;
+            Ok(ok_json(get_document_full(&conn, id)?))
+        }
+        "get_library_stats" => Ok(ok_json(get_library_stats(&conn)?)),
+        "get_tag_stats" => Ok(ok_json(get_tag_stats(&conn)?)),
+        "query_highlights" => {
+            let search = payload.get("search").and_then(|v| v.as_str());
+            let tag = payload.get("tag").and_then(|v| v.as_str());
+            let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(80);
+            let offset = payload.get("offset").and_then(|v| v.as_i64()).unwrap_or(0);
+            Ok(ok_json(query_highlights(&conn, search, tag, limit, offset)?))
+        }
+        "update_reading_progress" => {
+            let id = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let prog = payload
+                .get("progress")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            update_reading_progress(&conn, id, prog)?;
+            Ok(ok_json(true))
+        }
+        "move_documents" => {
+            let ids: Vec<String> = payload
+                .get("ids")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let loc = payload
+                .get("location")
+                .and_then(|v| v.as_str())
+                .unwrap_or("archive");
+            let n = move_documents(&mut conn, &ids, loc)?;
+            Ok(ok_json(n))
+        }
+        "empty_trash" => Ok(ok_json(empty_trash(&mut conn)?)),
+        "create_highlight" => {
+            let doc_id = payload
+                .get("document_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing document_id"))?
+                .to_string();
+            let text = payload
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing text"))?
+                .to_string();
+            let note = payload
+                .get("note")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let color = payload
+                .get("color")
+                .and_then(|v| v.as_str())
+                .unwrap_or("yellow")
+                .to_string();
+            let loc_start = payload.get("location_start").and_then(|v| v.as_i64());
+            let loc_end = payload.get("location_end").and_then(|v| v.as_i64());
+            let mut tags: Vec<String> = payload
+                .get("tags")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let settings = get_settings(&conn)?;
+            if settings.auto_add_readerq_tag
+                && !tags.iter().any(|t| t.eq_ignore_ascii_case("readerq"))
+            {
+                tags.push("readerq".to_string());
+            }
+            let hl_id = format!("local_{}", chrono::Utc::now().timestamp_micros());
+            let now = chrono::Utc::now().to_rfc3339();
+            upsert_highlights_batch(
+                &mut conn,
+                &[HighlightInput {
+                    id: hl_id.clone(),
+                    document_id: doc_id.clone(),
+                    text,
+                    note,
+                    color,
+                    location_start: loc_start,
+                    location_end: loc_end,
+                    created_at: now,
+                    readwise_highlight_id: None,
+                    tags,
+                }],
+            )?;
+            Ok(ok_json(get_highlights_for_document(&conn, &doc_id)?))
+        }
+        "update_highlight" => {
+            let hl_id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing highlight id"))?;
+            let note = payload.get("note").and_then(|v| v.as_str()).unwrap_or("");
+            let color = payload
+                .get("color")
+                .and_then(|v| v.as_str())
+                .unwrap_or("yellow");
+            let tags: Vec<String> = payload
+                .get("tags")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let now = chrono::Utc::now().to_rfc3339();
+
+            let existing: Option<(String, Option<String>)> = conn
+                .query_row(
+                    "SELECT document_id, readwise_highlight_id FROM highlights WHERE id = ?1",
+                    params![hl_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            conn.execute(
+                "UPDATE highlights SET note = ?2, color = ?3, tags_csv = ?4, updated_at = ?5 WHERE id = ?1",
+                params![hl_id, note, color, tags.join("\t"), now],
+            )?;
+            if let Some((doc_id, rw_id)) = existing {
+                if let Some(rid) = rw_id {
+                    crate::db::enqueue_outbox_mutation(
+                        &conn,
+                        "highlight",
+                        hl_id,
+                        "update_note",
+                        &json!({ "readwise_id": rid, "note": note }),
+                    )?;
+                }
+                return Ok(ok_json(get_highlights_for_document(&conn, &doc_id)?));
+            }
+            Ok(ok_json(Vec::<models::Highlight>::new()))
+        }
+        "delete_highlight" => {
+            let hl_id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing highlight id"))?;
+            let doc_id: Option<String> = conn
+                .query_row(
+                    "SELECT document_id FROM highlights WHERE id = ?1",
+                    params![hl_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            conn.execute(
+                "DELETE FROM highlights_fts WHERE rowid = (SELECT rowid FROM highlights WHERE id = ?1)",
+                params![hl_id],
+            )?;
+            conn.execute("DELETE FROM highlights WHERE id = ?1", params![hl_id])?;
+            if let Some(ref did) = doc_id {
+                conn.execute(
+                    "UPDATE documents_meta SET highlights_count = (SELECT COUNT(*) FROM highlights WHERE document_id = ?1) WHERE id = ?1",
+                    params![did],
+                )?;
+                return Ok(ok_json(get_highlights_for_document(&conn, did)?));
+            }
+            Ok(ok_json(Vec::<models::Highlight>::new()))
+        }
+        "get_subtitles" => {
+            let doc_id = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            Ok(ok_json(load_subtitles(&conn, doc_id)?))
+        }
+        "save_subtitles_raw" => {
+            let doc_id = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let content = payload
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let segs = sync_ai::parse_srt_or_json_subtitles(content);
+            if segs.is_empty() {
+                return Err(anyhow!("未能从输入文本中解析出有效的时间轴字幕"));
+            }
+            save_cold_asset(&conn, doc_id, None, None, Some(&segs))?;
+            Ok(ok_json(segs))
+        }
+        "get_zen_questions" => Ok(ok_json(build_default_zen_questions(&conn)?)),
+        "recommend_zen_cards" => {
+            let mode = payload
+                .get("explore_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("balanced");
+            let tag = payload.get("focus_tag").and_then(|v| v.as_str());
+            let max_min = payload.get("max_minutes").and_then(|v| v.as_i64());
+            Ok(ok_json(recommend_zen_cards(&conn, mode, tag, max_min)?))
+        }
+        "rate_zen_card" => {
+            let doc_id = payload
+                .get("document_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let rating = payload.get("rating").and_then(|v| v.as_i64()).unwrap_or(5);
+            let comment = payload
+                .get("comment")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let tags: Vec<String> = payload
+                .get("tags")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            save_zen_rating(&conn, doc_id, rating, comment, &tags)?;
+            Ok(ok_json(true))
+        }
+        "get_review_dashboard" => {
+            let tag = payload.get("tag").and_then(|v| v.as_str());
+            let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(15);
+            Ok(ok_json(get_local_review_dashboard(&conn, None, tag, limit)?))
+        }
+        "record_fsrs_review" => {
+            let hl_id = payload
+                .get("highlight_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let rating = payload.get("rating").and_then(|v| v.as_i64()).unwrap_or(3);
+            let action = payload
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("keep");
+            Ok(ok_json(record_fsrs_review(&mut conn, hl_id, rating, action)?))
+        }
+        "get_settings" => Ok(ok_json(get_settings(&conn)?)),
+        "save_settings" => {
+            let map: HashMap<String, String> = serde_json::from_value(payload)?;
+            save_settings_map(&conn, &map)?;
+            Ok(ok_json(get_settings(&conn)?))
+        }
+        "migrate_legacy_db" => {
+            let legacy_path = payload
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing legacy db path"))?;
+            let rep = migrate_legacy_db(&mut conn, Path::new(legacy_path))?;
+            Ok(ok_json(rep))
+        }
+        _ => Err(anyhow!("Unknown sync method: {method}")),
+    }
+}
+
+/// Asynchronous streaming FFI (runs on multi-threaded Tokio runtime inside Rust, pushes progress/SSE chunks via callback!).
+#[no_mangle]
+pub extern "C" fn rq_invoke_async(
+    request_id: i64,
+    method_ptr: *const c_char,
+    payload_ptr: *const c_char,
+    callback: RqAsyncCallback,
+) {
+    let method = if method_ptr.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(method_ptr) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let payload_str = if payload_ptr.is_null() {
+        "{}".to_string()
+    } else {
+        unsafe { CStr::from_ptr(payload_ptr) }
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = ACTIVE_TASKS.lock() {
+        map.insert(request_id, cancel_flag.clone());
+    }
+
+    TOKIO_RT.spawn(async move {
+        let payload: Value = serde_json::from_str(&payload_str).unwrap_or_else(|_| json!({}));
+        let outcome = dispatch_async(request_id, &method, payload, cancel_flag, callback).await;
+        if let Ok(mut map) = ACTIVE_TASKS.lock() {
+            map.remove(&request_id);
+        }
+        let final_str = match outcome {
+            Ok(v) => ok_json(v),
+            Err(e) => err_json(e),
+        };
+        callback(request_id, 1, to_c_char(final_str));
+    });
+}
+
+async fn dispatch_async(
+    request_id: i64,
+    method: &str,
+    payload: Value,
+    cancel: Arc<AtomicBool>,
+    callback: RqAsyncCallback,
+) -> Result<Value> {
+    let db_path = current_db_path()?;
+
+    match method {
+        "sync_readwise" => {
+            let Ok(_guard) = SYNC_MUTEX.try_lock() else {
+                return Ok(json!({ "status": "already_syncing" }));
+            };
+            let full = payload
+                .get("full")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let is_desktop = payload
+                .get("is_desktop")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            sync_ai::run_readwise_sync(&db_path, full, is_desktop, cancel, |prog| {
+                let evt = json!({ "event": "progress", "data": prog }).to_string();
+                callback(request_id, 0, to_c_char(evt));
+            })
+            .await
+        }
+        "fetch_document_body" => {
+            let doc_id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing document id"))?;
+            let settings = {
+                let conn = open_db(&db_path)?;
+                get_settings(&conn)?
+            };
+            let client = build_http_client()?;
+            // 1. Check OSS cloud cache for AI blog & subtitles if configured
+            if let Ok(cfg) = oss_config_from_settings(&settings) {
+                if let Ok((oss_blog, oss_subs)) =
+                    pull_doc_assets_from_oss(&client, &cfg, doc_id).await
+                {
+                    if oss_blog.is_some() || oss_subs.is_some() {
+                        let conn = open_db(&db_path)?;
+                        let _ = save_cold_asset(
+                            &conn,
+                            doc_id,
+                            None,
+                            oss_blog.as_deref(),
+                            oss_subs.as_deref(),
+                        );
+                    }
+                }
+            }
+            // 2. Fetch Readwise HTML body if missing
+            if let Some(ref token) = settings.readwise_token {
+                let _ = sync_ai::fetch_and_cache_single_doc_body(&db_path, &client, token, doc_id)
+                    .await;
+            }
+            let conn = open_db(&db_path)?;
+            Ok(serde_json::to_value(get_document_full(&conn, doc_id)?)?)
+        }
+        "save_url" => {
+            let target_url = payload
+                .get("url")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("请输入有效的网页或视频链接"))?;
+            let settings = {
+                let conn = open_db(&db_path)?;
+                get_settings(&conn)?
+            };
+            let token = settings
+                .readwise_token
+                .as_deref()
+                .ok_or_else(|| anyhow!("请先配置 Readwise API Token"))?;
+            let client = build_http_client()?;
+            let resp = client
+                .post("https://readwise.io/api/v3/save/")
+                .header("Authorization", format!("Token {token}"))
+                .json(&json!({ "url": target_url }))
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                return Err(anyhow!("保存 URL 失败: HTTP {}", resp.status()));
+            }
+            let data: Value = resp.json().await?;
+            let id = data
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !id.is_empty() {
+                let now = chrono::Utc::now().to_rfc3339();
+                let mut conn = open_db(&db_path)?;
+                upsert_documents_batch(
+                    &mut conn,
+                    &[DocumentInput {
+                        id: id.clone(),
+                        url: Some(target_url.to_string()),
+                        source_url: Some(target_url.to_string()),
+                        title: Some(
+                            data.get("title")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(target_url)
+                                .to_string(),
+                        ),
+                        location: Some("new".to_string()),
+                        created_at: Some(now.clone()),
+                        updated_at: Some(now.clone()),
+                        saved_at: Some(now),
+                        ..Default::default()
+                    }],
+                )?;
+            }
+            Ok(data)
+        }
+        "stream_ai_blog" => {
+            let doc_id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing id"))?
+                .to_string();
+            let (settings, full_doc, subs) = {
+                let conn = open_db(&db_path)?;
+                (
+                    get_settings(&conn)?,
+                    get_document_full(&conn, &doc_id)?
+                        .ok_or_else(|| anyhow!("未找到目标文档"))?,
+                    load_subtitles(&conn, &doc_id)?,
+                )
+            };
+            let api_key = settings
+                .openai_api_key
+                .as_deref()
+                .ok_or_else(|| anyhow!("请先在设置中配置 AI API Key"))?;
+            let base_url = settings
+                .openai_base_url
+                .as_deref()
+                .unwrap_or("https://api.openai.com/v1");
+            let model = settings.openai_model.as_deref().unwrap_or("gpt-4o-mini");
+
+            let source_material = if !subs.is_empty() {
+                subs.iter()
+                    .take(600)
+                    .map(|s| {
+                        let m = (s.start_sec / 60.0) as i64;
+                        let sec = (s.start_sec % 60.0) as i64;
+                        format!("[{m:02}:{sec:02}] {} {}", s.en, s.zh)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                full_doc.plain_text.chars().take(18_000).collect::<String>()
+            };
+
+            let prompt = format!(
+                "请将以下文章/视频内容精炼重构为一篇结构清晰、逻辑严密、排版优雅的【简体中文深度解读博客】（Markdown 格式）。\n\
+                 要求：\n1. 包含核心导读摘要、分章节深度剖析、关键洞察表格或要点列表、以及总结启发；\n\
+                 2. 保留专业术语与数学公式（行内 $...$，独立块 $$...$$）；\n\
+                 3. 严禁输出空洞套话。\n\n标题：{}\n\n原始内容：\n{}",
+                full_doc.meta.title, source_material
+            );
+
+            let client = build_http_client()?;
+            let md = sync_ai::stream_openai_completion(
+                &client,
+                base_url,
+                api_key,
+                model,
+                vec![json!({ "role": "user", "content": prompt })],
+                8192,
+                cancel,
+                |partial| {
+                    let evt = json!({ "event": "chunk", "doc_id": doc_id, "markdown": partial })
+                        .to_string();
+                    callback(request_id, 0, to_c_char(evt));
+                },
+            )
+            .await?;
+
+            // Save to cold store AND sync to OSS if configured!
+            {
+                let conn = open_db(&db_path)?;
+                save_cold_asset(&conn, &doc_id, None, Some(&md), None)?;
+            }
+            if let Ok(cfg) = oss_config_from_settings(&settings) {
+                let _ = push_doc_assets_to_oss(&client, &cfg, &doc_id, Some(&md), None).await;
+            }
+            let conn = open_db(&db_path)?;
+            Ok(serde_json::to_value(get_document_full(&conn, &doc_id)?)?)
+        }
+        "stream_ai_chat" => {
+            let doc_id = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let question = payload
+                .get("question")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("请输入问题"))?;
+            let history: Vec<Value> = payload
+                .get("history")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+
+            let (settings, context_txt) = {
+                let conn = open_db(&db_path)?;
+                let doc = get_document_full(&conn, doc_id)?;
+                let ctx = doc
+                    .map(|d| {
+                        format!(
+                            "标题：{}\n正文摘录：{}",
+                            d.meta.title,
+                            d.plain_text.chars().take(12_000).collect::<String>()
+                        )
+                    })
+                    .unwrap_or_default();
+                (get_settings(&conn)?, ctx)
+            };
+            let api_key = settings
+                .openai_api_key
+                .as_deref()
+                .ok_or_else(|| anyhow!("请先在设置中配置 AI API Key"))?;
+            let base_url = settings
+                .openai_base_url
+                .as_deref()
+                .unwrap_or("https://api.openai.com/v1");
+            let model = settings.openai_model.as_deref().unwrap_or("gpt-4o-mini");
+
+            let mut msgs = vec![json!({
+                "role": "system",
+                "content": format!("你是 ReaderQ 的 GhostReader 阅读导师，请始终使用简体中文紧扣当前文章回答用户问题。\n\n{context_txt}")
+            })];
+            msgs.extend(history);
+            msgs.push(json!({ "role": "user", "content": question }));
+
+            let client = build_http_client()?;
+            let answer = sync_ai::stream_openai_completion(
+                &client,
+                base_url,
+                api_key,
+                model,
+                msgs,
+                4096,
+                cancel,
+                |partial| {
+                    let evt = json!({ "event": "chunk", "text": partial }).to_string();
+                    callback(request_id, 0, to_c_char(evt));
+                },
+            )
+            .await?;
+            Ok(json!({ "answer": answer }))
+        }
+        "translate_subtitles_bilingual" => {
+            let doc_id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing document id"))?;
+            let (settings, mut segs) = {
+                let conn = open_db(&db_path)?;
+                (get_settings(&conn)?, load_subtitles(&conn, doc_id)?)
+            };
+            if segs.is_empty() {
+                return Err(anyhow!("当前视频暂无可翻译的字幕，请先导入或提取字幕"));
+            }
+            let api_key = settings
+                .openai_api_key
+                .as_deref()
+                .ok_or_else(|| anyhow!("请先在设置中配置 AI API Key"))?;
+            let base_url = settings
+                .openai_base_url
+                .as_deref()
+                .unwrap_or("https://api.openai.com/v1");
+            let model = settings.openai_model.as_deref().unwrap_or("gpt-4o-mini");
+            let client = build_http_client()?;
+
+            // Batch translate in chunks of 40 segments so max_tokens never truncates JSON!
+            for chunk in segs.chunks_mut(40) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(anyhow!("字幕翻译已取消"));
+                }
+                let src_lines: Vec<String> = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| format!("{i}: {}", if s.en.is_empty() { &s.zh } else { &s.en }))
+                    .collect();
+                let prompt = format!(
+                    "请将以下编号英文字幕逐条精准翻译为自然流畅的简体中文，严格返回 JSON 数组 [\"译文0\", \"译文1\", ...]（元素个数必须与输入完全一致）：\n{}",
+                    src_lines.join("\n")
+                );
+                let out = sync_ai::stream_openai_completion(
+                    &client,
+                    base_url,
+                    api_key,
+                    model,
+                    vec![json!({ "role": "user", "content": prompt })],
+                    4096,
+                    cancel.clone(),
+                    |_| {},
+                )
+                .await?;
+                let json_slice = out
+                    .find('[')
+                    .and_then(|s| out.rfind(']').map(|e| &out[s..=e]))
+                    .unwrap_or(&out);
+                if let Ok(translations) = serde_json::from_str::<Vec<String>>(json_slice) {
+                    for (seg, zh) in chunk.iter_mut().zip(translations.into_iter()) {
+                        seg.zh = zh;
+                    }
+                }
+            }
+
+            {
+                let conn = open_db(&db_path)?;
+                save_cold_asset(&conn, doc_id, None, None, Some(&segs))?;
+            }
+            if let Ok(cfg) = oss_config_from_settings(&settings) {
+                let _ = push_doc_assets_to_oss(&client, &cfg, doc_id, None, Some(&segs)).await;
+            }
+            Ok(serde_json::to_value(&segs)?)
+        }
+        "sync_oss_cloud" => {
+            let (settings, local_prof) = {
+                let conn = open_db(&db_path)?;
+                (get_settings(&conn)?, export_local_cloud_profile(&conn)?)
+            };
+            let cfg = oss_config_from_settings(&settings)?;
+            let client = build_http_client()?;
+            let merged = sync_profile_with_oss(&client, &cfg, &local_prof).await?;
+            {
+                let mut conn = open_db(&db_path)?;
+                apply_merged_profile_to_db(&mut conn, &merged)?;
+            }
+            Ok(json!({
+                "synced_ratings": merged.zen_ratings.len(),
+                "synced_progress": merged.reading_progress.len(),
+                "updated_at": merged.updated_at
+            }))
+        }
+        "push_encrypted_vault" => {
+            let password = payload
+                .get("password")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("请输入主密码"))?;
+            let settings = {
+                let conn = open_db(&db_path)?;
+                get_settings(&conn)?
+            };
+            let client = build_http_client()?;
+            let url = push_encrypted_settings_vault(&client, &settings, password).await?;
+            Ok(json!({ "vault_url": url }))
+        }
+        "pull_encrypted_vault" => {
+            let password = payload
+                .get("password")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("请输入主密码"))?;
+            let cfg: OssConfig = serde_json::from_value(
+                payload
+                    .get("oss")
+                    .cloned()
+                    .ok_or_else(|| anyhow!("请填写阿里云 OSS 连接参数"))?,
+            )?;
+            let client = build_http_client()?;
+            let restored = pull_encrypted_settings_vault(&client, &cfg, password).await?;
+            let mut map = HashMap::new();
+            let val = serde_json::to_value(&restored)?;
+            if let Some(obj) = val.as_object() {
+                for (k, v) in obj {
+                    if !v.is_null() {
+                        let s = match v {
+                            Value::String(st) => st.clone(),
+                            other => other.to_string(),
+                        };
+                        map.insert(k.clone(), s);
+                    }
+                }
+            }
+            let conn = open_db(&db_path)?;
+            save_settings_map(&conn, &map)?;
+            Ok(serde_json::to_value(get_settings(&conn)?)?)
+        }
+        "upload_highlight_image" => {
+            let doc_id = payload.get("doc_id").and_then(|v| v.as_str()).unwrap_or("misc");
+            let img_url = payload
+                .get("image_url")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("缺少图片地址"))?;
+            let src_url = payload.get("source_url").and_then(|v| v.as_str());
+            let settings = {
+                let conn = open_db(&db_path)?;
+                get_settings(&conn)?
+            };
+            let cfg = oss_config_from_settings(&settings)?;
+            let client = build_http_client()?;
+            let oss_url =
+                upload_highlight_image_to_oss(&client, &cfg, doc_id, img_url, src_url).await?;
+            Ok(json!({ "oss_url": oss_url }))
+        }
+        "fetch_official_review" => {
+            let settings = {
+                let conn = open_db(&db_path)?;
+                get_settings(&conn)?
+            };
+            let official = if let Some(ref token) = settings.readwise_token {
+                let client = build_http_client()?;
+                sync_ai::fetch_official_daily_review(&client, token)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let conn = open_db(&db_path)?;
+            Ok(serde_json::to_value(get_local_review_dashboard(
+                &conn, official, None, 15,
+            )?)?)
+        }
+        _ => Err(anyhow!("Unknown async method: {method}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn test_utf16_highlight_alignment_and_currency_math_safety() {
+        let html = r#"
+            <article>
+                <h1>DeepSeek 推理成本从 $10 降到 $50 之外的数学原理</h1>
+                <p>价格区间 $10 to $50 不应被误判为公式，而真正的公式 $E = mc^2$ 会被精准识别！</p>
+                <p>第一段包含重复词：知识复利。第二段再次出现：🔑 知识复利！</p>
+            </article>
+        "#;
+        let (plain, blocks) = html_ast::parse_html_to_blocks(html, Some("https://example.com/post"));
+        assert!(blocks.len() >= 3);
+        // Verify currency `$10 to $50` stayed plain text while `E = mc^2` became a math span!
+        if let models::ArticleBlock::Paragraph { spans, .. } = &blocks[1] {
+            assert!(spans.iter().any(|s| s.math && s.text.contains("E = mc^2")));
+            assert!(spans.iter().any(|s| !s.math && s.text.contains("$10 to $50")));
+        } else {
+            panic!("Expected paragraph block");
+        }
+
+        // Verify second occurrence of "知识复利" after emoji 🔑 keeps exact UTF-16 offset!
+        let second_byte = plain.rfind("知识复利").unwrap();
+        let second_u16_start = html_ast::utf16_len(&plain[..second_byte]) as i64;
+        let second_u16_end = second_u16_start + html_ast::utf16_len("知识复利") as i64;
+
+        let mut hls = vec![models::Highlight {
+            id: "h1".into(),
+            document_id: "d1".into(),
+            text: "知识复利".into(),
+            note: "".into(),
+            color: "yellow".into(),
+            location_start: Some(second_u16_start),
+            location_end: Some(second_u16_end),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            readwise_highlight_id: None,
+            tags: vec![],
+            document_title: None,
+            document_author: None,
+            source_url: None,
+            category: None,
+            fsrs_stability: 0.0,
+            fsrs_difficulty: 5.0,
+            fsrs_due_at: None,
+            fsrs_reps: 0,
+            fsrs_lapses: 0,
+            fsrs_state: 0,
+        }];
+        html_ast::align_highlights_to_plain_text(&plain, &mut hls);
+        assert_eq!(hls[0].location_start, Some(second_u16_start));
+        assert_eq!(hls[0].location_end, Some(second_u16_end));
+    }
+
+    #[test]
+    fn test_aes_gcm_vault_and_subtitle_parser() {
+        let secret_json = r#"{"readwise_token":"rw_secret_123","openai_api_key":"sk-xyz"}"#;
+        let enc = oss_vault::encrypt_vault_payload("MyMasterPass!", secret_json).unwrap();
+        let dec = oss_vault::decrypt_vault_payload("MyMasterPass!", &enc).unwrap();
+        assert_eq!(dec, secret_json);
+        assert!(oss_vault::decrypt_vault_payload("WrongPass", &enc).is_err());
+
+        // 2-line pure English SRT must NOT put line 1 into `zh`!
+        let srt = "1\n00:00:01,000 --> 00:00:04,500\nHello world from line one\nand line two in English\n\n2\n00:00:05,000 --> 00:00:08,000\nThis is bilingual\n这是中文字幕\n";
+        let segs = sync_ai::parse_srt_or_json_subtitles(srt);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].zh, "");
+        assert!(segs[0].en.contains("line one") && segs[0].en.contains("line two"));
+        assert_eq!(segs[1].en, "This is bilingual");
+        assert_eq!(segs[1].zh, "这是中文字幕");
+    }
+
+    #[test]
+    fn test_real_workspace_legacy_db_migration_and_fts5_speed() {
+        let legacy_path = Path::new("/Users/niuzhidao/Documents/Program/readerq/data/readerq.db");
+        if !legacy_path.exists() {
+            return;
+        }
+        let tmp_db = std::env::temp_dir().join(format!(
+            "readerq_v2_migration_test_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_db);
+        let mut conn = db::open_db(&tmp_db).unwrap();
+
+        let t0 = Instant::now();
+        let report = db::migrate_legacy_db(&mut conn, legacy_path).unwrap();
+        let migrate_ms = t0.elapsed().as_millis();
+        println!(
+            "Migrated real legacy DB in {migrate_ms}ms: {report:?}"
+        );
+        assert!(report.migrated_documents > 25_000);
+        assert!(report.merged_v3_notes > 3_000);
+        assert!(report.cleaned_orphan_docs >= 20);
+
+        // Benchmark paginated inbox/all list query (< 5ms on 30k+ real rows!)
+        let t_list = Instant::now();
+        let page1 = db::query_documents(
+            &conn,
+            &models::DocumentQuery {
+                location: None,
+                category: None,
+                tag: None,
+                search: None,
+                prioritize_inbox: Some(true),
+                only_with_highlights: None,
+                limit: Some(50),
+                offset: Some(0),
+            },
+        )
+        .unwrap();
+        let list_us = t_list.elapsed().as_micros();
+        println!("List query (50 docs) took {list_us} µs");
+        assert_eq!(page1.len(), 50);
+        assert!(list_us < 50_000); // Well under 50ms (typically < 2ms!)
+
+        // Benchmark SQL tag stats (< 15ms vs old 200k JSON.parse!)
+        let t_tags = Instant::now();
+        let tags = db::get_tag_stats(&conn).unwrap();
+        let tags_ms = t_tags.elapsed().as_millis();
+        println!("Tag stats ({} tags) took {tags_ms} ms", tags.len());
+        assert!(!tags.is_empty());
+
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+}

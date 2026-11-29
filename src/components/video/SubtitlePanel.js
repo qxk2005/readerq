@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { formatTimestamp, formatSubtitlesForAI, parseTimestamp, separateBilingualText } from '@/lib/subtitleParser';
+import { formatTimestamp, formatSubtitlesForAI, buildSrtFromSegments, parseTimestamp, separateBilingualText } from '@/lib/subtitleParser';
 import { cleanBlogMarkdownText } from '@/lib/textSanitizer';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -468,8 +468,8 @@ export default function SubtitlePanel({
         setBlogContent(cleanedBlog);
       }
 
-      // 保存到本地及云端 OSS 同步
-      if (cleanedBlog && documentId) {
+      // 保存到本地及云端 OSS 同步（拦截异常错误文本，防止坏数据落库）
+      if (cleanedBlog && !cleanedBlog.includes('[博客转译出错:') && documentId) {
         await saveBlogToServer(documentId, cleanedBlog);
       }
     } catch (err) {
@@ -659,20 +659,26 @@ export default function SubtitlePanel({
   const handleTranslateBilingual = useCallback(async () => {
     if (!subtitles || subtitles.length === 0 || !documentId) return;
     setIsTranslatingBilingual(true);
+    setUploadError(null);
     setTranslateStatusText(`正在进行 4倍并发双语翻译...`);
 
     try {
+      const srtPayload = buildSrtFromSegments(subtitles, false) || formatSubtitlesForAI(subtitles);
       const res = await fetch(`/api/documents/${documentId}/subtitles`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ srtContent: formatSubtitlesForAI(subtitles) }),
+        body: JSON.stringify({ srtContent: srtPayload }),
       });
       const data = await res.json();
-      if (res.ok && data.subtitles) {
+      if (!res.ok || data.error) {
+        throw new Error(data.error || '生成双语字幕失败');
+      }
+      if (data.subtitles) {
         onSubtitleUploaded?.(data.subtitles);
       }
     } catch (err) {
       console.error('翻译中英双语失败:', err);
+      setUploadError(err.message || '翻译中英双语失败');
     } finally {
       setIsTranslatingBilingual(false);
       setTranslateStatusText('');

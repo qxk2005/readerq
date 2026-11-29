@@ -20,12 +20,16 @@ if (packageJsonFile.exists()) {
             // 由于之前的 versionCode 都是直接对应的第3段 (如 1.0.54 对应 54)，我们也可以使用分段组合：
             val parts = appVersionName.split(".")
             if (parts.size >= 3) {
-                val major = parts[0].toIntOrNull() ?: 1
-                val minor = parts[1].toIntOrNull() ?: 0
-                val patch = parts[2].toIntOrNull() ?: 58
-                // 使用组合方式，保证 versionCode 总是大于 54，且随版本变化递增
-                // 例如 1.0.58 => 10000 + 58 = 10058
-                appVersionCode = major * 10000 + minor * 100 + patch
+                val major = parts[0].trim().toIntOrNull() ?: 1
+                val minor = parts[1].trim().toIntOrNull() ?: 0
+                val patch = parts[2].substringBefore("-").substringBefore("+").trim().toIntOrNull() ?: 0
+                require(major >= 1 && minor in 0..999 && patch in 0..999) {
+                    "Invalid semantic version '$appVersionName' for monotonic Android versionCode calculation"
+                }
+                // 使用百万位分段组合 (major * 1_000_000 + minor * 1_000 + patch)：
+                // 1) 对历史版本 (如 1.4.29 -> 10429) 升级至 1004029 保持严格单调递增；
+                // 2) minor 与 patch 均支持 0..999，彻底消除 patch >= 100 与下一 minor 版本碰撞或回退的风险。
+                appVersionCode = major * 1_000_000 + minor * 1_000 + patch
             }
         }
     } catch (e: Exception) {

@@ -1,0 +1,38 @@
+[package]
+name = "readerq_core"
+version = "2.0.0"
+edition = "2021"
+description = "ReaderQ Cross-Platform Native Core Engine (100k+ SQLite WAL/FTS5, Checkpointed Sync, HTML AST & Highlight Offset Engine, FSRS, Signed OSS & AES-256-GCM Vault)"
+
+[lib]
+name = "readerq_core"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+anyhow = "1.0"
+once_cell = "1.19"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rusqlite = { version = "0.32", features = ["bundled", "functions"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "stream"] }
+flate2 = "1.0"
+scraper = "0.20"
+ammonia = "4.0"
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", features = ["simple"] }
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+hex = "0.4"
+rand = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+url = "2.5"
+regex = "1.10"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = "none"

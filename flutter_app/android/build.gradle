@@ -1,0 +1,45 @@
+gradle.beforeProject { proj ->
+    proj.buildscript.repositories {
+        if (System.getenv("GITHUB_ACTIONS") != "true") {
+            maven { url "https://maven.aliyun.com/repository/google" }
+            maven { url "https://maven.aliyun.com/repository/public" }
+            maven { url "https://maven.aliyun.com/repository/gradle-plugin-portal" }
+        }
+        google()
+        mavenCentral()
+    }
+    proj.buildscript.configurations.configureEach {
+        resolutionStrategy.eachDependency { details ->
+            if (details.requested.group == "com.android.tools.build" && details.requested.name == "gradle") {
+                details.useVersion("8.4.2")
+            }
+            if (details.requested.group == "org.jetbrains.kotlin" && details.requested.name == "kotlin-gradle-plugin") {
+                details.useVersion("2.2.20")
+            }
+        }
+    }
+}
+
+allprojects {
+    repositories {
+        if (System.getenv("GITHUB_ACTIONS") != "true") {
+            maven { url "https://storage.flutter-io.cn/download.flutter.io" }
+            maven { url "https://maven.aliyun.com/repository/google" }
+            maven { url "https://maven.aliyun.com/repository/public" }
+        }
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.buildDir = "../build"
+subprojects {
+    project.buildDir = "${rootProject.buildDir}/${project.name}"
+}
+subprojects {
+    project.evaluationDependsOn(":app")
+}
+
+tasks.register("clean", Delete) {
+    delete rootProject.buildDir
+}

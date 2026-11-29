@@ -1,0 +1,91 @@
+name: Build ReaderQ 2.0 Multi-Platform (Manual Dispatch)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-core-tests:
+    name: Rust Core 100k Engine Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run cargo test
+        working-directory: flutter_app/rust
+        run: cargo test --release
+
+  build-windows:
+    name: Build Windows Native (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Build Windows Release
+        working-directory: flutter_app
+        run: |
+          flutter pub get
+          flutter build windows --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: readerq-next-windows-x64
+          path: flutter_app/build/windows/x64/runner/Release/
+
+  build-macos-ios:
+    name: Build macOS & iOS/iPadOS Native
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Build macOS & Unsigned iOS/iPadOS App
+        working-directory: flutter_app
+        run: |
+          flutter pub get
+          flutter build macos --release
+          flutter build ios --release --no-codesign
+      - uses: actions/upload-artifact@v4
+        with:
+          name: readerq-next-apple-bundles
+          path: |
+            flutter_app/build/macos/Build/Products/Release/readerq.app
+            flutter_app/build/ios/iphoneos/Runner.app
+
+  build-android-next:
+    name: Build Android & Foldable APK (next + prod)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Build Android APKs
+        working-directory: flutter_app
+        run: |
+          flutter pub get
+          flutter build apk --flavor next --release
+          flutter build apk --flavor prod --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: readerq-next-android-apks
+          path: flutter_app/build/app/outputs/flutter-apk/*.apk

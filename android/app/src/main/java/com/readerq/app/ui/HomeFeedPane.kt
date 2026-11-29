@@ -33,18 +33,7 @@ import com.readerq.app.R
 import com.readerq.app.data.DocumentEntity
 import kotlinx.serialization.json.Json
 
-fun getDocTags(doc: DocumentEntity): List<String> {
-    val jsonStr = doc.tags_json ?: return emptyList()
-    return try {
-        if (jsonStr.startsWith("{")) {
-            Json.decodeFromString<Map<String, Int>>(jsonStr).keys.toList()
-        } else if (jsonStr.startsWith("[")) {
-            Json.decodeFromString<List<String>>(jsonStr)
-        } else emptyList()
-    } catch (e: Exception) {
-        emptyList()
-    }
-}
+fun getDocTags(doc: DocumentEntity): List<String> = parseTagsNames(doc.tags_json)
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable

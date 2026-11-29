@@ -81,23 +81,51 @@ fun AdaptiveMainScreen(
             background = Color(0xFFFCFCFA),
             surface = Color(0xFFFFFFFF),
             primary = Color(0xFF1A1A1A),
+            onPrimary = Color(0xFFFFFFFF),
+            primaryContainer = Color(0xFFE5E7EB),
+            onPrimaryContainer = Color(0xFF1A1A1A),
+            secondaryContainer = Color(0xFFF3F4F6),
+            onSecondaryContainer = Color(0xFF1F2937),
+            surfaceVariant = Color(0xFFF3F4F6),
+            onSurfaceVariant = Color(0xFF4B5563),
             onBackground = Color(0xFF1A1A1A),
-            onSurface = Color(0xFF2D2D2D)
+            onSurface = Color(0xFF2D2D2D),
+            outline = Color(0xFFE5E7EB),
+            outlineVariant = Color(0xFFE5E7EB)
         )
         "sepia" -> lightColorScheme(
             background = Color(0xFFF4F1EB),
             surface = Color(0xFFEFECE6),
             primary = Color(0xFF8B5E3C),
+            onPrimary = Color(0xFFFFFFFF),
+            primaryContainer = Color(0xFFE5D7C8),
+            onPrimaryContainer = Color(0xFF3E2714),
+            secondary = Color(0xFF755840),
+            onSecondary = Color(0xFFFFFFFF),
+            secondaryContainer = Color(0xFFE8DFD3),
+            onSecondaryContainer = Color(0xFF3A2D22),
+            surfaceVariant = Color(0xFFE6E1D6),
+            onSurfaceVariant = Color(0xFF5C5246),
             onBackground = Color(0xFF2B251F),
             onSurface = Color(0xFF423A32),
-            outline = Color(0xFFE4DFD5)
+            outline = Color(0xFFD8D0C3),
+            outlineVariant = Color(0xFFE4DFD5)
         )
         else -> darkColorScheme(
             background = Color(0xFF121212),
             surface = Color(0xFF1E1E1E),
             primary = Color(0xFFFFFFFF),
+            onPrimary = Color(0xFF121212),
+            primaryContainer = Color(0xFF2D2D2D),
+            onPrimaryContainer = Color(0xFFF3F4F6),
+            secondaryContainer = Color(0xFF262626),
+            onSecondaryContainer = Color(0xFFE5E7EB),
+            surfaceVariant = Color(0xFF2A2A2A),
+            onSurfaceVariant = Color(0xFF9CA3AF),
             onBackground = Color(0xFFE5E7EB),
-            onSurface = Color(0xFFF3F4F6)
+            onSurface = Color(0xFFF3F4F6),
+            outline = Color(0xFF333333),
+            outlineVariant = Color(0xFF2D2D2D)
         )
     }
 
@@ -1157,7 +1185,7 @@ fun TabAPIContent(
             modifier = Modifier.padding(top = 4.dp)
         ) {
             if (testLoading) {
-                CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color.White, strokeWidth = 2.dp)
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("测试中...")
             } else {
@@ -1329,7 +1357,7 @@ fun TabOSSContent(
             modifier = Modifier.padding(top = 4.dp)
         ) {
             if (testLoading) {
-                CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color.White, strokeWidth = 2.dp)
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("测试中...")
             } else {

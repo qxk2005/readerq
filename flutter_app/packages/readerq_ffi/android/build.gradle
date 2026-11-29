@@ -1,0 +1,73 @@
+group = "ai.qiuyang.readerq_ffi"
+version = "2.0.0"
+
+buildscript {
+    repositories {
+        if (System.getenv("GITHUB_ACTIONS") != "true") {
+            maven { url "https://maven.aliyun.com/repository/google" }
+            maven { url "https://maven.aliyun.com/repository/public" }
+        }
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath("com.android.tools.build:gradle:8.4.2")
+    }
+}
+
+rootProject.allprojects {
+    repositories {
+        if (System.getenv("GITHUB_ACTIONS") != "true") {
+            maven { url "https://storage.flutter-io.cn/download.flutter.io" }
+            maven { url "https://maven.aliyun.com/repository/google" }
+            maven { url "https://maven.aliyun.com/repository/public" }
+        }
+        google()
+        mavenCentral()
+    }
+}
+
+apply plugin: "com.android.library"
+
+android {
+    namespace = "ai.qiuyang.readerq_ffi"
+    compileSdk = 35
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    defaultConfig {
+        minSdk = 26
+        ndk {
+            abiFilters "arm64-v8a"
+        }
+    }
+
+    sourceSets {
+        main {
+            jniLibs.srcDirs = ["src/main/jniLibs"]
+        }
+    }
+}
+
+tasks.register("buildRustAndroid", Exec) {
+    def rustDir = file("../../../rust")
+    def jniOutDir = file("src/main/jniLibs")
+    workingDir rustDir
+    environment "PATH", "${System.getProperty('user.home')}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${System.getenv('PATH')}"
+    def sdkDir = android.sdkDirectory
+    if (sdkDir != null && sdkDir.exists()) {
+        def ndkRoot = new File(sdkDir, "ndk")
+        if (ndkRoot.exists()) {
+            def ndks = ndkRoot.listFiles()?.toList()?.sort { it.name }
+            if (ndks != null && !ndks.isEmpty()) {
+                environment "ANDROID_NDK_HOME", ndks.last().absolutePath
+            }
+        }
+    }
+    commandLine "sh", "-c", "cargo ndk -t arm64-v8a -o '${jniOutDir.absolutePath}' build --release"
+}
+
+preBuild.dependsOn("buildRustAndroid")

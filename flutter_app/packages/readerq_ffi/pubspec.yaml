@@ -1,0 +1,25 @@
+name: readerq_ffi
+description: "Zero-copy C-ABI + Background Worker Isolate bridge to ReaderQ Rust Core (readerq_core)"
+version: 2.0.0
+publish_to: 'none'
+
+environment:
+  sdk: ^3.6.2
+  flutter: '>=3.24.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  ffi: ^2.1.3
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        ffiPlugin: true
+      ios:
+        ffiPlugin: true
+      macos:
+        ffiPlugin: true
+      windows:
+        ffiPlugin: true

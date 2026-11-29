@@ -13,6 +13,7 @@ export function AppProvider({ children }) {
   const [tags, setTags] = useState([]);
   const [stats, setStats] = useState({ total: 0, byLocation: {}, byCategory: {} });
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncStatus, setSyncStatus] = useState('idle');
@@ -21,10 +22,29 @@ export function AppProvider({ children }) {
   const [syncError, setSyncError] = useState(null);
   const [rightPanelTab, setRightPanelTab] = useState(null); // 'info', 'notebook', 'chat', null
   const lastNavSyncTimeRef = useRef(0);
+  const fetchDocsAbortRef = useRef(null);
+
+  // 搜索词 250ms 防抖（清空时立即生效）
+  useEffect(() => {
+    if (!searchQuery) {
+      setDebouncedSearchQuery('');
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
   
-  // 兼容现有的 showAiPanel 逻辑
+  // 兼容现有的 showAiPanel 逻辑（支持布尔值与函数式 updater）
   const showAiPanel = rightPanelTab === 'chat';
-  const setShowAiPanel = (show) => setRightPanelTab(show ? 'chat' : null);
+  const setShowAiPanel = useCallback((showOrFn) => {
+    setRightPanelTab(prev => {
+      const isCurrentlyChat = prev === 'chat';
+      const nextShow = typeof showOrFn === 'function' ? showOrFn(isCurrentlyChat) : showOrFn;
+      return nextShow ? 'chat' : null;
+    });
+  }, []);
 
   // 轮询右侧面板状态：'info' (信息) -> 'notebook' (笔记) -> 'chat' (AI 助手) -> null (收拢)
   const cycleRightPanelTab = useCallback(() => {
@@ -78,9 +98,14 @@ export function AppProvider({ children }) {
       const fullDoc = await res.json();
       if (res.ok && fullDoc && !fullDoc.error) {
         _setSelectedDoc(prev => (prev && prev.id === id ? fullDoc : prev));
-        // 更新列表中的正文缓存，以便下次直接秒开
+        // 更新列表中的正文与博客缓存，以便下次直接秒开
         setDocuments(prevDocs =>
-          prevDocs.map(doc => (doc.id === id ? { ...doc, html_content: fullDoc.html_content } : doc))
+          prevDocs.map(doc => (doc.id === id ? {
+            ...doc,
+            html_content: fullDoc.html_content,
+            blog_content: fullDoc.blog_content,
+            has_blog: fullDoc.blog_content ? 1 : 0,
+          } : doc))
         );
       } else {
         console.warn('按需同步文档正文提示:', fullDoc?.error || '文档尚在生成中');
@@ -106,11 +131,17 @@ export function AppProvider({ children }) {
   const [hasMore, setHasMore] = useState(true);
   const [isFetchingMore, setIsFetchingMore] = useState(false);
 
-  // 获取文档
+  // 获取文档（内置 AbortController 防过期响应覆盖）
   const fetchDocuments = useCallback(async (options = {}) => {
     const currentPage = options.page || 1;
+    let controller = null;
     
     if (currentPage === 1) {
+      if (fetchDocsAbortRef.current) {
+        fetchDocsAbortRef.current.abort();
+      }
+      controller = new AbortController();
+      fetchDocsAbortRef.current = controller;
       setIsLoading(true);
     } else {
       setIsFetchingMore(true);
@@ -118,18 +149,24 @@ export function AppProvider({ children }) {
     
     try {
       const params = new URLSearchParams();
-      const location = options.location || currentView;
+      const location = options.location !== undefined ? options.location : currentView;
       if (location && location !== 'all') params.set('location', location);
-      if (options.category || currentCategory) params.set('category', options.category || currentCategory);
-      if (options.tag || currentTag) params.set('tag', options.tag || currentTag);
-      if (options.search || searchQuery) params.set('search', options.search || searchQuery);
+      const effectiveCategory = options.category !== undefined ? options.category : currentCategory;
+      if (effectiveCategory) params.set('category', effectiveCategory);
+      const effectiveTag = options.tag !== undefined ? options.tag : currentTag;
+      if (effectiveTag) params.set('tag', effectiveTag);
+      const effectiveSearch = options.search !== undefined ? options.search : debouncedSearchQuery;
+      if (effectiveSearch) params.set('search', effectiveSearch);
       if (options.sync) params.set('sync', 'true');
       params.set('page', currentPage);
       params.set('limit', 50);
 
-      const res = await fetch(`/api/readwise/documents?${params.toString()}`);
+      const res = await fetch(`/api/readwise/documents?${params.toString()}`, {
+        ...(controller ? { signal: controller.signal } : {})
+      });
       const data = await res.json();
 
+      if (controller && controller.signal.aborted) return;
       if (data.error) throw new Error(data.error);
 
       if (currentPage === 1) {
@@ -148,12 +185,18 @@ export function AppProvider({ children }) {
       
       if (data.stats && currentPage === 1) setStats(data.stats);
     } catch (err) {
+      if (err?.name === 'AbortError') return;
       console.error('获取文档失败:', err);
     } finally {
-      setIsLoading(false);
-      setIsFetchingMore(false);
+      if (currentPage === 1) {
+        if (!controller || !controller.signal.aborted) {
+          setIsLoading(false);
+        }
+      } else {
+        setIsFetchingMore(false);
+      }
     }
-  }, [currentView, currentCategory, currentTag, searchQuery]);
+  }, [currentView, currentCategory, currentTag, debouncedSearchQuery]);
 
   // 检查同步状态
   const checkSyncStatus = useCallback(async () => {
@@ -320,7 +363,7 @@ export function AppProvider({ children }) {
       if (data.error) throw new Error(data.error);
 
       // 如果当前选中的文档被物理删除了，重置 selectedDoc 为 null
-      setSelectedDoc(prev => (prev && idArray.includes(prev.id) ? null : prev));
+      _setSelectedDoc(prev => (prev && idArray.includes(prev.id) ? null : prev));
       
       return true;
     } catch (err) {
@@ -330,20 +373,35 @@ export function AppProvider({ children }) {
     }
   }, [fetchDocuments]);
 
-  // 清空垃圾箱：删除本地与 Readwise 云端中所有的垃圾箱文章
+  // 清空垃圾箱：删除本地 SQLite 与 Readwise 云端中所有的垃圾箱文章（不受前端 50 条分页限制）
   const emptyTrash = useCallback(async () => {
     try {
-      const trashDocs = documents.filter(doc => doc.location === 'trash');
-      if (trashDocs.length === 0) return true;
-      const trashIds = trashDocs.map(doc => doc.id);
-      await batchDeleteDocuments(trashIds);
+      setDocuments(prev => prev.filter(doc => doc.location !== 'trash'));
+      _setSelectedDoc(prev => (prev && prev.location === 'trash' ? null : prev));
+
+      const res = await fetch('/api/readwise/documents/batch-delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ emptyTrash: true })
+      });
+      const data = await res.json();
+      if (data.error) throw new Error(data.error);
+
+      if (Array.isArray(data.deletedIds) && data.deletedIds.length > 0) {
+        const deletedSet = new Set(data.deletedIds);
+        _setSelectedDoc(prev => (prev && deletedSet.has(prev.id) ? null : prev));
+      }
+
+      notifyArticlesUpdated();
+      await fetchDocuments({ page: 1 });
       showToast('垃圾箱已清空', 'success');
       return true;
     } catch (err) {
       console.error('清空垃圾箱失败:', err);
+      fetchDocuments({ page: 1 });
       showToast('清空垃圾箱失败', 'error');
     }
-  }, [documents, batchDeleteDocuments, showToast]);
+  }, [fetchDocuments, notifyArticlesUpdated, showToast]);
 
   // 切换视图
   const switchView = useCallback((view) => {
@@ -460,17 +518,20 @@ export function AppProvider({ children }) {
     }).catch(() => {});
   }, [sidebarCollapsed, docListMode, isSidebarInit]);
 
-  // 初始化加载
+  // 初始化加载标签
   useEffect(() => {
-    checkSyncStatus();
-    fetchDocuments();
     fetchTags();
-  }, [checkSyncStatus, fetchDocuments, fetchTags]);
+  }, [fetchTags]);
 
-  // 视图变化时重新获取
+  // 初始加载及视图/分类/标签/防抖搜索变化时统一拉取文档列表（消除重复请求）
   useEffect(() => {
-    fetchDocuments();
-  }, [currentView, currentCategory, currentTag, fetchDocuments]);
+    fetchDocuments({ page: 1 });
+    return () => {
+      if (fetchDocsAbortRef.current) {
+        fetchDocsAbortRef.current.abort();
+      }
+    };
+  }, [fetchDocuments]);
 
   const value = {
     documents,

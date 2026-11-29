@@ -1,0 +1,3494 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' show DisplayFeatureType;
+
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import '../common/native_latex_math.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:readerq_ffi/readerq_ffi.dart';
+import 'package:shadcn_ui/shadcn_ui.dart';
+import 'package:super_sliver_list/super_sliver_list.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+
+import '../../models/reader_models.dart';
+import '../../services/tts_audiobook_service.dart';
+import '../../state/app_providers.dart';
+import '../../theme/reader_theme.dart';
+import '../video/video_studio_pane.dart';
+import 'inspector_panels.dart';
+
+/// 120Hz Native Smart Reading Engine for ReaderQ 2.0 across all 6 terminals:
+/// - `原文精读` (`reader`): `SuperSliverList` AST + `Math.tex` + Highlight spans + Dual Selection/Picker Highlighting
+/// - `AI 深度博客` (`blog`): Streaming AI Blog generator + Native AST renderer
+/// - `原网页视图` (`web`): Lazy isolated `WebViewWidget`
+/// - Automatic delegation to `VideoStudioPane` when `doc.meta.isVideo`!
+class NativeReadingPane extends ConsumerStatefulWidget {
+  final VoidCallback? onBack;
+  final bool isFoldableTabletop;
+
+  const NativeReadingPane({
+    super.key,
+    this.onBack,
+    this.isFoldableTabletop = false,
+  });
+
+  @override
+  ConsumerState<NativeReadingPane> createState() => _NativeReadingPaneState();
+}
+
+class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
+  String _viewMode = 'reader'; // 'reader' | 'blog' | 'web'
+  String? _currentDocId;
+
+  // 120Hz Native Reader Controllers & Throttled Progress State (zero parent rebuilds!)
+  final ListController _readerListController = ListController();
+  final ScrollController _readerScrollController = ScrollController();
+  final ListController _blogListController = ListController();
+  final ScrollController _blogScrollController = ScrollController();
+  final ValueNotifier<double> _readingProgressNotifier =
+      ValueNotifier<double>(0.0);
+
+  int _lastProgressSyncEpochMs = 0;
+  double _highestSyncedProgress = 0.0;
+  int? _flashingBlockIndex;
+  Timer? _flashClearTimer;
+
+  // Typography Popover
+  final ShadPopoverController _typoPopoverController = ShadPopoverController();
+
+  // Drag Selection & Point-to-Point Highlight Picker State
+  String _activeSelectionText = '';
+  bool _isPickerMode = false;
+  int? _pickerStartBlockIdx;
+
+  static const List<({String id, Color dotColor, String label})>
+      _highlightColors = [
+    (id: 'yellow', dotColor: Color(0xFFEAB308), label: '琥珀黄'),
+    (id: 'green', dotColor: Color(0xFF10B981), label: '翡翠绿'),
+    (id: 'blue', dotColor: Color(0xFF3B82F6), label: '晴空蓝'),
+    (id: 'purple', dotColor: Color(0xFFA855F7), label: '丁香紫'),
+    (id: 'red', dotColor: Color(0xFFF43F5E), label: '珊瑚红'),
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _readerScrollController.addListener(_onReaderScrolled);
+  }
+
+  @override
+  void dispose() {
+    _flashClearTimer?.cancel();
+    _readerScrollController.removeListener(_onReaderScrolled);
+    _readerScrollController.dispose();
+    _readerListController.dispose();
+    _blogScrollController.dispose();
+    _blogListController.dispose();
+    _readingProgressNotifier.dispose();
+    _typoPopoverController.dispose();
+    super.dispose();
+  }
+
+  /// High-frequency 120Hz scroll listener: updates ONLY `_readingProgressNotifier`
+  /// and throttles Rust SQLite persistence to at most once every 800ms!
+  void _onReaderScrolled() {
+    if (!_readerScrollController.hasClients) return;
+    final doc = ref.read(activeDocumentProvider).doc;
+    if (doc == null || _viewMode != 'reader' || doc.meta.isVideo) return;
+
+    final pos = _readerScrollController.position;
+    final maxExtent = pos.maxScrollExtent;
+    final rawRatio =
+        maxExtent <= 10 ? 1.0 : (pos.pixels / maxExtent).clamp(0.0, 1.0);
+    _readingProgressNotifier.value = rawRatio;
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final shouldPersist = (nowMs - _lastProgressSyncEpochMs >= 800 ||
+            rawRatio >= 0.98) &&
+        rawRatio > _highestSyncedProgress + 0.01;
+
+    if (shouldPersist && ReaderQCoreBridge.instance.isInitialized) {
+      _lastProgressSyncEpochMs = nowMs;
+      _highestSyncedProgress = rawRatio;
+      final docId = doc.meta.id;
+      unawaited(
+        ReaderQCoreBridge.instance.call('update_reading_progress', {
+          'id': docId,
+          'progress': rawRatio,
+        }),
+      );
+    }
+  }
+
+  void _syncDocTransition(DocumentFull? doc) {
+    final nextId = doc?.meta.id;
+    if (nextId == _currentDocId) return;
+    _currentDocId = nextId;
+    _viewMode = 'reader';
+    _pickerStartBlockIdx = null;
+    _activeSelectionText = '';
+    _flashingBlockIndex = null;
+    final initProg = (doc?.meta.readingProgress ?? 0.0).clamp(0.0, 1.0);
+    _highestSyncedProgress = initProg;
+    _readingProgressNotifier.value = initProg;
+    if (_readerScrollController.hasClients) {
+      _readerScrollController.jumpTo(0);
+    }
+  }
+
+  void _handlePendingJumpOffset(DocumentFull doc, int? targetCharOffset) {
+    if (targetCharOffset == null || doc.blocks.isEmpty) return;
+    int targetBlockIdx = doc.blocks.indexWhere(
+      (b) => b.charEnd > targetCharOffset && b.charStart <= targetCharOffset,
+    );
+    if (targetBlockIdx < 0) {
+      targetBlockIdx = doc.blocks.indexWhere(
+        (b) => b.charEnd >= targetCharOffset,
+      );
+    }
+    if (targetBlockIdx < 0) return;
+
+    ref.read(activeDocumentProvider.notifier).clearJumpOffset();
+    if (_viewMode != 'reader') {
+      setState(() => _viewMode = 'reader');
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      // Sliver item 0 is article header, so block `targetBlockIdx` is at `targetBlockIdx + 1`.
+      final sliverItemIndex = targetBlockIdx + 1;
+      if (_readerListController.isAttached &&
+          _readerScrollController.hasClients) {
+        _readerListController.animateToItem(
+          index: sliverItemIndex,
+          scrollController: _readerScrollController,
+          alignment: 0.22,
+          duration: (_) => const Duration(milliseconds: 320),
+          curve: (_) => Curves.easeOutCubic,
+        );
+      }
+      setState(() => _flashingBlockIndex = targetBlockIdx);
+      _flashClearTimer?.cancel();
+      _flashClearTimer = Timer(const Duration(milliseconds: 1800), () {
+        if (mounted) {
+          setState(() => _flashingBlockIndex = null);
+        }
+      });
+    });
+  }
+
+  bool _hasVerticalFoldHinge(BuildContext context) {
+    final mq = MediaQuery.of(context);
+    for (final f in mq.displayFeatures) {
+      final isVertical = f.bounds.height >= mq.size.height * 0.7 &&
+          f.bounds.left > 120 &&
+          f.bounds.right < mq.size.width - 120;
+      if (isVertical &&
+          (f.type == DisplayFeatureType.hinge ||
+              f.type == DisplayFeatureType.fold)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void _openOrToggleInspector(BuildContext context, {String tab = 'notebook'}) {
+    final width = MediaQuery.sizeOf(context).width;
+    final hasHinge = _hasVerticalFoldHinge(context);
+
+    if (width >= 980 && !hasHinge) {
+      final cur = ref.read(rightInspectorTabProvider);
+      ref.read(rightInspectorTabProvider.notifier).state =
+          (cur == tab) ? null : tab;
+      return;
+    }
+
+    final side = width < 640 ? ShadSheetSide.bottom : ShadSheetSide.right;
+    showShadSheet<void>(
+      context: context,
+      side: side,
+      builder: (sheetCtx) {
+        final mqSize = MediaQuery.sizeOf(sheetCtx);
+        return Material(
+          color: Colors.transparent,
+          child: SizedBox(
+            width: side == ShadSheetSide.right ? 380 : mqSize.width,
+            height:
+                side == ShadSheetSide.bottom ? mqSize.height * 0.84 : mqSize.height,
+            child: InspectorPanels(
+              initialTab: tab,
+              isSheet: true,
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  void _askGhostReaderAboutSelection(BuildContext context, String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return;
+    final prompt = '请结合本文上下文，用通俗清晰的语言深入解析以下片段：\n\n「$trimmed」';
+    ref.read(pendingGhostReaderPromptProvider.notifier).state = prompt;
+
+    final width = MediaQuery.sizeOf(context).width;
+    final hasHinge = _hasVerticalFoldHinge(context);
+    if (width >= 980 && !hasHinge) {
+      ref.read(rightInspectorTabProvider.notifier).state = 'ai';
+    } else {
+      _openOrToggleInspector(context, tab: 'ai');
+    }
+  }
+
+  ({int? start, int? end}) _locateSubstringOffsets(
+    String plainText,
+    String snippet,
+  ) {
+    final clean = snippet.trim();
+    if (clean.isEmpty || plainText.isEmpty) return (start: null, end: null);
+    final idx = plainText.indexOf(clean);
+    if (idx >= 0) {
+      return (start: idx, end: idx + clean.length);
+    }
+    return (start: null, end: null);
+  }
+
+  Future<void> _saveQuickHighlight({
+    required DocumentFull doc,
+    required String text,
+    required String color,
+    int? startOffset,
+    int? endOffset,
+    String note = '',
+    List<String> tags = const [],
+  }) async {
+    final clean = text.trim();
+    if (clean.isEmpty) return;
+    final resolved = (startOffset != null && endOffset != null)
+        ? (start: startOffset, end: endOffset)
+        : _locateSubstringOffsets(doc.plainText, clean);
+
+    await ref.read(activeDocumentProvider.notifier).createHighlight(
+          text: clean,
+          note: note,
+          color: color,
+          locationStart: resolved.start,
+          locationEnd: resolved.end,
+          tags: tags,
+        );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('已保存划线笔记'),
+        duration: Duration(milliseconds: 1200),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  }
+
+  Future<void> _showCreateHighlightDialog({
+    required DocumentFull doc,
+    required String quoteText,
+    int? startOffset,
+    int? endOffset,
+    String initialColor = 'yellow',
+  }) async {
+    final cleanQuote = quoteText.trim();
+    if (cleanQuote.isEmpty) return;
+
+    final palette = ref.read(paletteProvider);
+    final noteCtrl = TextEditingController();
+    final tagsCtrl = TextEditingController();
+    String chosenColor = initialColor;
+
+    final confirmed = await showShadDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            return ShadDialog(
+              title: const Text('创建精读划线与批注'),
+              description: Text(
+                cleanQuote,
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+              ),
+              actions: [
+                ShadButton.outline(
+                  onPressed: () => Navigator.of(ctx).pop(false),
+                  child: const Text('取消'),
+                ),
+                ShadButton(
+                  onPressed: () => Navigator.of(ctx).pop(true),
+                  child: const Text('保存划线'),
+                ),
+              ],
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '高亮配色',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 10,
+                      children: _highlightColors.map((c) {
+                        final selected = chosenColor == c.id;
+                        return GestureDetector(
+                          onTap: () => setModalState(() => chosenColor = c.id),
+                          child: Container(
+                            width: 28,
+                            height: 28,
+                            decoration: BoxDecoration(
+                              color: c.dotColor,
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: selected
+                                    ? palette.textPrimary
+                                    : Colors.transparent,
+                                width: 2.4,
+                              ),
+                            ),
+                            child: selected
+                                ? const Icon(
+                                    LucideIcons.check,
+                                    size: 14,
+                                    color: Colors.white,
+                                  )
+                                : null,
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      '批注思考（可选）',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    ShadInput(
+                      controller: noteCtrl,
+                      minLines: 3,
+                      maxLines: 5,
+                      autofocus: true,
+                      placeholder: const Text('记录此刻的灵感、质疑或行动点...'),
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      '标签（逗号分隔，可选）',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    ShadInput(
+                      controller: tagsCtrl,
+                      placeholder: const Text('例如：第一性原理, 架构设计'),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+
+    final note = noteCtrl.text.trim();
+    final tags = tagsCtrl.text
+        .split(RegExp(r'[,，]'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    noteCtrl.dispose();
+    tagsCtrl.dispose();
+
+    if (confirmed == true && mounted) {
+      await _saveQuickHighlight(
+        doc: doc,
+        text: cleanQuote,
+        color: chosenColor,
+        startOffset: startOffset,
+        endOffset: endOffset,
+        note: note,
+        tags: tags,
+      );
+    }
+  }
+
+  /// Point-to-Point Highlight Picker tap handler:
+  /// 1st tap marks start anchor block; 2nd tap marks end anchor block and opens Highlight Creator dialog!
+  void _handlePickerBlockTap(DocumentFull doc, int tappedBlockIndex) {
+    if (!_isPickerMode) return;
+    if (tappedBlockIndex < 0 || tappedBlockIndex >= doc.blocks.length) return;
+
+    if (_pickerStartBlockIdx == null) {
+      setState(() => _pickerStartBlockIdx = tappedBlockIndex);
+      return;
+    }
+
+    final firstIdx = math.min(_pickerStartBlockIdx!, tappedBlockIndex);
+    final lastIdx = math.max(_pickerStartBlockIdx!, tappedBlockIndex);
+    final startOffset = doc.blocks[firstIdx].charStart;
+    final endOffset = doc.blocks[lastIdx].charEnd;
+
+    String extracted = '';
+    if (doc.plainText.isNotEmpty &&
+        startOffset >= 0 &&
+        endOffset > startOffset &&
+        endOffset <= doc.plainText.length) {
+      extracted = doc.plainText.substring(startOffset, endOffset).trim();
+    }
+    if (extracted.isEmpty) {
+      extracted = doc.blocks
+          .sublist(firstIdx, lastIdx + 1)
+          .map((b) => b.readableSentence.trim())
+          .where((s) => s.isNotEmpty)
+          .join('\n\n');
+    }
+
+    setState(() => _pickerStartBlockIdx = null);
+    if (extracted.isNotEmpty) {
+      _showCreateHighlightDialog(
+        doc: doc,
+        quoteText: extracted,
+        startOffset: startOffset,
+        endOffset: endOffset,
+      );
+    }
+  }
+
+  Future<void> _uploadImageToOssAndHighlight({
+    required DocumentFull doc,
+    required ArticleBlockModel imageBlock,
+  }) async {
+    final palette = ref.read(paletteProvider);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: const Text('正在上传图片至阿里云 OSS 图床并创建图文摘录...'),
+        duration: const Duration(seconds: 2),
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: palette.surfaceElevated,
+      ),
+    );
+
+    String finalUrl = imageBlock.src;
+    String statusHint = '已上传至 OSS 图床并保存图文摘录';
+    try {
+      final task = ReaderQCoreBridge.instance.invokeStream(
+        'upload_highlight_image',
+        {
+          'doc_id': doc.meta.id,
+          'image_url': imageBlock.src,
+          'source_url': doc.meta.sourceUrl ?? doc.meta.url,
+        },
+      );
+      final res = await task.result as Map<String, dynamic>?;
+      final ossUrl = res?['oss_url']?.toString() ?? '';
+      if (ossUrl.isNotEmpty) {
+        finalUrl = ossUrl;
+      }
+    } catch (e) {
+      statusHint = '尚未配置 OSS 图床，已使用原始图片链接创建摘录';
+    }
+
+    final mdText = imageBlock.alt.trim().isNotEmpty
+        ? '![${imageBlock.alt.trim()}]($finalUrl)\n${imageBlock.alt.trim()}'
+        : '![]($finalUrl)';
+
+    await ref.read(activeDocumentProvider.notifier).createHighlight(
+          text: mdText,
+          note: imageBlock.alt.trim(),
+          color: 'blue',
+          locationStart: imageBlock.charStart,
+          locationEnd: imageBlock.charEnd,
+        );
+
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(statusHint),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  }
+
+  void _showImageZoomDialog({
+    required DocumentFull doc,
+    required ArticleBlockModel imageBlock,
+    required Map<String, String> headers,
+    required ReaderPalette palette,
+  }) {
+    showDialog<void>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.86),
+      builder: (ctx) {
+        return Stack(
+          children: [
+            Positioned.fill(
+              child: GestureDetector(
+                onTap: () => Navigator.of(ctx).pop(),
+                child: InteractiveViewer(
+                  minScale: 0.6,
+                  maxScale: 4.5,
+                  child: Center(
+                    child: CachedNetworkImage(
+                      imageUrl: imageBlock.src,
+                      httpHeaders: headers,
+                      fit: BoxFit.contain,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              top: 24,
+              right: 24,
+              child: Row(
+                children: [
+                  ShadButton(
+                    size: ShadButtonSize.sm,
+                    onPressed: () {
+                      Navigator.of(ctx).pop();
+                      _uploadImageToOssAndHighlight(
+                        doc: doc,
+                        imageBlock: imageBlock,
+                      );
+                    },
+                    icon: const Padding(
+                      padding: EdgeInsets.only(right: 6),
+                      child: Icon(LucideIcons.cloudUpload, size: 14),
+                    ),
+                    child: const Text('上传图床并摘录'),
+                  ),
+                  const SizedBox(width: 10),
+                  ShadButton.secondary(
+                    width: 36,
+                    height: 36,
+                    padding: EdgeInsets.zero,
+                    onPressed: () => Navigator.of(ctx).pop(),
+                    child: const Icon(LucideIcons.x, size: 16),
+                  ),
+                ],
+              ),
+            ),
+            if (imageBlock.alt.trim().isNotEmpty)
+              Positioned(
+                left: 24,
+                right: 24,
+                bottom: 28,
+                child: Center(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.72),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      imageBlock.alt.trim(),
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = ref.watch(paletteProvider);
+    final settings = ref.watch(settingsProvider);
+    final activeState = ref.watch(activeDocumentProvider);
+    final ttsCtrl = ref.watch(ttsControllerProvider);
+    final rightTab = ref.watch(rightInspectorTabProvider);
+
+    final doc = activeState.doc;
+    _syncDocTransition(doc);
+
+    if (doc != null && activeState.pendingJumpHighlightCharOffset != null) {
+      _handlePendingJumpOffset(doc, activeState.pendingJumpHighlightCharOffset);
+    }
+
+    // 1. Empty / Loading / Error States when `doc == null`
+    if (doc == null) {
+      if (activeState.isLoadingBody) {
+        return ColoredBox(
+          color: palette.background,
+          child: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  width: 26,
+                  height: 26,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2.4,
+                    color: palette.accent,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  '正在解析文档 AST 与排版布局...',
+                  style: TextStyle(fontSize: 13.5, color: palette.textMuted),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+
+      if (activeState.error != null) {
+        return ColoredBox(
+          color: palette.background,
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(28),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(LucideIcons.info, size: 32, color: palette.danger),
+                  const SizedBox(height: 12),
+                  Text(
+                    '打开文档时遇到错误',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    activeState.error!,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 13, color: palette.textMuted),
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (widget.onBack != null) ...[
+                        ShadButton.outline(
+                          onPressed: widget.onBack,
+                          child: const Text('返回'),
+                        ),
+                        const SizedBox(width: 10),
+                      ],
+                      ShadButton(
+                        onPressed: () => ref
+                            .read(activeDocumentProvider.notifier)
+                            .selectDocument(activeState.selectedId),
+                        child: const Text('重新加载'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
+
+      return _EmptyReaderGuide(palette: palette);
+    }
+
+    return ColoredBox(
+      color: palette.background,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // 2. Sticky Top Toolbar
+          _buildStickyToolbar(
+            context: context,
+            doc: doc,
+            palette: palette,
+            settings: settings,
+            ttsCtrl: ttsCtrl,
+            rightTab: rightTab,
+          ),
+
+          // 3. Zero-Rebuild 120Hz Reading Progress Hairline
+          if (_viewMode == 'reader' && !doc.meta.isVideo)
+            ValueListenableBuilder<double>(
+              valueListenable: _readingProgressNotifier,
+              builder: (_, prog, __) => LinearProgressIndicator(
+                value: prog.clamp(0.0, 1.0),
+                minHeight: 2,
+                backgroundColor: palette.border,
+                valueColor: AlwaysStoppedAnimation<Color>(palette.accent),
+              ),
+            )
+          else
+            Divider(height: 1, thickness: 1, color: palette.border),
+
+          // Point-to-Point Highlight Picker Guidance Banner
+          if (_isPickerMode && _viewMode == 'reader' && !doc.meta.isVideo)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
+              color: palette.accentSoft,
+              child: Row(
+                children: [
+                  Icon(LucideIcons.highlighter, size: 14, color: palette.accent),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _pickerStartBlockIdx == null
+                          ? '点选划线已开启：第 1 步，轻点任意段落标记【起点】'
+                          : '起点已锁定（第 ${_pickerStartBlockIdx! + 1} 段）：第 2 步，轻点结束段落即可完成划线（再次点击同段仅划本段）',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                  ),
+                  if (_pickerStartBlockIdx != null)
+                    TextButton(
+                      onPressed: () =>
+                          setState(() => _pickerStartBlockIdx = null),
+                      child: Text(
+                        '重选起点',
+                        style: TextStyle(fontSize: 12, color: palette.accent),
+                      ),
+                    ),
+                  InkWell(
+                    onTap: () => setState(() {
+                      _isPickerMode = false;
+                      _pickerStartBlockIdx = null;
+                    }),
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: Icon(
+                        LucideIcons.x,
+                        size: 14,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+          // 4. Main Reading Area (Video Delegation / Native 120Hz AST / AI Blog / Isolated WebView)
+          Expanded(
+            child: _buildMainContentArea(
+              doc: doc,
+              activeState: activeState,
+              palette: palette,
+              settings: settings,
+              ttsCtrl: ttsCtrl,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStickyToolbar({
+    required BuildContext context,
+    required DocumentFull doc,
+    required ReaderPalette palette,
+    required AppSettings settings,
+    required TtsAudiobookController ttsCtrl,
+    required String? rightTab,
+  }) {
+    final sourceUrl = doc.meta.sourceUrl ?? doc.meta.url;
+
+    return Container(
+      height: 50,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      color: palette.surface,
+      child: Row(
+        children: [
+          if (widget.onBack != null) ...[
+            ShadButton.ghost(
+              width: 34,
+              height: 34,
+              padding: EdgeInsets.zero,
+              onPressed: widget.onBack,
+              child: Icon(
+                LucideIcons.arrowLeft,
+                size: 17,
+                color: palette.textPrimary,
+              ),
+            ),
+            const SizedBox(width: 6),
+          ],
+
+          // Mode Segmented Control (`原文精读` / `AI 深度博客` / `原网页视图`)
+          Flexible(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  Container(
+                    height: 34,
+                    padding: const EdgeInsets.all(3),
+                    decoration: BoxDecoration(
+                      color: palette.surfaceElevated,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: palette.border),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _ModeSegmentChip(
+                          label: '原文精读',
+                          icon: doc.meta.isVideo
+                              ? LucideIcons.video
+                              : LucideIcons.bookOpen,
+                          isSelected: _viewMode == 'reader',
+                          palette: palette,
+                          onTap: () => setState(() => _viewMode = 'reader'),
+                        ),
+                        _ModeSegmentChip(
+                          label: 'AI 深度博客',
+                          icon: LucideIcons.sparkles,
+                          isSelected: _viewMode == 'blog',
+                          badgeDot: doc.meta.hasBlog,
+                          palette: palette,
+                          onTap: () => setState(() => _viewMode = 'blog'),
+                        ),
+                        _ModeSegmentChip(
+                          label: '原网页视图',
+                          icon: LucideIcons.globe,
+                          isSelected: _viewMode == 'web',
+                          palette: palette,
+                          onTap: () => setState(() => _viewMode = 'web'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+
+          const SizedBox(width: 8),
+
+          // Right Action Cluster (Scrollable horizontally on compact screens so it never overflows!)
+          Flexible(
+            flex: 0,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: MediaQuery.sizeOf(context).width * 0.52,
+              ),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    // Point-to-Point Highlight Picker Toggle (`点选划线` with active badge!)
+                    if (!doc.meta.isVideo && _viewMode == 'reader') ...[
+                      Tooltip(
+                        message: '首尾点选划线（告别手机拖拽滑脱）',
+                        child: InkWell(
+                          onTap: () {
+                            setState(() {
+                              _isPickerMode = !_isPickerMode;
+                              _pickerStartBlockIdx = null;
+                            });
+                          },
+                          borderRadius: BorderRadius.circular(8),
+                          child: Container(
+                            height: 32,
+                            padding: const EdgeInsets.symmetric(horizontal: 9),
+                            decoration: BoxDecoration(
+                              color: _isPickerMode
+                                  ? palette.accent
+                                  : palette.surfaceElevated,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: _isPickerMode
+                                    ? palette.accent
+                                    : palette.border,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  LucideIcons.highlighter,
+                                  size: 14,
+                                  color: _isPickerMode
+                                      ? palette.onAccent
+                                      : palette.textSecondary,
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  '点选划线',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: _isPickerMode
+                                        ? palette.onAccent
+                                        : palette.textSecondary,
+                                  ),
+                                ),
+                                if (_isPickerMode) ...[
+                                  const SizedBox(width: 5),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 5,
+                                      vertical: 1,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: Colors.white.withValues(alpha: 0.24),
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                    child: Text(
+                                      _pickerStartBlockIdx == null
+                                          ? '选起点'
+                                          : '选终点',
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                        color: palette.onAccent,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+
+                    // Typography `Aa` Popover
+                    ShadPopover(
+                      controller: _typoPopoverController,
+                      padding: const EdgeInsets.all(16),
+                      popover: (ctx) => _TypographyPopoverContent(
+                        settings: settings,
+                        palette: palette,
+                        onUpdateSettings: (map) =>
+                            ref.read(settingsProvider.notifier).updateMap(map),
+                        onSelectTheme: (t) =>
+                            ref.read(settingsProvider.notifier).setTheme(t),
+                      ),
+                      child: Tooltip(
+                        message: '阅读排版与主题 (Aa)',
+                        child: ShadButton.outline(
+                          height: 32,
+                          padding: const EdgeInsets.symmetric(horizontal: 9),
+                          onPressed: _typoPopoverController.toggle,
+                          child: Text(
+                            'Aa',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: palette.textPrimary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+
+                    // TTS Play / Pause Button
+                    if (!doc.meta.isVideo) ...[
+                      ValueListenableBuilder<TtsPlaybackState>(
+                        valueListenable: ttsCtrl,
+                        builder: (ctx, ttsState, _) {
+                          final isThisDocActive =
+                              ttsState.isActive &&
+                                  ttsState.documentId == doc.meta.id;
+                          final isPlayingNow =
+                              isThisDocActive && ttsState.isPlaying;
+                          return Tooltip(
+                            message: isPlayingNow ? '暂停语音朗读' : '朗读本文 (TTS)',
+                            child: ShadButton.outline(
+                              width: 32,
+                              height: 32,
+                              padding: EdgeInsets.zero,
+                              backgroundColor:
+                                  isThisDocActive ? palette.accentSoft : null,
+                              onPressed: () {
+                                if (isThisDocActive) {
+                                  ttsCtrl.togglePauseResume();
+                                } else {
+                                  ttsCtrl.startDocument(
+                                    doc,
+                                    speed: settings.ttsSpeed,
+                                  );
+                                }
+                              },
+                              child: Icon(
+                                isPlayingNow
+                                    ? LucideIcons.pause
+                                    : LucideIcons.volume2,
+                                size: 15,
+                                color: isThisDocActive
+                                    ? palette.accent
+                                    : palette.textSecondary,
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+
+                    // Move Location Buttons (`收件箱` / `稍后读` / `归档`)
+                    _LocationToolbarButton(
+                      icon: LucideIcons.inbox,
+                      tooltip: '移至收件箱',
+                      isActive: doc.meta.location == 'new',
+                      palette: palette,
+                      onTap: () => _moveCurrentDocument(doc, 'new'),
+                    ),
+                    const SizedBox(width: 4),
+                    _LocationToolbarButton(
+                      icon: LucideIcons.clock,
+                      tooltip: '移至稍后读',
+                      isActive: doc.meta.location == 'later',
+                      palette: palette,
+                      onTap: () => _moveCurrentDocument(doc, 'later'),
+                    ),
+                    const SizedBox(width: 4),
+                    _LocationToolbarButton(
+                      icon: LucideIcons.archive,
+                      tooltip: '归档文档',
+                      isActive: doc.meta.location == 'archive',
+                      palette: palette,
+                      onTap: () => _moveCurrentDocument(doc, 'archive'),
+                    ),
+
+                    if (sourceUrl != null && sourceUrl.trim().isNotEmpty) ...[
+                      const SizedBox(width: 6),
+                      Tooltip(
+                        message: '在系统浏览器中打开',
+                        child: ShadButton.ghost(
+                          width: 32,
+                          height: 32,
+                          padding: EdgeInsets.zero,
+                          onPressed: () async {
+                            final uri = Uri.tryParse(sourceUrl);
+                            if (uri != null) {
+                              await launchUrl(
+                                uri,
+                                mode: LaunchMode.externalApplication,
+                              );
+                            }
+                          },
+                          child: Icon(
+                            LucideIcons.externalLink,
+                            size: 15,
+                            color: palette.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ],
+
+                    const SizedBox(width: 4),
+                    Tooltip(
+                      message: '划线笔记与 GhostReader AI 面板',
+                      child: ShadButton.outline(
+                        height: 32,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        backgroundColor:
+                            rightTab != null ? palette.accentSoft : null,
+                        onPressed: () => _openOrToggleInspector(context),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              LucideIcons.panelRight,
+                              size: 15,
+                              color: rightTab != null
+                                  ? palette.accent
+                                  : palette.textSecondary,
+                            ),
+                            if (doc.highlights.isNotEmpty) ...[
+                              const SizedBox(width: 4),
+                              Text(
+                                '${doc.highlights.length}',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: rightTab != null
+                                      ? palette.accent
+                                      : palette.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _moveCurrentDocument(
+    DocumentFull doc,
+    String targetLocation,
+  ) async {
+    await ref
+        .read(documentListProvider.notifier)
+        .moveDocumentsOptimistic([doc.meta.id], targetLocation);
+    if (!mounted) return;
+    final label = switch (targetLocation) {
+      'new' => '收件箱',
+      'later' => '稍后读',
+      'archive' => '归档',
+      _ => targetLocation,
+    };
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('已将文档移至「$label」'),
+        duration: const Duration(milliseconds: 1200),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  }
+
+  Widget _buildMainContentArea({
+    required DocumentFull doc,
+    required ActiveDocumentState activeState,
+    required ReaderPalette palette,
+    required AppSettings settings,
+    required TtsAudiobookController ttsCtrl,
+  }) {
+    // WebView tab is isolated and mounted ONLY when `_viewMode == 'web'`!
+    if (_viewMode == 'web') {
+      final rawUrl = (doc.meta.sourceUrl?.trim().isNotEmpty == true)
+          ? doc.meta.sourceUrl!.trim()
+          : (doc.meta.url?.trim() ?? '');
+      return _IsolatedOriginalWebView(
+        key: ValueKey('webview_${doc.meta.id}'),
+        url: rawUrl,
+        palette: palette,
+      );
+    }
+
+    // AI Deep Blog tab
+    if (_viewMode == 'blog') {
+      return _buildAiBlogMode(
+        doc: doc,
+        activeState: activeState,
+        palette: palette,
+        settings: settings,
+      );
+    }
+
+    // Video Studio delegation when `doc.meta.isVideo`
+    if (doc.meta.isVideo) {
+      return VideoStudioPane(
+        key: ValueKey('video_studio_${doc.meta.id}'),
+        doc: doc,
+        isTabletop: widget.isFoldableTabletop,
+      );
+    }
+
+    // Default: 100% Native 120Hz `原文精读` SuperSliverList AST Renderer!
+    return _buildNativeReaderMode(
+      doc: doc,
+      activeState: activeState,
+      palette: palette,
+      settings: settings,
+      ttsCtrl: ttsCtrl,
+    );
+  }
+
+  // ===========================================================================
+  // MODE 1: 100% NATIVE 120Hz `原文精读` (`SuperSliverList` + `SelectionArea`)
+  // ===========================================================================
+  Widget _buildNativeReaderMode({
+    required DocumentFull doc,
+    required ActiveDocumentState activeState,
+    required ReaderPalette palette,
+    required AppSettings settings,
+    required TtsAudiobookController ttsCtrl,
+  }) {
+    final scrollView = CustomScrollView(
+      controller: _readerScrollController,
+      slivers: [
+        SuperSliverList.builder(
+          listController: _readerListController,
+          itemCount: 1 + doc.blocks.length + 1,
+          itemBuilder: (context, sliverIdx) {
+            // Item 0: Editorial Article Header
+            if (sliverIdx == 0) {
+              return Center(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: settings.contentWidth),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(24, 30, 24, 18),
+                    child: _ArticleEditorialHeader(
+                      doc: doc,
+                      isLoadingNetworkBody: activeState.isLoadingBody,
+                      palette: palette,
+                      settings: settings,
+                    ),
+                  ),
+                ),
+              );
+            }
+
+            // Last Item: Bottom Spacer & Book-Highlights Fallback if `blocks` is empty
+            if (sliverIdx == doc.blocks.length + 1) {
+              return Center(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: settings.contentWidth),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(24, 12, 24, 96),
+                    child: doc.blocks.isEmpty
+                        ? _EmptyBlocksBookFallback(
+                            doc: doc,
+                            isLoading: activeState.isLoadingBody,
+                            palette: palette,
+                            settings: settings,
+                          )
+                        : Divider(color: palette.border, height: 32),
+                  ),
+                ),
+              );
+            }
+
+            final blockIdx = sliverIdx - 1;
+            final block = doc.blocks[blockIdx];
+            final isPickerAnchor =
+                _isPickerMode && _pickerStartBlockIdx == blockIdx;
+            final isFlashing = _flashingBlockIndex == blockIdx;
+
+            return ValueListenableBuilder<TtsPlaybackState>(
+              valueListenable: ttsCtrl,
+              builder: (context, ttsState, child) {
+                final isTtsSpeakingBlock = ttsState.isActive &&
+                    ttsState.documentId == doc.meta.id &&
+                    ttsState.currentBlockIndex == blockIdx;
+
+                return Center(
+                  child: ConstrainedBox(
+                    constraints:
+                        BoxConstraints(maxWidth: settings.contentWidth),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 24),
+                      child: GestureDetector(
+                        behavior: _isPickerMode
+                            ? HitTestBehavior.opaque
+                            : HitTestBehavior.deferToChild,
+                        onTap: _isPickerMode
+                            ? () => _handlePickerBlockTap(doc, blockIdx)
+                            : null,
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 220),
+                          margin: const EdgeInsets.only(bottom: 14),
+                          padding: (isPickerAnchor ||
+                                  isFlashing ||
+                                  isTtsSpeakingBlock)
+                              ? const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 6,
+                                )
+                              : EdgeInsets.zero,
+                          decoration: BoxDecoration(
+                            color: isPickerAnchor
+                                ? palette.accentSoft
+                                : (isFlashing
+                                    ? palette.highlightBg('yellow')
+                                    : (isTtsSpeakingBlock
+                                        ? palette.accentSoft
+                                            .withValues(alpha: 0.45)
+                                        : Colors.transparent)),
+                            borderRadius: BorderRadius.circular(8),
+                            border: isPickerAnchor
+                                ? Border.all(color: palette.accent, width: 1.5)
+                                : (isTtsSpeakingBlock
+                                    ? Border(
+                                        left: BorderSide(
+                                          color: palette.accent,
+                                          width: 3,
+                                        ),
+                                      )
+                                    : null),
+                          ),
+                          child: IgnorePointer(
+                            ignoring: _isPickerMode,
+                            child: _AstBlockRenderer(
+                              block: block,
+                              highlights: doc.highlights,
+                              sourceUrl: doc.meta.sourceUrl ?? doc.meta.url,
+                              palette: palette,
+                              settings: settings,
+                              onTapExistingHighlight: (hl) {
+                                _openOrToggleInspector(
+                                  context,
+                                  tab: 'notebook',
+                                );
+                              },
+                              onZoomImage: (imgBlock, headers) {
+                                _showImageZoomDialog(
+                                  doc: doc,
+                                  imageBlock: imgBlock,
+                                  headers: headers,
+                                  palette: palette,
+                                );
+                              },
+                              onUploadAndHighlightImage: (imgBlock) {
+                                _uploadImageToOssAndHighlight(
+                                  doc: doc,
+                                  imageBlock: imgBlock,
+                                );
+                              },
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            );
+          },
+        ),
+      ],
+    );
+
+    // When Picker Mode is active, disable drag text selection so single taps are instant & unambiguous!
+    if (_isPickerMode) {
+      return scrollView;
+    }
+
+    return SelectionArea(
+      onSelectionChanged: (selectedContent) {
+        _activeSelectionText = selectedContent?.plainText ?? '';
+      },
+      contextMenuBuilder: (menuCtx, selectableRegionState) {
+        return _ReaderSelectionToolbar(
+          anchorAbove: selectableRegionState.contextMenuAnchors.primaryAnchor,
+          anchorBelow: selectableRegionState.contextMenuAnchors.secondaryAnchor ??
+              selectableRegionState.contextMenuAnchors.primaryAnchor,
+          palette: palette,
+          colorDots: _highlightColors,
+          onQuickColor: (colorId) {
+            final text = _activeSelectionText;
+            selectableRegionState.hideToolbar();
+            selectableRegionState.clearSelection();
+            _saveQuickHighlight(doc: doc, text: text, color: colorId);
+          },
+          onAnnotateHighlight: () {
+            final text = _activeSelectionText;
+            selectableRegionState.hideToolbar();
+            selectableRegionState.clearSelection();
+            _showCreateHighlightDialog(doc: doc, quoteText: text);
+          },
+          onAskAi: () {
+            final text = _activeSelectionText;
+            selectableRegionState.hideToolbar();
+            selectableRegionState.clearSelection();
+            _askGhostReaderAboutSelection(context, text);
+          },
+          onCopy: () {
+            final text = _activeSelectionText;
+            Clipboard.setData(ClipboardData(text: text));
+            selectableRegionState.hideToolbar();
+            selectableRegionState.clearSelection();
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('已复制选中文本'),
+                duration: Duration(milliseconds: 1000),
+                behavior: SnackBarBehavior.floating,
+              ),
+            );
+          },
+        );
+      },
+      child: scrollView,
+    );
+  }
+
+  // ===========================================================================
+  // MODE 2: `AI 深度博客` (CTA Card -> Live Streaming -> Native AST + `Math.tex`)
+  // ===========================================================================
+  Widget _buildAiBlogMode({
+    required DocumentFull doc,
+    required ActiveDocumentState activeState,
+    required ReaderPalette palette,
+    required AppSettings settings,
+  }) {
+    final hasSavedBlog =
+        doc.blogMarkdown != null && doc.blogMarkdown!.trim().isNotEmpty;
+
+    // 1. Empty Blog Call-To-Action Card
+    if (!activeState.isGeneratingBlog && !hasSavedBlog) {
+      return Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(28),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 500),
+            child: Container(
+              padding: const EdgeInsets.all(28),
+              decoration: BoxDecoration(
+                color: palette.surface,
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(color: palette.border),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 56,
+                    height: 56,
+                    decoration: BoxDecoration(
+                      color: palette.accentSoft,
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: Icon(
+                      LucideIcons.wandSparkles,
+                      size: 26,
+                      color: palette.accent,
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                  Text(
+                    'AI 结构化深度解读博客',
+                    style: TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.w800,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    '使用 AI 将本文重构为结构化深度解读博客，自动同步六端',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 14,
+                      height: 1.55,
+                      color: palette.textSecondary,
+                    ),
+                  ),
+                  if (activeState.error != null) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: palette.danger.withValues(alpha: 0.1),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        activeState.error!,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontSize: 12, color: palette.danger),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 22),
+                  ShadButton(
+                    size: ShadButtonSize.lg,
+                    onPressed: () => ref
+                        .read(activeDocumentProvider.notifier)
+                        .generateAiBlog(),
+                    icon: const Padding(
+                      padding: EdgeInsets.only(right: 8),
+                      child: Icon(LucideIcons.sparkles, size: 16),
+                    ),
+                    child: const Text('立即生成 AI 深度博客'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    // 2. Live Streaming Markdown Preview while Generating
+    if (activeState.isGeneratingBlog) {
+      final liveMd = activeState.streamingBlogMarkdown ?? '';
+      return ListView(
+        padding: const EdgeInsets.fromLTRB(24, 24, 24, 80),
+        children: [
+          Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: settings.contentWidth),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: palette.accentSoft,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: palette.accent.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: palette.accent,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            'AI 正在流式解构全文并撰写深度博客...',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: palette.textPrimary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 22),
+                  SelectableText(
+                    liveMd.isEmpty ? '正在连接模型并构思大纲...' : liveMd,
+                    style: _resolveBodyTextStyle(palette, settings),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    // 3. Completed AI Blog -> Exact same Native 120Hz `SuperSliverList` AST + `Math.tex` Renderer!
+    final blogBlocks = doc.blogBlocks;
+    return SelectionArea(
+      child: CustomScrollView(
+        controller: _blogScrollController,
+        slivers: [
+          SuperSliverList.builder(
+            listController: _blogListController,
+            itemCount: 1 +
+                (blogBlocks.isNotEmpty ? blogBlocks.length : 1) +
+                1,
+            itemBuilder: (context, idx) {
+              if (idx == 0) {
+                return Center(
+                  child: ConstrainedBox(
+                    constraints:
+                        BoxConstraints(maxWidth: settings.contentWidth),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(24, 24, 24, 18),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: palette.surface,
+                          borderRadius: BorderRadius.circular(11),
+                          border: Border.all(color: palette.border),
+                        ),
+                        child: Wrap(
+                          spacing: 10,
+                          runSpacing: 8,
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  LucideIcons.sparkles,
+                                  size: 16,
+                                  color: palette.accent,
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  'AI 深度解读博客 · 已同步云端缓存',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w700,
+                                    color: palette.textPrimary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                ShadButton.ghost(
+                                  size: ShadButtonSize.sm,
+                                  onPressed: () {
+                                    Clipboard.setData(
+                                      ClipboardData(
+                                        text: doc.blogMarkdown ?? '',
+                                      ),
+                                    );
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text('已复制 Markdown 全文'),
+                                        duration: Duration(seconds: 1),
+                                      ),
+                                    );
+                                  },
+                                  icon: const Padding(
+                                    padding: EdgeInsets.only(right: 4),
+                                    child: Icon(LucideIcons.copy, size: 13),
+                                  ),
+                                  child: const Text('复制'),
+                                ),
+                                const SizedBox(width: 6),
+                                ShadButton.outline(
+                                  size: ShadButtonSize.sm,
+                                  onPressed: () => ref
+                                      .read(activeDocumentProvider.notifier)
+                                      .generateAiBlog(force: true),
+                                  icon: const Padding(
+                                    padding: EdgeInsets.only(right: 5),
+                                    child:
+                                        Icon(LucideIcons.refreshCw, size: 13),
+                                  ),
+                                  child: const Text('重新生成'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }
+
+              final totalBodyItems =
+                  blogBlocks.isNotEmpty ? blogBlocks.length : 1;
+              if (idx == totalBodyItems + 1) {
+                return const SizedBox(height: 88);
+              }
+
+              if (blogBlocks.isEmpty) {
+                return Center(
+                  child: ConstrainedBox(
+                    constraints:
+                        BoxConstraints(maxWidth: settings.contentWidth),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 24),
+                      child: SelectableText(
+                        doc.blogMarkdown ?? '',
+                        style: _resolveBodyTextStyle(palette, settings),
+                      ),
+                    ),
+                  ),
+                );
+              }
+
+              final block = blogBlocks[idx - 1];
+              return Center(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: settings.contentWidth),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(24, 0, 24, 14),
+                    child: _AstBlockRenderer(
+                      block: block,
+                      highlights: const [],
+                      sourceUrl: doc.meta.sourceUrl ?? doc.meta.url,
+                      palette: palette,
+                      settings: settings,
+                      onTapExistingHighlight: (_) {},
+                      onZoomImage: (imgBlock, headers) {
+                        _showImageZoomDialog(
+                          doc: doc,
+                          imageBlock: imgBlock,
+                          headers: headers,
+                          palette: palette,
+                        );
+                      },
+                      onUploadAndHighlightImage: (imgBlock) {
+                        _uploadImageToOssAndHighlight(
+                          doc: doc,
+                          imageBlock: imgBlock,
+                        );
+                      },
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+TextStyle _resolveBodyTextStyle(ReaderPalette palette, AppSettings settings) {
+  final String? family = switch (settings.fontFamily) {
+    'serif' => Platform.isIOS || Platform.isMacOS ? 'Georgia' : 'serif',
+    'mono' => Platform.isIOS || Platform.isMacOS ? 'Menlo' : 'monospace',
+    _ => null,
+  };
+  return TextStyle(
+    fontSize: settings.fontSize,
+    height: settings.lineHeight,
+    fontFamily: family,
+    color: palette.textPrimary,
+  );
+}
+
+// =============================================================================
+// NATIVE AST + MATH.TEX + HIGHLIGHT OVERLAY BLOCK RENDERER
+// =============================================================================
+class _AstBlockRenderer extends StatelessWidget {
+  final ArticleBlockModel block;
+  final List<HighlightItem> highlights;
+  final String? sourceUrl;
+  final ReaderPalette palette;
+  final AppSettings settings;
+  final void Function(HighlightItem hl) onTapExistingHighlight;
+  final void Function(ArticleBlockModel block, Map<String, String> headers)
+      onZoomImage;
+  final void Function(ArticleBlockModel block) onUploadAndHighlightImage;
+
+  const _AstBlockRenderer({
+    required this.block,
+    required this.highlights,
+    required this.sourceUrl,
+    required this.palette,
+    required this.settings,
+    required this.onTapExistingHighlight,
+    required this.onZoomImage,
+    required this.onUploadAndHighlightImage,
+  });
+
+  static Map<String, String> buildRefererHeaders(
+    String imgUrl,
+    String? articleSourceUrl,
+  ) {
+    final lower = imgUrl.toLowerCase();
+    if (lower.contains('qpic.cn') || lower.contains('qq.com')) {
+      return const {
+        'Referer': 'https://mp.weixin.qq.com/',
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+      };
+    }
+    if (lower.contains('zhimg.com') || lower.contains('zhihu.com')) {
+      return const {
+        'Referer': 'https://www.zhihu.com/',
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+      };
+    }
+    if (lower.contains('hdslb.com') || lower.contains('bilibili.com')) {
+      return const {
+        'Referer': 'https://www.bilibili.com/',
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+      };
+    }
+    if (articleSourceUrl != null && articleSourceUrl.startsWith('http')) {
+      final uri = Uri.tryParse(articleSourceUrl);
+      if (uri != null && uri.host.isNotEmpty) {
+        return {
+          'Referer': '${uri.scheme}://${uri.host}/',
+          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+        };
+      }
+    }
+    return const {};
+  }
+
+  List<({int start, int end, HighlightItem hl})> _overlappingHighlights() {
+    if (highlights.isEmpty) return const [];
+    final out = <({int start, int end, HighlightItem hl})>[];
+    for (final hl in highlights) {
+      final s = hl.locationStart;
+      final e = hl.locationEnd;
+      if (s != null && e != null && e > s) {
+        if (s < block.charEnd && e > block.charStart) {
+          out.add((start: s, end: e, hl: hl));
+        }
+      } else if (hl.text.trim().isNotEmpty && block.text.isNotEmpty) {
+        final localIdx = block.text.indexOf(hl.text.trim());
+        if (localIdx >= 0) {
+          final absStart = block.charStart + localIdx;
+          out.add((
+            start: absStart,
+            end: absStart + hl.text.trim().length,
+            hl: hl,
+          ));
+        }
+      }
+    }
+    return out;
+  }
+
+  InlineSpan _buildStyledRichSpans(TextStyle baseStyle) {
+    final overlaps = _overlappingHighlights();
+    final spans = block.spans.isNotEmpty
+        ? block.spans
+        : [
+            InlineSpanModel(
+              text: block.text,
+              bold: false,
+              italic: false,
+              code: false,
+              math: false,
+              charStart: block.charStart,
+              charEnd: block.charStart + block.text.length,
+            ),
+          ];
+
+    final inlineChildren = <InlineSpan>[];
+
+    for (final sp in spans) {
+      if (sp.text.isEmpty) continue;
+
+      if (sp.math) {
+        inlineChildren.add(
+          WidgetSpan(
+            alignment: PlaceholderAlignment.middle,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 2),
+              child: Math.tex(
+                sp.text,
+                mathStyle: MathStyle.text,
+                textStyle: baseStyle.copyWith(
+                  fontSize: (baseStyle.fontSize ?? 17) * 1.02,
+                  color: palette.textPrimary,
+                ),
+                onErrorFallback: (err) => Text(
+                  sp.text,
+                  style: baseStyle.copyWith(
+                    fontFamily: 'monospace',
+                    color: palette.accent,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        continue;
+      }
+
+      TextStyle spanStyle = baseStyle.copyWith(
+        fontWeight: sp.bold ? FontWeight.w700 : baseStyle.fontWeight,
+        fontStyle: sp.italic ? FontStyle.italic : baseStyle.fontStyle,
+      );
+
+      if (sp.code) {
+        spanStyle = spanStyle.copyWith(
+          fontFamily: Platform.isIOS || Platform.isMacOS ? 'Menlo' : 'monospace',
+          fontSize: (baseStyle.fontSize ?? 17) * 0.88,
+          backgroundColor: palette.surfaceElevated,
+          color: palette.accent,
+        );
+      }
+
+      if (sp.link != null && sp.link!.isNotEmpty) {
+        spanStyle = spanStyle.copyWith(
+          color: palette.accent,
+          decoration: TextDecoration.underline,
+          decorationColor: palette.accent.withValues(alpha: 0.5),
+        );
+      }
+
+      final spanLen = sp.text.length;
+      final spanStart = sp.charStart;
+      final spanEnd = spanStart + spanLen;
+
+      // Filter highlights intersecting `[spanStart, spanEnd)`
+      final matching = overlaps
+          .where((o) => o.start < spanEnd && o.end > spanStart)
+          .toList();
+
+      if (matching.isEmpty) {
+        inlineChildren.add(
+          TextSpan(
+            text: sp.text,
+            style: spanStyle,
+            recognizer: (sp.link != null && sp.link!.isNotEmpty)
+                ? (TapGestureRecognizer()
+                  ..onTap = () {
+                    final uri = Uri.tryParse(sp.link!);
+                    if (uri != null) {
+                      launchUrl(uri, mode: LaunchMode.externalApplication);
+                    }
+                  })
+                : null,
+          ),
+        );
+        continue;
+      }
+
+      // Slice span text along highlight boundaries for crisp background highlight painting!
+      final cutPoints = <int>{0, spanLen};
+      for (final m in matching) {
+        cutPoints.add((m.start - spanStart).clamp(0, spanLen));
+        cutPoints.add((m.end - spanStart).clamp(0, spanLen));
+      }
+      final sortedCuts = cutPoints.toList()..sort();
+
+      for (var i = 0; i + 1 < sortedCuts.length; i++) {
+        final localA = sortedCuts[i];
+        final localB = sortedCuts[i + 1];
+        if (localB <= localA) continue;
+        final subText = sp.text.substring(localA, localB);
+        final absMid = spanStart + localA;
+
+        HighlightItem? activeHl;
+        for (final m in matching) {
+          if (m.start <= absMid && m.end > absMid) {
+            activeHl = m.hl;
+            break;
+          }
+        }
+
+        if (activeHl != null) {
+          final capturedHl = activeHl;
+          inlineChildren.add(
+            TextSpan(
+              text: subText,
+              style: spanStyle.copyWith(
+                backgroundColor: palette.highlightBg(capturedHl.color),
+              ),
+              recognizer: TapGestureRecognizer()
+                ..onTap = () => onTapExistingHighlight(capturedHl),
+            ),
+          );
+        } else {
+          inlineChildren.add(TextSpan(text: subText, style: spanStyle));
+        }
+      }
+    }
+
+    return TextSpan(children: inlineChildren);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final baseStyle = _resolveBodyTextStyle(palette, settings);
+
+    switch (block.kind) {
+      case 'heading':
+        final scale = switch (block.level) {
+          1 => 1.52,
+          2 => 1.32,
+          3 => 1.18,
+          _ => 1.06,
+        };
+        final headingStyle = baseStyle.copyWith(
+          fontSize: settings.fontSize * scale,
+          height: 1.35,
+          fontWeight: FontWeight.w800,
+          letterSpacing: -0.3,
+        );
+        return Padding(
+          padding: EdgeInsets.only(top: block.level <= 2 ? 14 : 8, bottom: 2),
+          child: Text.rich(_buildStyledRichSpans(headingStyle)),
+        );
+
+      case 'blockquote':
+        return Container(
+          padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+          decoration: BoxDecoration(
+            color: palette.surfaceElevated.withValues(alpha: 0.65),
+            borderRadius: const BorderRadius.only(
+              topRight: Radius.circular(8),
+              bottomRight: Radius.circular(8),
+            ),
+            border: Border(
+              left: BorderSide(color: palette.accent, width: 3.5),
+            ),
+          ),
+          child: Text.rich(
+            _buildStyledRichSpans(
+              baseStyle.copyWith(
+                color: palette.textSecondary,
+                fontStyle: FontStyle.italic,
+              ),
+            ),
+          ),
+        );
+
+      case 'list_item':
+        final bulletLabel = block.ordered ? '${block.listIndex}.' : '•';
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(
+              width: 26,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: Text(
+                  bulletLabel,
+                  style: baseStyle.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: palette.accent,
+                  ),
+                ),
+              ),
+            ),
+            Expanded(
+              child: Text.rich(_buildStyledRichSpans(baseStyle)),
+            ),
+          ],
+        );
+
+      case 'code_block':
+        return _CodeBlockCard(
+          code: block.code.isNotEmpty ? block.code : block.text,
+          language: block.language,
+          palette: palette,
+          fontSize: (settings.fontSize * 0.86).clamp(12.5, 18.0),
+        );
+
+      case 'math_block':
+        final latex = block.latex.isNotEmpty ? block.latex : block.text;
+        return Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+          decoration: BoxDecoration(
+            color: palette.surface,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: palette.border),
+          ),
+          alignment: Alignment.center,
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Math.tex(
+              latex,
+              mathStyle: MathStyle.display,
+              textStyle: TextStyle(
+                fontSize: settings.fontSize * 1.12,
+                color: palette.textPrimary,
+              ),
+              onErrorFallback: (err) => Text(
+                latex,
+                style: baseStyle.copyWith(fontFamily: 'monospace'),
+              ),
+            ),
+          ),
+        );
+
+      case 'table':
+        return _AstTableWidget(
+          headers: block.headers,
+          rows: block.rows,
+          palette: palette,
+          fontSize: (settings.fontSize * 0.88).clamp(12.5, 17.0),
+        );
+
+      case 'divider':
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 14),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Container(width: 48, height: 1, color: palette.border),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Text(
+                  '✦',
+                  style: TextStyle(fontSize: 11, color: palette.textMuted),
+                ),
+              ),
+              Container(width: 48, height: 1, color: palette.border),
+            ],
+          ),
+        );
+
+      case 'image':
+        if (block.src.trim().isEmpty) return const SizedBox.shrink();
+        final headers = buildRefererHeaders(block.src, sourceUrl);
+        return _AstImageCard(
+          block: block,
+          headers: headers,
+          palette: palette,
+          onZoom: () => onZoomImage(block, headers),
+          onUploadAndHighlight: () => onUploadAndHighlightImage(block),
+        );
+
+      case 'paragraph':
+      default:
+        return Text.rich(_buildStyledRichSpans(baseStyle));
+    }
+  }
+}
+
+class _CodeBlockCard extends StatefulWidget {
+  final String code;
+  final String? language;
+  final ReaderPalette palette;
+  final double fontSize;
+
+  const _CodeBlockCard({
+    required this.code,
+    required this.language,
+    required this.palette,
+    required this.fontSize,
+  });
+
+  @override
+  State<_CodeBlockCard> createState() => _CodeBlockCardState();
+}
+
+class _CodeBlockCardState extends State<_CodeBlockCard> {
+  bool _copied = false;
+
+  void _copyCode() {
+    Clipboard.setData(ClipboardData(text: widget.code));
+    setState(() => _copied = true);
+    Future.delayed(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = widget.palette;
+    final bg = palette.isDark
+        ? const Color(0xFF141419)
+        : const Color(0xFF1E1E24);
+
+    return Container(
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: palette.border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            color: Colors.white.withValues(alpha: 0.05),
+            child: Row(
+              children: [
+                Text(
+                  (widget.language?.trim().isNotEmpty == true)
+                      ? widget.language!.trim()
+                      : 'code',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontFamily: 'monospace',
+                    color: Color(0xFFA1A1AA),
+                  ),
+                ),
+                const Spacer(),
+                InkWell(
+                  onTap: _copyCode,
+                  borderRadius: BorderRadius.circular(5),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          _copied ? LucideIcons.check : LucideIcons.copy,
+                          size: 12,
+                          color: _copied
+                              ? const Color(0xFF34D399)
+                              : const Color(0xFFD4D4D8),
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          _copied ? '已复制' : '复制代码',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: _copied
+                                ? const Color(0xFF34D399)
+                                : const Color(0xFFD4D4D8),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.all(14),
+            child: Text(
+              widget.code,
+              style: TextStyle(
+                fontSize: widget.fontSize,
+                height: 1.55,
+                fontFamily:
+                    Platform.isIOS || Platform.isMacOS ? 'Menlo' : 'monospace',
+                color: const Color(0xFFF4F4F6),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AstTableWidget extends StatelessWidget {
+  final List<String> headers;
+  final List<List<String>> rows;
+  final ReaderPalette palette;
+  final double fontSize;
+
+  const _AstTableWidget({
+    required this.headers,
+    required this.rows,
+    required this.palette,
+    required this.fontSize,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final colCount = math.max(
+      headers.length,
+      rows.fold<int>(0, (prev, r) => math.max(prev, r.length)),
+    );
+    if (colCount == 0) return const SizedBox.shrink();
+
+    return Container(
+      decoration: BoxDecoration(
+        color: palette.surface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: palette.border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Table(
+          defaultColumnWidth: const IntrinsicColumnWidth(),
+          border: TableBorder.symmetric(
+            inside: BorderSide(color: palette.border, width: 0.8),
+          ),
+          children: [
+            if (headers.isNotEmpty)
+              TableRow(
+                decoration: BoxDecoration(color: palette.surfaceElevated),
+                children: List.generate(colCount, (c) {
+                  final text = c < headers.length ? headers[c] : '';
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 9,
+                    ),
+                    child: Text(
+                      text,
+                      style: TextStyle(
+                        fontSize: fontSize,
+                        fontWeight: FontWeight.w700,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                  );
+                }),
+              ),
+            ...rows.asMap().entries.map((entry) {
+              final rIdx = entry.key;
+              final row = entry.value;
+              return TableRow(
+                decoration: BoxDecoration(
+                  color: rIdx.isOdd
+                      ? palette.surfaceElevated.withValues(alpha: 0.32)
+                      : palette.surface,
+                ),
+                children: List.generate(colCount, (c) {
+                  final text = c < row.length ? row[c] : '';
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    child: Text(
+                      text,
+                      style: TextStyle(
+                        fontSize: fontSize,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                  );
+                }),
+              );
+            }),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AstImageCard extends StatelessWidget {
+  final ArticleBlockModel block;
+  final Map<String, String> headers;
+  final ReaderPalette palette;
+  final VoidCallback onZoom;
+  final VoidCallback onUploadAndHighlight;
+
+  const _AstImageCard({
+    required this.block,
+    required this.headers,
+    required this.palette,
+    required this.onZoom,
+    required this.onUploadAndHighlight,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(11),
+          child: Stack(
+            children: [
+              GestureDetector(
+                onTap: onZoom,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 540),
+                  child: CachedNetworkImage(
+                    imageUrl: block.src,
+                    httpHeaders: headers,
+                    fit: BoxFit.contain,
+                    placeholder: (_, __) => Container(
+                      height: 180,
+                      width: double.infinity,
+                      color: palette.surfaceElevated,
+                      alignment: Alignment.center,
+                      child: SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: palette.accent,
+                        ),
+                      ),
+                    ),
+                    errorWidget: (_, __, ___) => Container(
+                      height: 110,
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(16),
+                      color: palette.surfaceElevated,
+                      alignment: Alignment.center,
+                      child: Text(
+                        '图片加载失败：${block.alt.isNotEmpty ? block.alt : block.src}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: palette.textMuted,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                right: 8,
+                bottom: 8,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _ImageActionPill(
+                      icon: LucideIcons.zoomIn,
+                      label: '放大',
+                      onTap: onZoom,
+                    ),
+                    const SizedBox(width: 6),
+                    _ImageActionPill(
+                      icon: LucideIcons.cloudUpload,
+                      label: '上传图床并摘录',
+                      onTap: onUploadAndHighlight,
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (block.alt.trim().isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Text(
+            block.alt.trim(),
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 12.5,
+              color: palette.textMuted,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _ImageActionPill extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  const _ImageActionPill({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.black.withValues(alpha: 0.66),
+      borderRadius: BorderRadius.circular(7),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(7),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 12, color: Colors.white),
+              const SizedBox(width: 4),
+              Text(
+                label,
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.white,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// =============================================================================
+// ISOLATED LAZY WEBVIEW (`原网页视图`)
+// =============================================================================
+class _IsolatedOriginalWebView extends StatefulWidget {
+  final String url;
+  final ReaderPalette palette;
+
+  const _IsolatedOriginalWebView({
+    super.key,
+    required this.url,
+    required this.palette,
+  });
+
+  @override
+  State<_IsolatedOriginalWebView> createState() =>
+      _IsolatedOriginalWebViewState();
+}
+
+class _IsolatedOriginalWebViewState extends State<_IsolatedOriginalWebView> {
+  WebViewController? _controller;
+  String? _initError;
+  int _loadProgress = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _initWebView();
+  }
+
+  void _initWebView() {
+    if (widget.url.isEmpty || !widget.url.startsWith('http')) {
+      _initError = '当前文档不包含有效的 HTTP 原始链接';
+      return;
+    }
+
+    try {
+      if (kIsWeb ||
+          (!Platform.isIOS && !Platform.isAndroid && !Platform.isMacOS) ||
+          WebViewPlatform.instance == null) {
+        _initError = '当前桌面环境使用外部浏览器打开原网页更为流畅';
+        return;
+      }
+
+      final ctrl = WebViewController()
+        ..setJavaScriptMode(JavaScriptMode.unrestricted)
+        ..setNavigationDelegate(
+          NavigationDelegate(
+            onProgress: (p) {
+              if (mounted) setState(() => _loadProgress = p);
+            },
+          ),
+        )
+        ..loadRequest(Uri.parse(widget.url));
+      _controller = ctrl;
+    } catch (e) {
+      _initError = e.toString();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = widget.palette;
+
+    if (_controller == null || _initError != null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(LucideIcons.globe, size: 34, color: palette.accent),
+              const SizedBox(height: 12),
+              Text(
+                _initError ?? '无法加载内嵌网页视图',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  color: palette.textPrimary,
+                ),
+              ),
+              if (widget.url.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  widget.url,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 12, color: palette.textMuted),
+                ),
+                const SizedBox(height: 16),
+                ShadButton(
+                  onPressed: () {
+                    final uri = Uri.tryParse(widget.url);
+                    if (uri != null) {
+                      launchUrl(uri, mode: LaunchMode.externalApplication);
+                    }
+                  },
+                  icon: const Padding(
+                    padding: EdgeInsets.only(right: 6),
+                    child: Icon(LucideIcons.externalLink, size: 14),
+                  ),
+                  child: const Text('在系统默认浏览器中打开'),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      children: [
+        if (_loadProgress > 0 && _loadProgress < 100)
+          LinearProgressIndicator(
+            value: _loadProgress / 100.0,
+            minHeight: 2,
+            backgroundColor: palette.border,
+            valueColor: AlwaysStoppedAnimation<Color>(palette.accent),
+          ),
+        Expanded(child: WebViewWidget(controller: _controller!)),
+      ],
+    );
+  }
+}
+
+// =============================================================================
+// CUSTOM CONTEXT MENU, TYPOGRAPHY POPOVER & HELPER WIDGETS
+// =============================================================================
+class _ReaderSelectionToolbar extends StatelessWidget {
+  final Offset anchorAbove;
+  final Offset anchorBelow;
+  final ReaderPalette palette;
+  final List<({String id, Color dotColor, String label})> colorDots;
+  final void Function(String colorId) onQuickColor;
+  final VoidCallback onAnnotateHighlight;
+  final VoidCallback onAskAi;
+  final VoidCallback onCopy;
+
+  const _ReaderSelectionToolbar({
+    required this.anchorAbove,
+    required this.anchorBelow,
+    required this.palette,
+    required this.colorDots,
+    required this.onQuickColor,
+    required this.onAnnotateHighlight,
+    required this.onAskAi,
+    required this.onCopy,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return CustomSingleChildLayout(
+      delegate: TextSelectionToolbarLayoutDelegate(
+        anchorAbove: anchorAbove,
+        anchorBelow: anchorBelow,
+      ),
+      child: Material(
+        color: Colors.transparent,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          decoration: BoxDecoration(
+            color: palette.surface,
+            borderRadius: BorderRadius.circular(11),
+            border: Border.all(color: palette.border),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black
+                    .withValues(alpha: palette.isDark ? 0.45 : 0.14),
+                blurRadius: 16,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              ...colorDots.map(
+                (c) => Tooltip(
+                  message: '一键${c.label}划线',
+                  child: InkWell(
+                    onTap: () => onQuickColor(c.id),
+                    customBorder: const CircleBorder(),
+                    child: Container(
+                      width: 20,
+                      height: 20,
+                      decoration: BoxDecoration(
+                        color: c.dotColor,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Container(width: 1, height: 16, color: palette.border),
+              _MenuTextAction(
+                icon: LucideIcons.notebookPen,
+                label: '添加批注划线',
+                color: palette.textPrimary,
+                onTap: onAnnotateHighlight,
+              ),
+              _MenuTextAction(
+                icon: LucideIcons.sparkles,
+                label: 'AI 解释',
+                color: palette.accent,
+                onTap: onAskAi,
+              ),
+              _MenuTextAction(
+                icon: LucideIcons.copy,
+                label: '复制',
+                color: palette.textSecondary,
+                onTap: onCopy,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MenuTextAction extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final Color color;
+  final VoidCallback onTap;
+
+  const _MenuTextAction({
+    required this.icon,
+    required this.label,
+    required this.color,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(6),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 13, color: color),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: color,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _TypographyPopoverContent extends StatelessWidget {
+  final AppSettings settings;
+  final ReaderPalette palette;
+  final void Function(Map<String, String> updates) onUpdateSettings;
+  final void Function(String themeId) onSelectTheme;
+
+  const _TypographyPopoverContent({
+    required this.settings,
+    required this.palette,
+    required this.onUpdateSettings,
+    required this.onSelectTheme,
+  });
+
+  static const _themes = [
+    ('light', '明亮', Color(0xFFFCFCFA), Color(0xFF18181B)),
+    ('dark', '暗黑', Color(0xFF121216), Color(0xFFF4F4F6)),
+    ('sepia', '羊皮纸', Color(0xFFF6F1E7), Color(0xFF2B231B)),
+    ('zen', '禅意', Color(0xFF0C1D18), Color(0xFFECFDF5)),
+  ];
+
+  static const _fonts = [
+    ('serif', '书卷衬线'),
+    ('sans', '现代黑体'),
+    ('mono', '等宽代码'),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 288,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            '阅读主题',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: palette.textSecondary,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: _themes.map((t) {
+              final active = settings.theme == t.$1;
+              return Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 3),
+                  child: GestureDetector(
+                    onTap: () => onSelectTheme(t.$1),
+                    child: Container(
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: t.$3,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: active ? palette.accent : palette.border,
+                          width: active ? 2 : 1,
+                        ),
+                      ),
+                      alignment: Alignment.center,
+                      child: Text(
+                        t.$2,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: t.$4,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 14),
+          Text(
+            '正文字体',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: palette.textSecondary,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: _fonts.map((f) {
+              final active = settings.fontFamily == f.$1;
+              return Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 3),
+                  child: InkWell(
+                    onTap: () => onUpdateSettings({'font_family': f.$1}),
+                    borderRadius: BorderRadius.circular(7),
+                    child: Container(
+                      height: 32,
+                      decoration: BoxDecoration(
+                        color: active
+                            ? palette.accentSoft
+                            : palette.surfaceElevated,
+                        borderRadius: BorderRadius.circular(7),
+                        border: Border.all(
+                          color: active ? palette.accent : palette.border,
+                        ),
+                      ),
+                      alignment: Alignment.center,
+                      child: Text(
+                        f.$2,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight:
+                              active ? FontWeight.w700 : FontWeight.w500,
+                          color: active ? palette.accent : palette.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 14),
+          _StepperSettingRow(
+            label: '字号大小',
+            valueLabel: '${settings.fontSize.round()} px',
+            palette: palette,
+            onDecrement: () {
+              final next = (settings.fontSize - 1).clamp(13.0, 28.0);
+              onUpdateSettings({'font_size': next.toStringAsFixed(1)});
+            },
+            onIncrement: () {
+              final next = (settings.fontSize + 1).clamp(13.0, 28.0);
+              onUpdateSettings({'font_size': next.toStringAsFixed(1)});
+            },
+          ),
+          const SizedBox(height: 8),
+          _StepperSettingRow(
+            label: '段落行高',
+            valueLabel: settings.lineHeight.toStringAsFixed(2),
+            palette: palette,
+            onDecrement: () {
+              final next = (settings.lineHeight - 0.1).clamp(1.35, 2.30);
+              onUpdateSettings({'line_height': next.toStringAsFixed(2)});
+            },
+            onIncrement: () {
+              final next = (settings.lineHeight + 0.1).clamp(1.35, 2.30);
+              onUpdateSettings({'line_height': next.toStringAsFixed(2)});
+            },
+          ),
+          const SizedBox(height: 8),
+          _StepperSettingRow(
+            label: '版心宽度',
+            valueLabel: '${settings.contentWidth.round()} px',
+            palette: palette,
+            onDecrement: () {
+              final next = (settings.contentWidth - 60).clamp(540.0, 1080.0);
+              onUpdateSettings({'content_width': next.toStringAsFixed(0)});
+            },
+            onIncrement: () {
+              final next = (settings.contentWidth + 60).clamp(540.0, 1080.0);
+              onUpdateSettings({'content_width': next.toStringAsFixed(0)});
+            },
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _StepperSettingRow extends StatelessWidget {
+  final String label;
+  final String valueLabel;
+  final ReaderPalette palette;
+  final VoidCallback onDecrement;
+  final VoidCallback onIncrement;
+
+  const _StepperSettingRow({
+    required this.label,
+    required this.valueLabel,
+    required this.palette,
+    required this.onDecrement,
+    required this.onIncrement,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            label,
+            style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+          ),
+        ),
+        ShadButton.outline(
+          width: 28,
+          height: 28,
+          padding: EdgeInsets.zero,
+          onPressed: onDecrement,
+          child: const Text('−', style: TextStyle(fontWeight: FontWeight.w700)),
+        ),
+        SizedBox(
+          width: 64,
+          child: Text(
+            valueLabel,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: palette.textPrimary,
+            ),
+          ),
+        ),
+        ShadButton.outline(
+          width: 28,
+          height: 28,
+          padding: EdgeInsets.zero,
+          onPressed: onIncrement,
+          child: const Text('+', style: TextStyle(fontWeight: FontWeight.w700)),
+        ),
+      ],
+    );
+  }
+}
+
+class _ModeSegmentChip extends StatelessWidget {
+  final String label;
+  final IconData icon;
+  final bool isSelected;
+  final bool badgeDot;
+  final ReaderPalette palette;
+  final VoidCallback onTap;
+
+  const _ModeSegmentChip({
+    required this.label,
+    required this.icon,
+    required this.isSelected,
+    this.badgeDot = false,
+    required this.palette,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        decoration: BoxDecoration(
+          color: isSelected ? palette.surface : Colors.transparent,
+          borderRadius: BorderRadius.circular(6),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 13,
+              color: isSelected ? palette.accent : palette.textMuted,
+            ),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                color: isSelected ? palette.textPrimary : palette.textSecondary,
+              ),
+            ),
+            if (badgeDot) ...[
+              const SizedBox(width: 4),
+              Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  color: palette.accent,
+                  shape: BoxShape.circle,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _LocationToolbarButton extends StatelessWidget {
+  final IconData icon;
+  final String tooltip;
+  final bool isActive;
+  final ReaderPalette palette;
+  final VoidCallback onTap;
+
+  const _LocationToolbarButton({
+    required this.icon,
+    required this.tooltip,
+    required this.isActive,
+    required this.palette,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(7),
+        child: Container(
+          width: 30,
+          height: 30,
+          decoration: BoxDecoration(
+            color: isActive ? palette.accentSoft : Colors.transparent,
+            borderRadius: BorderRadius.circular(7),
+            border: isActive
+                ? Border.all(color: palette.accent.withValues(alpha: 0.45))
+                : null,
+          ),
+          alignment: Alignment.center,
+          child: Icon(
+            icon,
+            size: 15,
+            color: isActive ? palette.accent : palette.textSecondary,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ArticleEditorialHeader extends StatelessWidget {
+  final DocumentFull doc;
+  final bool isLoadingNetworkBody;
+  final ReaderPalette palette;
+  final AppSettings settings;
+
+  const _ArticleEditorialHeader({
+    required this.doc,
+    required this.isLoadingNetworkBody,
+    required this.palette,
+    required this.settings,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final meta = doc.meta;
+    final infoTokens = <String>[
+      meta.displayDomain,
+      if (meta.author != null && meta.author!.trim().isNotEmpty)
+        meta.author!.trim(),
+      if (meta.publishedDate != null && meta.publishedDate!.trim().isNotEmpty)
+        meta.publishedDate!.split('T').first,
+      if (meta.wordCount > 0) '${meta.wordCount} 字',
+      if (meta.readingTime != null && meta.readingTime!.trim().isNotEmpty)
+        meta.readingTime!.trim(),
+    ];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          meta.title,
+          style: TextStyle(
+            fontSize: (settings.fontSize * 1.62).clamp(22.0, 38.0),
+            height: 1.28,
+            fontWeight: FontWeight.w800,
+            letterSpacing: -0.5,
+            color: palette.textPrimary,
+          ),
+        ),
+        const SizedBox(height: 12),
+        Text(
+          infoTokens.join('  ·  '),
+          style: TextStyle(
+            fontSize: 13,
+            color: palette.textMuted,
+          ),
+        ),
+        if (meta.tags.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: meta.tags.map((t) {
+              return Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: palette.surfaceElevated,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: palette.border),
+                ),
+                child: Text(
+                  '#$t',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: palette.textSecondary,
+                  ),
+                ),
+              );
+            }).toList(),
+          ),
+        ],
+        if (isLoadingNetworkBody) ...[
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              SizedBox(
+                width: 13,
+                height: 13,
+                child: CircularProgressIndicator(
+                  strokeWidth: 1.8,
+                  color: palette.accent,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '正在从云端同步完整排版正文...',
+                style: TextStyle(fontSize: 12, color: palette.textMuted),
+              ),
+            ],
+          ),
+        ],
+        const SizedBox(height: 18),
+        Divider(color: palette.border, height: 1),
+      ],
+    );
+  }
+}
+
+class _EmptyBlocksBookFallback extends StatelessWidget {
+  final DocumentFull doc;
+  final bool isLoading;
+  final ReaderPalette palette;
+  final AppSettings settings;
+
+  const _EmptyBlocksBookFallback({
+    required this.doc,
+    required this.isLoading,
+    required this.palette,
+    required this.settings,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (isLoading) return const SizedBox.shrink();
+
+    if (doc.highlights.isNotEmpty) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: palette.accentSoft,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Text(
+              '本书籍/条目为摘录合集，已为你汇总全部 ${doc.highlights.length} 条精华划线：',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: palette.textPrimary,
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          ...doc.highlights.map(
+            (hl) => Container(
+              margin: const EdgeInsets.only(bottom: 14),
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: palette.surface,
+                borderRadius: BorderRadius.circular(10),
+                border: Border(
+                  left: BorderSide(color: palette.accent, width: 3.5),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SelectableText(
+                    hl.text,
+                    style: _resolveBodyTextStyle(palette, settings),
+                  ),
+                  if (hl.note.trim().isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      '批注：${hl.note.trim()}',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 32),
+      child: Center(
+        child: Text(
+          doc.meta.summary?.trim().isNotEmpty == true
+              ? doc.meta.summary!.trim()
+              : '当前条目暂无离线正文，可切换至「原网页视图」直接浏览源网页。',
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontSize: 14,
+            height: 1.6,
+            color: palette.textMuted,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _EmptyReaderGuide extends ConsumerWidget {
+  final ReaderPalette palette;
+
+  const _EmptyReaderGuide({required this.palette});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final statsAsync = ref.watch(libraryStatsProvider);
+
+    return ColoredBox(
+      color: palette.background,
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(32),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 480),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 60,
+                  height: 60,
+                  decoration: BoxDecoration(
+                    color: palette.accentSoft,
+                    borderRadius: BorderRadius.circular(18),
+                  ),
+                  child: Icon(
+                    LucideIcons.bookOpen,
+                    size: 28,
+                    color: palette.accent,
+                  ),
+                ),
+                const SizedBox(height: 18),
+                Text(
+                  'ReaderQ 原生沉浸精读台',
+                  style: TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w800,
+                    color: palette.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '从左侧列表选择任意文章或视频，即刻开启 120Hz 原生排版、LaTeX 公式渲染、首尾点选划线与 AI 深度博客体验。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    height: 1.55,
+                    color: palette.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 20),
+                statsAsync.maybeWhen(
+                  data: (s) => Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 12,
+                    ),
+                    decoration: BoxDecoration(
+                      color: palette.surface,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: palette.border),
+                    ),
+                    child: Wrap(
+                      alignment: WrapAlignment.spaceEvenly,
+                      spacing: 12,
+                      runSpacing: 8,
+                      children: [
+                        _MiniStatColumn(
+                          value: '${s.totalDocuments}',
+                          label: '总馆藏文档',
+                          palette: palette,
+                        ),
+                        _MiniStatColumn(
+                          value: '${s.totalHighlights}',
+                          label: '精华划线',
+                          palette: palette,
+                        ),
+                        _MiniStatColumn(
+                          value: '${s.cachedBodiesCount}',
+                          label: '离线缓存正文',
+                          palette: palette,
+                        ),
+                      ],
+                    ),
+                  ),
+                  orElse: () => const SizedBox.shrink(),
+                ),
+                const SizedBox(height: 18),
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: palette.surface,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: palette.border),
+                  ),
+                  child: Column(
+                    children: [
+                      _ShortcutHintRow(
+                        keys: 'J / K',
+                        desc: '快速切换上一篇 / 下一篇文档',
+                        palette: palette,
+                      ),
+                      const SizedBox(height: 8),
+                      _ShortcutHintRow(
+                        keys: '⌘K / Ctrl+K',
+                        desc: '唤出全局搜索与收录链接命令面板',
+                        palette: palette,
+                      ),
+                      const SizedBox(height: 8),
+                      _ShortcutHintRow(
+                        keys: '[  /  ]',
+                        desc: '折叠左侧导航栏 / 切换右侧 AI 与笔记栏',
+                        palette: palette,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MiniStatColumn extends StatelessWidget {
+  final String value;
+  final String label;
+  final ReaderPalette palette;
+
+  const _MiniStatColumn({
+    required this.value,
+    required this.label,
+    required this.palette,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          value,
+          style: TextStyle(
+            fontSize: 17,
+            fontWeight: FontWeight.w800,
+            color: palette.accent,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          label,
+          style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+        ),
+      ],
+    );
+  }
+}
+
+class _ShortcutHintRow extends StatelessWidget {
+  final String keys;
+  final String desc;
+  final ReaderPalette palette;
+
+  const _ShortcutHintRow({
+    required this.keys,
+    required this.desc,
+    required this.palette,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+          decoration: BoxDecoration(
+            color: palette.surfaceElevated,
+            borderRadius: BorderRadius.circular(5),
+            border: Border.all(color: palette.border),
+          ),
+          child: Text(
+            keys,
+            style: TextStyle(
+              fontSize: 11,
+              fontFamily: 'monospace',
+              fontWeight: FontWeight.w700,
+              color: palette.textPrimary,
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(
+            desc,
+            style: TextStyle(fontSize: 12, color: palette.textSecondary),
+          ),
+        ),
+      ],
+    );
+  }
+}

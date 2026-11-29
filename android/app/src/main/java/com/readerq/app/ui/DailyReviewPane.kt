@@ -32,18 +32,7 @@ import com.readerq.app.data.DocumentEntity
 import com.readerq.app.data.HighlightEntity
 import kotlinx.serialization.json.Json
 
-fun parseHlTags(tagsJson: String?): List<String> {
-    if (tagsJson.isNullOrBlank()) return emptyList()
-    return try {
-        if (tagsJson.startsWith("[")) {
-            Json.decodeFromString<List<String>>(tagsJson)
-        } else {
-            Json.decodeFromString<Map<String, Int>>(tagsJson).keys.toList()
-        }
-    } catch (e: Exception) {
-        emptyList()
-    }
-}
+fun parseHlTags(tagsJson: String?): List<String> = parseTagsNames(tagsJson)
 
 data class TagRecItem(
     val name: String,
@@ -397,7 +386,7 @@ fun DailyReviewPane(
                                         if (isSyncingReviewComplete) {
                                             CircularProgressIndicator(
                                                 modifier = Modifier.size(20.dp),
-                                                color = Color.White,
+                                                color = MaterialTheme.colorScheme.onPrimary,
                                                 strokeWidth = 2.dp
                                             )
                                         } else {

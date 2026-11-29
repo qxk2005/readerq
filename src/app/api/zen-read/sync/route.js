@@ -19,6 +19,12 @@ export async function GET() {
 
 export async function POST() {
   try {
+    // 先拉取并合并云端数据，防止多端同步互相覆盖
+    const pullRes = await downloadZenReadProfileFromOss();
+    if (pullRes.success && pullRes.data) {
+      importZenReadData(pullRes.data);
+    }
+
     const exportData = getZenReadExportData();
     const res = await uploadZenReadProfileToOss(exportData);
     if (!res.success) {

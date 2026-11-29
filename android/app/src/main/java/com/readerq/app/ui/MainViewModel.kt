@@ -42,8 +42,38 @@ import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.client.call.body
 
+fun parseTagsNames(tagsJson: String?): List<String> {
+    val raw = tagsJson?.trim()
+    if (raw.isNullOrEmpty() || raw == "null") return emptyList()
+    return try {
+        when (val element = Json.parseToJsonElement(raw)) {
+            is JsonArray -> element.mapNotNull { item ->
+                when (item) {
+                    is JsonPrimitive -> item.content.trim().takeIf { it.isNotEmpty() }
+                    is JsonObject -> (item["name"] as? JsonPrimitive)?.content?.trim()?.takeIf { it.isNotEmpty() }
+                    else -> null
+                }
+            }.distinct()
+            is JsonObject -> element.entries.mapNotNull { (key, value) ->
+                val extracted = (value as? JsonObject)?.let { (it["name"] as? JsonPrimitive)?.content?.trim() }
+                val tagName = if (!extracted.isNullOrEmpty()) extracted else key.trim()
+                tagName.takeIf { it.isNotEmpty() }
+            }.distinct()
+            else -> emptyList()
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private fun nowUtcIso(): String {
+        return java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }.format(java.util.Date())
+    }
 
     private val db = (application as ReaderQApp).database
     private val docDao = db.documentDao()
@@ -302,8 +332,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _currentReviewId.value = officialReview.review_id
                         println("[Readwise Official Sync] 获取到官方 Daily Review 会话 ID: ${officialReview.review_id}")
 
-                        val items = officialReview.review_items ?: officialReview.results
-                        if (!items.isNullOrEmpty()) {
+                        val items = officialReview.highlights.ifEmpty {
+                            officialReview.review_items ?: officialReview.results ?: emptyList()
+                        }
+                        if (items.isNotEmpty()) {
                             val docs = docDao.getAllDocumentsSync()
                             val docsById = docs.associateBy { it.id }
                             val docsByUrl = docs.mapNotNull { d -> 
@@ -321,7 +353,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 val note = hlDetail?.note ?: item.note
                                 val title = hlDetail?.title ?: item.title
                                 val author = hlDetail?.author ?: item.author
-                                val docId = hlDetail?.source_url ?: item.source_url ?: "official_review_$realHlId"
+                                val docId = hlDetail?.source_url ?: item.source_url ?: item.url ?: "official_review_$realHlId"
 
                                 val matchedDoc = docsById[docId] ?: docsByUrl[docId]
                                 val finalTitle = if (!title.isNullOrBlank()) title else (matchedDoc?.title ?: "Readwise Review")
@@ -332,10 +364,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     document_id = matchedDoc?.id ?: docId,
                                     text = text,
                                     note = note,
-                                    color = hlDetail?.color ?: "yellow",
-                                    location = 0,
+                                    color = hlDetail?.color ?: item.color ?: "yellow",
+                                    location = item.location ?: 0,
                                     readwise_highlight_id = realHlId,
-                                    tags_json = "[]",
+                                    tags_json = Json.encodeToString(item.tags.map { it.name }),
+                                    created_at = item.highlighted_at,
                                     document_title = finalTitle,
                                     author = finalAuthor
                                 )
@@ -391,16 +424,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleReviewHighlightFavorite(highlight: HighlightEntity) {
         viewModelScope.launch(Dispatchers.IO) {
-            val existingTags = try {
-                if (highlight.tags_json.isNullOrBlank()) emptyList()
-                else if (highlight.tags_json.startsWith("[")) Json.decodeFromString<List<String>>(highlight.tags_json)
-                else Json.decodeFromString<Map<String, Int>>(highlight.tags_json).keys.toList()
-            } catch (e: Exception) { emptyList() }
+            val existingTags = parseTagsNames(highlight.tags_json)
 
             val mutableTags = existingTags.toMutableList()
-            if (!mutableTags.contains("readerq")) {
-                mutableTags.add("readerq")
-            }
             val isFav = mutableTags.contains("favorite") || mutableTags.contains("收藏")
             if (isFav) {
                 mutableTags.remove("favorite")
@@ -435,17 +461,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cleanTag = newTag.trim().removePrefix("#")
         if (cleanTag.isBlank()) return
         viewModelScope.launch(Dispatchers.IO) {
-            val existingTags = try {
-                if (highlight.tags_json.isNullOrBlank()) emptyList()
-                else if (highlight.tags_json.startsWith("[")) Json.decodeFromString<List<String>>(highlight.tags_json)
-                else Json.decodeFromString<Map<String, Int>>(highlight.tags_json).keys.toList()
-            } catch (e: Exception) { emptyList() }
+            val existingTags = parseTagsNames(highlight.tags_json)
 
             if (!existingTags.contains(cleanTag)) {
-                val mutableTags = (existingTags + cleanTag).toMutableList()
-                if (!mutableTags.contains("readerq")) {
-                    mutableTags.add("readerq")
-                }
+                val mutableTags = (existingTags + cleanTag).distinct()
                 val newTagsJson = Json.encodeToString(mutableTags)
                 val updated = highlight.copy(tags_json = newTagsJson)
                 hlDao.insertHighlight(updated)
@@ -480,7 +499,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (!tokenVal.isNullOrBlank() && !highlight.readwise_highlight_id.isNullOrBlank()) {
                 try {
                     val client = ReadwiseClient(tokenVal)
-                    client.patchHighlight(highlight.readwise_highlight_id, text = cleanText, note = newNote?.trim()?.ifBlank { null })
+                    client.patchHighlight(
+                        highlightId = highlight.readwise_highlight_id,
+                        text = cleanText,
+                        note = newNote?.trim()?.ifBlank { null }
+                    )
                 } catch (e: Exception) {
                     println("Sync updated highlight text & note to Readwise Cloud failed: ${e.message}")
                 }
@@ -742,12 +765,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (filter.tag != null) {
                 filtered = filtered.filter { doc ->
-                    val tagsMap = try {
-                        doc.tags_json?.let { Json.decodeFromString<Map<String, Int>>(it) } ?: emptyMap()
-                    } catch (e: Exception) {
-                        emptyMap()
-                    }
-                    tagsMap.containsKey(filter.tag)
+                    parseTagsNames(doc.tags_json).contains(filter.tag)
                 }
             }
             filtered
@@ -786,32 +804,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val allTags: StateFlow<List<String>> = combine(docDao.getAllDocuments(), hlDao.getAllHighlights()) { docs, hls ->
         val tagsSet = mutableSetOf<String>()
         docs.forEach { doc ->
-            try {
-                doc.tags_json?.let {
-                    if (it.startsWith("{")) {
-                        val tagsMap = Json.decodeFromString<Map<String, Int>>(it)
-                        tagsSet.addAll(tagsMap.keys)
-                    } else if (it.startsWith("[")) {
-                        val tagsList = Json.decodeFromString<List<String>>(it)
-                        tagsSet.addAll(tagsList)
-                    }
-                    Unit
-                }
-            } catch (e: Exception) {}
+            tagsSet.addAll(parseTagsNames(doc.tags_json))
         }
         hls.forEach { hl ->
-            try {
-                hl.tags_json?.let {
-                    if (it.startsWith("[")) {
-                        val tagsList = Json.decodeFromString<List<String>>(it)
-                        tagsSet.addAll(tagsList)
-                    } else if (it.startsWith("{")) {
-                        val tagsMap = Json.decodeFromString<Map<String, Int>>(it)
-                        tagsSet.addAll(tagsMap.keys)
-                    }
-                    Unit
-                }
-            } catch (e: Exception) {}
+            tagsSet.addAll(parseTagsNames(hl.tags_json))
         }
         tagsSet.filter { it.isNotBlank() }.sorted()
     }
@@ -981,7 +977,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (doc.html_content == null) {
                 // 列表查询不含 html_content，先从本地 DB 加载完整数据
                 viewModelScope.launch(Dispatchers.IO) {
-                    val fullDoc = docDao.getDocumentById(doc.id)
+                    val fullDoc = try {
+                        docDao.getDocumentById(doc.id)
+                    } catch (_: Exception) {
+                        null
+                    }
                     if (fullDoc != null && fullDoc.html_content != null) {
                         _selectedDoc.value = fullDoc
                     } else {
@@ -1056,14 +1056,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun archiveDocument(docId: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val doc = docDao.getDocumentById(docId) ?: return@launch
-            val nowStr = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).apply {
-                timeZone = java.util.TimeZone.getTimeZone("UTC")
-            }.format(java.util.Date())
-            val updated = doc.copy(location = "archive", updated_at = nowStr)
-            docDao.insertDocument(updated)
+            val meta = docDao.getDocumentMetaById(docId) ?: return@launch
+            val nowStr = nowUtcIso()
+            docDao.updateDocumentLocation(docId, "archive", nowStr)
             if (_selectedDoc.value?.id == docId) {
-                _selectedDoc.value = updated
+                _selectedDoc.value = (_selectedDoc.value ?: meta).copy(location = "archive", updated_at = nowStr)
             }
             
             val currentToken = _token.value ?: return@launch
@@ -1080,14 +1077,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteDocument(docId: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val doc = docDao.getDocumentById(docId) ?: return@launch
-            val nowStr = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).apply {
-                timeZone = java.util.TimeZone.getTimeZone("UTC")
-            }.format(java.util.Date())
-            val updated = doc.copy(location = "trash", updated_at = nowStr)
-            docDao.insertDocument(updated)
+            val meta = docDao.getDocumentMetaById(docId) ?: return@launch
+            val nowStr = nowUtcIso()
+            docDao.updateDocumentLocation(docId, "trash", nowStr)
             if (_selectedDoc.value?.id == docId) {
-                _selectedDoc.value = updated
+                _selectedDoc.value = (_selectedDoc.value ?: meta).copy(location = "trash", updated_at = nowStr)
             }
             
             val currentToken = _token.value ?: return@launch
@@ -1104,11 +1098,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun moveDocument(docId: String, newLocation: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val doc = docDao.getDocumentById(docId) ?: return@launch
-            val updated = doc.copy(location = newLocation)
-            docDao.insertDocument(updated)
+            val meta = docDao.getDocumentMetaById(docId) ?: return@launch
+            val nowStr = nowUtcIso()
+            docDao.updateDocumentLocation(docId, newLocation, nowStr)
             if (_selectedDoc.value?.id == docId) {
-                _selectedDoc.value = updated
+                _selectedDoc.value = (_selectedDoc.value ?: meta).copy(location = newLocation, updated_at = nowStr)
             }
 
             // 💡 自动后台全局同步向 Readwise 云端 API 推送更新
@@ -1130,14 +1124,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun restoreDocument(docId: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val doc = docDao.getDocumentById(docId) ?: return@launch
-            val nowStr = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).apply {
-                timeZone = java.util.TimeZone.getTimeZone("UTC")
-            }.format(java.util.Date())
-            val updated = doc.copy(location = "new", updated_at = nowStr)
-            docDao.insertDocument(updated)
+            val meta = docDao.getDocumentMetaById(docId) ?: return@launch
+            val nowStr = nowUtcIso()
+            docDao.updateDocumentLocation(docId, "new", nowStr)
             if (_selectedDoc.value?.id == docId) {
-                _selectedDoc.value = updated
+                _selectedDoc.value = (_selectedDoc.value ?: meta).copy(location = "new", updated_at = nowStr)
             }
 
             // 💡 自动后台全局同步向 Readwise 云端 API 更新位置为 "new"
@@ -1434,7 +1425,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (isVideoUrl) {
                     _videoPipelineProgress.value = "⌛ [1/5] 正在保存视频文章到 Readwise..."
                 }
-                val saveTags = if (tags.isNullOrEmpty()) listOf("readerq") else if (tags.contains("readerq")) tags else (tags + "readerq")
+                val saveTags = tags?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()?.takeIf { it.isNotEmpty() }
                 val request = com.readerq.app.api.ReadwiseSaveRequest(
                     url = url,
                     tags = saveTags,
@@ -1460,7 +1451,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val officialReadwiseUrl = rwSaveResult.url ?: "https://read.readwise.io/read/$officialDocId"
 
                 // 检查本地是否已有相同 source_url 的旧条目（避免产生重复卡片）
-                val existingOldId = docDao.findDocumentIdBySourceUrl(url)
+                val existingOldId = if (url.isNotBlank()) docDao.findDocumentIdBySourceUrl(url.trim()) else null
                 if (existingOldId != null && existingOldId != officialDocId) {
                     try {
                         println("[saveDocumentByUrl] 发现同源旧文档 $existingOldId，自动清理以防重复")
@@ -1475,7 +1466,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else null
 
                 // 🎯 步骤 3：以官方权威 ID 立即落盘写入 Android 本地 Room 数据库，保证 ID 100% 官方一致，UI 列表秒刷
-                val nowIso = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).format(java.util.Date())
+                val nowIso = nowUtcIso()
                 val newDocEntity = DocumentEntity(
                     id = officialDocId, // 100% 绑定 Readwise 官方唯一 ID！
                     url = officialReadwiseUrl, // Readwise 官方阅读链接
@@ -1497,15 +1488,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     reading_progress = 0f,
                     html_content = null,
                     tags_json = try {
-                        val tagMap = saveTags.associateWith { mapOf("name" to it) }
-                        kotlinx.serialization.json.Json.encodeToString(tagMap)
+                        if (!saveTags.isNullOrEmpty()) {
+                            kotlinx.serialization.json.Json.encodeToString(saveTags.associateWith { 1 })
+                        } else {
+                            "{}"
+                        }
                     } catch (_: Exception) { null },
                     synced_at = nowIso
                 )
                 try {
-                    docDao.insertDocument(newDocEntity)
+                    docDao.upsertSyncedDocument(newDocEntity)
                 } catch (dbErr: Exception) {
-                    println("[saveDocumentByUrl] insertDocument error: ${dbErr.message}")
+                    println("[saveDocumentByUrl] upsertSyncedDocument error: ${dbErr.message}")
                 }
 
                 docId = officialDocId
@@ -1876,9 +1870,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         blogJob = viewModelScope.launch(Dispatchers.IO) {
             _blogLoading.value = true
             try {
-                // 1. 尝试从本地加载（优先从 DocumentEntity.blog_content 读取已存博客）
-                val currentDoc = docDao.getDocumentById(documentId)
-                val docBlog = currentDoc?.blog_content
+                // 1. 尝试从本地加载（优先从 DocumentEntity.blog_content 读取已存博客，避免 SELECT * 触发大字段溢出）
+                val docBlog = try { docDao.getDocumentBlogContent(documentId) } catch (_: Exception) { null }
                 val settingBlog = settingDao.getSetting("blog_$documentId")
                 val localBlog = if (!docBlog.isNullOrBlank()) docBlog else settingBlog
 
@@ -1913,7 +1906,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 _blogContent.value = remoteBlog
                                 _newerBlogContent.value = null
                                 _hasNewerBlogVersion.value = false
-                                currentDoc?.let { docDao.insertDocument(it.copy(blog_content = remoteBlog)) }
+                                docDao.updateDocumentBlogContent(documentId, remoteBlog)
+                                if (_selectedDoc.value?.id == documentId) {
+                                    _selectedDoc.value = _selectedDoc.value?.copy(blog_content = remoteBlog)
+                                }
                                 settingDao.setSetting(SettingEntity("blog_$documentId", remoteBlog))
                                 println("[loadBlog] AUTO LOADED: local empty, downloaded blog from OSS")
                             } else if (localBlog.trim() != remoteBlog.trim()) {
@@ -1951,7 +1947,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 _blogContent.value = bestBlog
                                 _newerBlogContent.value = null
                                 _hasNewerBlogVersion.value = false
-                                currentDoc?.let { docDao.insertDocument(it.copy(blog_content = bestBlog)) }
+                                docDao.updateDocumentBlogContent(documentId, bestBlog)
+                                if (_selectedDoc.value?.id == documentId) {
+                                    _selectedDoc.value = _selectedDoc.value?.copy(blog_content = bestBlog)
+                                }
                                 settingDao.setSetting(SettingEntity("blog_$documentId", bestBlog))
                             } else {
                                 val serverHasUpdate = serverResp.hasNewerVersion && !serverResp.newerBlogContent.isNullOrBlank()
@@ -1977,8 +1976,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val newBlog = _newerBlogContent.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
             settingDao.setSetting(SettingEntity("blog_$documentId", newBlog))
-            val currentDoc = docDao.getDocumentById(documentId)
-            currentDoc?.let { docDao.insertDocument(it.copy(blog_content = newBlog)) }
+            docDao.updateDocumentBlogContent(documentId, newBlog)
+            if (_selectedDoc.value?.id == documentId) {
+                _selectedDoc.value = _selectedDoc.value?.copy(blog_content = newBlog)
+            }
             _blogContent.value = newBlog
             _hasNewerBlogVersion.value = false
             _newerBlogContent.value = null
@@ -1994,8 +1995,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _blogLoading.value = true
             try {
                 settingDao.setSetting(SettingEntity("blog_$documentId", content))
-                val currentDoc = docDao.getDocumentById(documentId)
-                currentDoc?.let { docDao.insertDocument(it.copy(blog_content = content)) }
+                docDao.updateDocumentBlogContent(documentId, content)
+                if (_selectedDoc.value?.id == documentId) {
+                    _selectedDoc.value = _selectedDoc.value?.copy(blog_content = content)
+                }
                 _blogContent.value = content
 
                 // 同步到 OSS
@@ -2288,7 +2291,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                val doc = docDao.getDocumentById(documentId)
+                val doc = try { docDao.getDocumentById(documentId) } catch (_: Exception) { docDao.getDocumentMetaById(documentId) }
                 val titleToUse = docTitle ?: doc?.title ?: "文章概览"
 
                 // 非视频类通用文章
@@ -2304,7 +2307,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     if (!blogMd.isNullOrBlank()) {
                         settingDao.setSetting(SettingEntity("blog_$documentId", blogMd))
-                        doc?.let { docDao.insertDocument(it.copy(blog_content = blogMd)) }
+                        docDao.updateDocumentBlogContent(documentId, blogMd)
+                        if (_selectedDoc.value?.id == documentId) {
+                            _selectedDoc.value = _selectedDoc.value?.copy(blog_content = blogMd)
+                        }
                         _aiErrorMessage.value = null
                         _blogContent.value = blogMd
                         saveBlog(documentId, blogMd)
@@ -2579,7 +2585,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     rawHtml = item.resolvedHtmlContent
                 }
 
-                val localDoc = docDao.getDocumentById(docId)
+                val localDoc = docDao.getDocumentMetaById(docId)
                 if (localDoc != null) {
                     if (rawHtml.isNullOrBlank() || rawHtml.length < 50) {
                         val targetUrl = localDoc.source_url ?: localDoc.url
@@ -2591,10 +2597,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     if (!rawHtml.isNullOrBlank()) {
-                        val updated = localDoc.copy(html_content = rawHtml)
-                        docDao.insertDocument(updated)
+                        docDao.updateDocumentHtmlContent(docId, rawHtml)
                         if (_selectedDoc.value?.id == docId) {
-                            _selectedDoc.value = updated
+                            _selectedDoc.value = (_selectedDoc.value ?: localDoc).copy(html_content = rawHtml)
                         }
                     }
                 }
@@ -2798,22 +2803,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                     for (item in results) {
                         if (item.category == "highlight") {
-                            val text = item.html_content ?: item.summary ?: item.title
-                            highlightDocs.add(
-                                HighlightEntity(
-                                    id = item.id,
-                                    document_id = item.parent_id ?: "",
-                                    text = text,
-                                    note = item.notes,
-                                    color = "yellow",
-                                    location = 0,
-                                    readwise_highlight_id = item.id,
-                                    tags_json = Json.encodeToString(item.tags.keys.toList()),
-                                    created_at = item.created_at
+                            val text = item.resolvedHtmlContent ?: item.summary ?: item.title
+                            val parentDocId = item.parent_id ?: ""
+                            val trimmedText = text.trim()
+                            val existingHl = hlDao.getHighlightById(item.id)
+                                ?: if (parentDocId.isNotEmpty() && trimmedText.isNotEmpty()) {
+                                    hlDao.findHighlightByDocAndText(parentDocId, trimmedText)
+                                } else {
+                                    null
+                                }
+
+                            if (existingHl != null) {
+                                val existingRemoteId = existingHl.readwise_highlight_id
+                                val keepNumericV2Id = !existingRemoteId.isNullOrBlank() && existingRemoteId.all { it.isDigit() }
+                                val mergedTags = (parseTagsNames(existingHl.tags_json) + item.tags.keys).distinct()
+                                highlightDocs.add(
+                                    existingHl.copy(
+                                        document_id = parentDocId.ifEmpty { existingHl.document_id },
+                                        text = if (trimmedText.isNotEmpty()) text else existingHl.text,
+                                        note = item.notes?.takeIf { it.isNotBlank() } ?: existingHl.note,
+                                        readwise_highlight_id = if (keepNumericV2Id) existingRemoteId else item.id,
+                                        tags_json = Json.encodeToString(mergedTags),
+                                        created_at = item.created_at ?: existingHl.created_at
+                                    )
                                 )
-                            )
+                            } else {
+                                highlightDocs.add(
+                                    HighlightEntity(
+                                        id = item.id,
+                                        document_id = parentDocId,
+                                        text = text,
+                                        note = item.notes,
+                                        color = "yellow",
+                                        location = 0,
+                                        readwise_highlight_id = item.id,
+                                        tags_json = Json.encodeToString(item.tags.keys.toList()),
+                                        created_at = item.created_at
+                                    )
+                                )
+                            }
                         } else {
-                            val targetLocation = item.location ?: "new"
+                            val targetLocation = item.location.ifBlank { "new" }
                             regularDocs.add(
                                 DocumentEntity(
                                     id = item.id,
@@ -2834,7 +2864,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     notes = item.notes,
                                     image_url = item.image_url,
                                     reading_progress = item.reading_progress,
-                                    html_content = null,
+                                    html_content = item.resolvedHtmlContent,
                                     tags_json = Json.encodeToString(item.tags.mapValues { 1 }),
                                     synced_at = System.currentTimeMillis().toString()
                                 )
@@ -2843,7 +2873,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     if (regularDocs.isNotEmpty()) {
-                        docDao.insertAll(regularDocs)
+                        docDao.upsertSyncedDocuments(regularDocs)
                     }
                     if (highlightDocs.isNotEmpty()) {
                         hlDao.insertAll(highlightDocs)
@@ -2869,28 +2899,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     onBatch = { batchBooks ->
                         val highlightsToInsert = mutableListOf<HighlightEntity>()
                         for (book in batchBooks) {
-                            var documentId = docDao.findDocumentIdBySourceUrl(book.source_url ?: "")
-                            if (documentId == null) {
+                            val cleanSourceUrl = book.source_url?.trim()
+                            var documentId = if (!cleanSourceUrl.isNullOrBlank()) {
+                                docDao.findDocumentIdBySourceUrl(cleanSourceUrl)
+                            } else {
+                                null
+                            }
+                            if (documentId == null && book.title.isNotBlank()) {
                                 documentId = docDao.findDocumentIdByTitle(book.title)
                             }
                             val targetDocId = documentId ?: "rw_book_${book.user_book_id}"
+                            val existingDocHighlights = hlDao.getHighlightsForDocumentSync(targetDocId).toMutableList()
 
                             for (h in book.highlights) {
-                                highlightsToInsert.add(
+                                val v2Id = h.id.toString()
+                                val trimmedText = h.text.trim()
+                                val existing = hlDao.getHighlightById(v2Id)
+                                    ?: existingDocHighlights.firstOrNull { candidate ->
+                                        candidate.id == v2Id ||
+                                            candidate.readwise_highlight_id == v2Id ||
+                                            (trimmedText.isNotEmpty() && candidate.text.trim() == trimmedText)
+                                    }
+
+                                val v2TagNames = h.tags.map { it.name.trim() }.filter { it.isNotEmpty() }
+                                val resolvedEntity = if (existing != null) {
+                                    val isTempLocal = existing.id.startsWith("local_")
+                                    if (isTempLocal) {
+                                        hlDao.deleteHighlight(existing.id)
+                                        existingDocHighlights.removeAll { it.id == existing.id }
+                                    }
+                                    val mergedTags = (parseTagsNames(existing.tags_json) + v2TagNames).distinct()
+                                    val finalId = if (isTempLocal) v2Id else existing.id
                                     HighlightEntity(
-                                        id = h.id.toString(),
+                                        id = finalId,
+                                        document_id = targetDocId,
+                                        text = h.text,
+                                        note = h.note?.takeIf { it.isNotBlank() } ?: existing.note,
+                                        color = h.color?.takeIf { it.isNotBlank() } ?: existing.color ?: "yellow",
+                                        location = if ((h.location ?: 0) > 0) h.location!! else existing.location,
+                                        readwise_highlight_id = v2Id,
+                                        tags_json = Json.encodeToString(mergedTags),
+                                        created_at = h.highlighted_at ?: h.created_at ?: existing.created_at,
+                                        document_title = book.title,
+                                        author = book.author ?: existing.author
+                                    )
+                                } else {
+                                    HighlightEntity(
+                                        id = v2Id,
                                         document_id = targetDocId,
                                         text = h.text,
                                         note = h.note,
                                         color = h.color ?: "yellow",
                                         location = h.location ?: 0,
-                                        readwise_highlight_id = h.id.toString(),
-                                        tags_json = Json.encodeToString(h.tags.map { it.name }),
+                                        readwise_highlight_id = v2Id,
+                                        tags_json = Json.encodeToString(v2TagNames),
                                         created_at = h.highlighted_at ?: h.created_at,
                                         document_title = book.title,
                                         author = book.author
                                     )
-                                )
+                                }
+
+                                existingDocHighlights.removeAll { it.id == resolvedEntity.id }
+                                existingDocHighlights.add(resolvedEntity)
+                                highlightsToInsert.removeAll { it.id == resolvedEntity.id }
+                                highlightsToInsert.add(resolvedEntity)
                             }
                         }
                         if (highlightsToInsert.isNotEmpty()) {
@@ -3004,13 +3076,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val bestDoc = docs.maxByOrNull { doc ->
                     var score = 0
                     if (!doc.image_url.isNullOrBlank()) score += 20
-                    val tagCount = try {
-                        if (doc.tags_json?.startsWith("{") == true) {
-                            Json.decodeFromString<Map<String, Int>>(doc.tags_json).size
-                        } else if (doc.tags_json?.startsWith("[") == true) {
-                            Json.decodeFromString<List<String>>(doc.tags_json).size
-                        } else 0
-                    } catch (_: Exception) { 0 }
+                    val tagCount = parseTagsNames(doc.tags_json).size
                     score += tagCount * 10
                     score
                 } ?: docs.first()
@@ -3231,7 +3297,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val localId = "local_" + System.currentTimeMillis()
             val nowIso = java.time.Instant.now().toString()
             val effectiveBlogMode = isBlogMode || doc.category == "video"
-            val defaultTags = if (effectiveBlogMode) listOf("readerq", "blog") else listOf("readerq")
+            val defaultTags = if (effectiveBlogMode) listOf("blog") else emptyList()
             var localHl = HighlightEntity(
                 id = localId,
                 document_id = doc.id,
@@ -3316,16 +3382,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 if (response.isNotEmpty() && response[0].modified_highlights.isNotEmpty()) {
                     val remoteId = response[0].modified_highlights[0].toString()
-                    // Update with remote ID & auto tag readerq
                     hlDao.deleteHighlight(localId)
                     hlDao.insertHighlight(localHl.copy(id = remoteId, readwise_highlight_id = remoteId))
-
-                    // 自动同步为该高亮添加固定来源标签 readerq 到 Readwise 云端
-                    try {
-                        client.addHighlightTag(remoteId, "readerq")
-                    } catch (tagErr: Exception) {
-                        println("[addHighlight] 同步 readerq 标签至 Readwise 接口异常: ${tagErr.message}")
-                    }
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -3339,25 +3397,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val local = hlDao.getHighlightById(hlId) ?: return@launch
 
-            // 确保必定包含 readerq 标签
-            val finalTags = if (tags.contains("readerq")) tags else (tags + "readerq")
+            val finalTags = tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
             val updated = local.copy(note = note, tags_json = Json.encodeToString(finalTags))
             hlDao.insertHighlight(updated)
 
             // 自动将高亮的 tags 合并到文档的 tags 中（去重）
             // 与 Web/macOS 客户端行为一致
-            if (tags.isNotEmpty()) {
-                val doc = _selectedDoc.value ?: docDao.getDocumentById(local.document_id)
+            if (finalTags.isNotEmpty()) {
+                val doc = _selectedDoc.value?.takeIf { it.id == local.document_id }
+                    ?: docDao.getDocumentMetaById(local.document_id)
                 if (doc != null) {
-                    val currentDocTags = try {
-                        doc.tags_json?.let {
-                            Json.decodeFromString<Map<String, Int>>(it).keys.toMutableSet()
-                        } ?: mutableSetOf()
-                    } catch (e: Exception) {
-                        mutableSetOf()
-                    }
+                    val currentDocTags = parseTagsNames(doc.tags_json).toMutableSet()
                     var hasNewTag = false
-                    for (tag in tags) {
+                    for (tag in finalTags) {
                         if (tag !in currentDocTags) {
                             currentDocTags.add(tag)
                             hasNewTag = true
@@ -3365,9 +3417,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     if (hasNewTag) {
                         val mergedTagsJson = Json.encodeToString(currentDocTags.associateWith { 1 })
-                        val updatedDoc = doc.copy(tags_json = mergedTagsJson)
-                        docDao.insertDocument(updatedDoc)
-                        _selectedDoc.value = updatedDoc
+                        docDao.updateDocumentTags(doc.id, mergedTagsJson)
+                        if (_selectedDoc.value?.id == doc.id) {
+                            _selectedDoc.value = _selectedDoc.value?.copy(tags_json = mergedTagsJson)
+                        }
 
                         // 同步文档 tags 到远端
                         if (currentToken != "offline") {
@@ -3391,8 +3444,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val client = ReadwiseClient(currentToken)
                 val remoteId = local.readwise_highlight_id
                 if (remoteId != null) {
-                    client.patchHighlight(remoteId, note)
-                    for (tag in tags) {
+                    client.patchHighlight(highlightId = remoteId, note = note)
+                    for (tag in finalTags) {
                         try {
                             client.addHighlightTag(remoteId, tag)
                         } catch (tagErr: Exception) {
@@ -3434,7 +3487,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (local.readwise_highlight_id != null) {
                     client.deleteHighlight(local.readwise_highlight_id)
                 } else {
-                    val doc = docDao.getDocumentById(local.document_id)
+                    val doc = docDao.getDocumentMetaById(local.document_id)
                     val url = doc?.source_url ?: doc?.url
                     if (url != null) {
                         client.findAndDeleteHighlight(local.text, url)
@@ -3452,10 +3505,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val currentToken = _token.value ?: return
 
         viewModelScope.launch(Dispatchers.IO) {
-            val finalTags = if (tags.contains("readerq")) tags else (tags + "readerq")
-            val updated = doc.copy(notes = notes, tags_json = Json.encodeToString(finalTags.associateWith { 1 }))
-            docDao.insertDocument(updated)
-            _selectedDoc.value = updated
+            val finalTags = tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            val tagsJson = Json.encodeToString(finalTags.associateWith { 1 })
+            val nowStr = nowUtcIso()
+            docDao.updateDocumentMetadataFields(doc.id, notes, tagsJson, nowStr)
+            if (_selectedDoc.value?.id == doc.id) {
+                _selectedDoc.value = (_selectedDoc.value ?: doc).copy(notes = notes, tags_json = tagsJson, updated_at = nowStr)
+            }
 
             if (currentToken == "offline") return@launch
 
@@ -3474,7 +3530,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun appendNoteToDocument(docId: String, contentToAppend: String, onSuccess: () -> Unit, onError: (String) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val doc = docDao.getDocumentById(docId) ?: return@launch
+                val doc = docDao.getDocumentMetaById(docId) ?: return@launch
                 val existingNote = doc.notes ?: ""
                 val newNote = if (existingNote.isBlank()) {
                     contentToAppend
@@ -3483,16 +3539,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 
                 val currentToken = _token.value ?: "offline"
-                val existingTags = doc.tags_json?.let {
-                    try {
-                        kotlinx.serialization.json.Json.decodeFromString<Map<String, Int>>(it).keys.toList()
-                    } catch (e: Exception) { emptyList() }
-                } ?: emptyList()
+                val existingTags = parseTagsNames(doc.tags_json)
+                val nowStr = nowUtcIso()
 
-                val updated = doc.copy(notes = newNote)
-                docDao.insertDocument(updated)
+                docDao.updateDocumentNotes(docId, newNote, nowStr)
                 if (_selectedDoc.value?.id == docId) {
-                    _selectedDoc.value = updated
+                    _selectedDoc.value = (_selectedDoc.value ?: doc).copy(notes = newNote, updated_at = nowStr)
                 }
 
                 if (currentToken != "offline") {
@@ -3519,9 +3571,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateReadingProgress(docId: String, progress: Float) {
         val currentToken = _token.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            // 只取最大值（不因回滚降低进度）
-            val existingDoc = docDao.getDocumentById(docId)
-            val maxProgress = maxOf(progress, existingDoc?.reading_progress ?: 0f)
+            // 只取最大值（不因回滚降低进度），且仅查询轻量 reading_progress 列
+            val existingProgress = docDao.getReadingProgressById(docId) ?: 0f
+            val maxProgress = maxOf(progress, existingProgress)
             docDao.updateReadingProgress(docId, maxProgress)
 
             // 更新内存中的 selectedDoc

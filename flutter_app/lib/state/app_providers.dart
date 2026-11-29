@@ -1,0 +1,671 @@
+import 'dart:async';
+import 'dart:io';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:readerq_ffi/readerq_ffi.dart';
+import '../models/reader_models.dart';
+import '../services/tts_audiobook_service.dart';
+import '../theme/reader_theme.dart';
+
+class WorkspaceFilter {
+  final String navTab; // home | library | zen | review | highlights | settings
+  final String location; // all | new | later | archive | feed | trash
+  final String? category; // null | article | video | book | rss | pdf
+  final String? tag;
+  final String search;
+  final bool prioritizeInbox;
+
+  const WorkspaceFilter({
+    this.navTab = 'home',
+    this.location = 'all',
+    this.category,
+    this.tag,
+    this.search = '',
+    this.prioritizeInbox = true,
+  });
+
+  WorkspaceFilter copyWith({
+    String? navTab,
+    String? location,
+    Object? category = _sentinel,
+    Object? tag = _sentinel,
+    String? search,
+    bool? prioritizeInbox,
+  }) {
+    return WorkspaceFilter(
+      navTab: navTab ?? this.navTab,
+      location: location ?? this.location,
+      category:
+          identical(category, _sentinel) ? this.category : category as String?,
+      tag: identical(tag, _sentinel) ? this.tag : tag as String?,
+      search: search ?? this.search,
+      prioritizeInbox: prioritizeInbox ?? this.prioritizeInbox,
+    );
+  }
+}
+
+const Object _sentinel = Object();
+
+class SyncProgressState {
+  final bool isSyncing;
+  final String phase;
+  final int fetched;
+  final int total;
+  final String? error;
+  final String? lastResultSummary;
+  final void Function()? cancelFn;
+
+  const SyncProgressState({
+    this.isSyncing = false,
+    this.phase = 'idle',
+    this.fetched = 0,
+    this.total = 0,
+    this.error,
+    this.lastResultSummary,
+    this.cancelFn,
+  });
+
+  SyncProgressState copyWith({
+    bool? isSyncing,
+    String? phase,
+    int? fetched,
+    int? total,
+    String? error,
+    String? lastResultSummary,
+    void Function()? cancelFn,
+  }) {
+    return SyncProgressState(
+      isSyncing: isSyncing ?? this.isSyncing,
+      phase: phase ?? this.phase,
+      fetched: fetched ?? this.fetched,
+      total: total ?? this.total,
+      error: error,
+      lastResultSummary: lastResultSummary ?? this.lastResultSummary,
+      cancelFn: cancelFn ?? this.cancelFn,
+    );
+  }
+}
+
+/// Bootstrap Rust SQLite WAL + FTS5 Core Engine, auto-detecting legacy DB for seamless first-run migration if empty.
+final coreBootstrapProvider = FutureProvider<Map<String, dynamic>>((ref) async {
+  final supportDir = await getApplicationSupportDirectory();
+  final dbFile = File(p.join(supportDir.path, 'readerq_v2.db'));
+  final initInfo = await ReaderQCoreBridge.instance.init(dbFile.path);
+
+  final statsJson = initInfo['stats'] as Map<String, dynamic>? ?? const {};
+  final currentDocs = (statsJson['total_documents'] as num?)?.toInt() ?? 0;
+
+  // Auto-detect legacy ReaderQ database if v2 DB is empty on first launch!
+  if (currentDocs == 0 && !kIsWeb) {
+    final candidateLegacyPaths = <String>[
+      // Android in-place upgrade path (legacy Room database)
+      p.join(supportDir.parent.path, 'databases', 'readerq_database'),
+      // macOS Electron userData path
+      p.join(supportDir.parent.path, 'ReaderQ', 'data', 'readerq.db'),
+      // Developer workspace path
+      '/Users/niuzhidao/Documents/Program/readerq/data/readerq.db',
+    ];
+    for (final legacyPath in candidateLegacyPaths) {
+      if (File(legacyPath).existsSync()) {
+        try {
+          await ReaderQCoreBridge.instance.call('migrate_legacy_db', {
+            'path': legacyPath,
+          });
+          break;
+        } catch (_) {}
+      }
+    }
+  }
+  return initInfo;
+});
+
+final ttsControllerProvider = Provider<TtsAudiobookController>((ref) {
+  final ctrl = TtsAudiobookController();
+  ref.onDispose(ctrl.dispose);
+  return ctrl;
+});
+
+/// Application Settings & Theme State
+class SettingsNotifier extends StateNotifier<AppSettings> {
+  SettingsNotifier() : super(const AppSettings());
+
+  Future<void> reload() async {
+    if (!ReaderQCoreBridge.instance.isInitialized) return;
+    final raw = await ReaderQCoreBridge.instance.call('get_settings')
+        as Map<String, dynamic>;
+    state = AppSettings.fromJson(raw);
+  }
+
+  Future<void> updateMap(Map<String, String> updates) async {
+    final raw = await ReaderQCoreBridge.instance.call('save_settings', updates)
+        as Map<String, dynamic>;
+    state = AppSettings.fromJson(raw);
+  }
+
+  Future<void> cycleTheme() async {
+    const order = ['light', 'dark', 'sepia', 'zen'];
+    final next = order[(order.indexOf(state.theme) + 1) % order.length];
+    await updateMap({'theme': next});
+  }
+
+  Future<void> setTheme(String themeId) => updateMap({'theme': themeId});
+
+  Future<void> toggleDocListMode() async {
+    final next = state.docListMode == 'full' ? 'slim' : 'full';
+    await updateMap({'doc_list_mode': next});
+  }
+}
+
+final settingsProvider =
+    StateNotifierProvider<SettingsNotifier, AppSettings>((ref) {
+  final notifier = SettingsNotifier();
+  ref.watch(coreBootstrapProvider).whenData((_) => notifier.reload());
+  return notifier;
+});
+
+final paletteProvider = Provider<ReaderPalette>((ref) {
+  final themeId = ref.watch(settingsProvider.select((s) => s.theme));
+  return ReaderPalette.of(themeId);
+});
+
+final workspaceFilterProvider =
+    StateProvider<WorkspaceFilter>((ref) => const WorkspaceFilter());
+
+final leftSidebarCollapsedProvider = StateProvider<bool>((ref) => false);
+
+/// `'info'` | `'notebook'` | `'ai'` | `null`
+final rightInspectorTabProvider = StateProvider<String?>((ref) => null);
+
+final libraryRefreshTickProvider = StateProvider<int>((ref) => 0);
+
+final libraryStatsProvider = FutureProvider<LibraryStats>((ref) async {
+  await ref.watch(coreBootstrapProvider.future);
+  ref.watch(libraryRefreshTickProvider);
+  final raw = await ReaderQCoreBridge.instance.call('get_library_stats')
+      as Map<String, dynamic>;
+  return LibraryStats.fromJson(raw);
+});
+
+final tagStatsProvider = FutureProvider<List<TagStat>>((ref) async {
+  await ref.watch(coreBootstrapProvider.future);
+  ref.watch(libraryRefreshTickProvider);
+  final list = await ReaderQCoreBridge.instance.call('get_tag_stats')
+      as List<dynamic>;
+  return list
+      .map((e) => TagStat.fromJson(e as Map<String, dynamic>))
+      .toList();
+});
+
+/// 100k+ Virtualized Document List Controller (keyset/offset paginated in 80-row chunks via Rust SQLite index)
+class DocumentListState {
+  final List<DocumentMeta> items;
+  final bool isLoading;
+  final bool isLoadingMore;
+  final bool hasMore;
+  final String? error;
+
+  const DocumentListState({
+    this.items = const [],
+    this.isLoading = false,
+    this.isLoadingMore = false,
+    this.hasMore = true,
+    this.error,
+  });
+
+  DocumentListState copyWith({
+    List<DocumentMeta>? items,
+    bool? isLoading,
+    bool? isLoadingMore,
+    bool? hasMore,
+    String? error,
+  }) {
+    return DocumentListState(
+      items: items ?? this.items,
+      isLoading: isLoading ?? this.isLoading,
+      isLoadingMore: isLoadingMore ?? this.isLoadingMore,
+      hasMore: hasMore ?? this.hasMore,
+      error: error,
+    );
+  }
+}
+
+class DocumentListNotifier extends StateNotifier<DocumentListState> {
+  final Ref _ref;
+  int _queryGeneration = 0;
+  static const int _pageSize = 80;
+
+  DocumentListNotifier(this._ref)
+      : super(const DocumentListState(isLoading: true));
+
+  Future<void> refresh() async {
+    if (!ReaderQCoreBridge.instance.isInitialized) return;
+    final gen = ++_queryGeneration;
+    final f = _ref.read(workspaceFilterProvider);
+    state = state.copyWith(isLoading: true, error: null);
+    try {
+      final raw = await ReaderQCoreBridge.instance.call('query_documents', {
+        'location': f.location,
+        'category': f.category,
+        'tag': f.tag,
+        'search': f.search,
+        'prioritize_inbox': f.prioritizeInbox,
+        'limit': _pageSize,
+        'offset': 0,
+      }) as List<dynamic>;
+      if (gen != _queryGeneration) return;
+      final docs = raw
+          .map((e) => DocumentMeta.fromJson(e as Map<String, dynamic>))
+          .toList();
+      state = DocumentListState(
+        items: docs,
+        isLoading: false,
+        hasMore: docs.length >= _pageSize,
+      );
+    } catch (e) {
+      if (gen != _queryGeneration) return;
+      state = state.copyWith(isLoading: false, error: e.toString());
+    }
+  }
+
+  Future<void> loadMore() async {
+    if (state.isLoading || state.isLoadingMore || !state.hasMore) return;
+    final gen = _queryGeneration;
+    final f = _ref.read(workspaceFilterProvider);
+    state = state.copyWith(isLoadingMore: true);
+    try {
+      final raw = await ReaderQCoreBridge.instance.call('query_documents', {
+        'location': f.location,
+        'category': f.category,
+        'tag': f.tag,
+        'search': f.search,
+        'prioritize_inbox': f.prioritizeInbox,
+        'limit': _pageSize,
+        'offset': state.items.length,
+      }) as List<dynamic>;
+      if (gen != _queryGeneration) return;
+      final more = raw
+          .map((e) => DocumentMeta.fromJson(e as Map<String, dynamic>))
+          .toList();
+      final existingIds = state.items.map((d) => d.id).toSet();
+      final deduped = more.where((d) => !existingIds.contains(d.id)).toList();
+      state = state.copyWith(
+        items: [...state.items, ...deduped],
+        isLoadingMore: false,
+        hasMore: more.length >= _pageSize,
+      );
+    } catch (e) {
+      if (gen != _queryGeneration) return;
+      state = state.copyWith(isLoadingMore: false, error: e.toString());
+    }
+  }
+
+  Future<void> moveDocumentsOptimistic(
+      List<String> ids, String targetLocation) async {
+    final idSet = ids.toSet();
+    final filterLoc = _ref.read(workspaceFilterProvider).location;
+    if (filterLoc != 'all' && filterLoc != targetLocation) {
+      state = state.copyWith(
+        items: state.items.where((d) => !idSet.contains(d.id)).toList(),
+      );
+    } else {
+      state = state.copyWith(
+        items: state.items
+            .map((d) =>
+                idSet.contains(d.id) ? d.copyWith(location: targetLocation) : d)
+            .toList(),
+      );
+    }
+    await ReaderQCoreBridge.instance.call('move_documents', {
+      'ids': ids,
+      'location': targetLocation,
+    });
+    _ref.read(libraryRefreshTickProvider.notifier).state++;
+  }
+
+  Future<int> emptyAllTrash() async {
+    final deleted =
+        await ReaderQCoreBridge.instance.call('empty_trash') as int? ?? 0;
+    await refresh();
+    _ref.read(libraryRefreshTickProvider.notifier).state++;
+    return deleted;
+  }
+
+  void updateLocalProgress(String docId, double progress) {
+    state = state.copyWith(
+      items: state.items
+          .map((d) => d.id == docId && progress > d.readingProgress
+              ? d.copyWith(readingProgress: progress)
+              : d)
+          .toList(),
+    );
+  }
+}
+
+final documentListProvider =
+    StateNotifierProvider<DocumentListNotifier, DocumentListState>((ref) {
+  final notifier = DocumentListNotifier(ref);
+  ref.watch(coreBootstrapProvider).whenData((_) => notifier.refresh());
+  ref.listen<WorkspaceFilter>(workspaceFilterProvider, (prev, next) {
+    if (prev?.location != next.location ||
+        prev?.category != next.category ||
+        prev?.tag != next.tag ||
+        prev?.search != next.search ||
+        prev?.prioritizeInbox != next.prioritizeInbox) {
+      notifier.refresh();
+    }
+  });
+  ref.listen<int>(libraryRefreshTickProvider, (_, __) => notifier.refresh());
+  return notifier;
+});
+
+/// Currently Open Document & Streaming AI Blog State (with automatic cancellation on switch!)
+class ActiveDocumentState {
+  final String? selectedId;
+  final DocumentFull? doc;
+  final bool isLoadingBody;
+  final bool isGeneratingBlog;
+  final String? streamingBlogMarkdown;
+  final String? error;
+  final int? pendingJumpHighlightCharOffset;
+
+  const ActiveDocumentState({
+    this.selectedId,
+    this.doc,
+    this.isLoadingBody = false,
+    this.isGeneratingBlog = false,
+    this.streamingBlogMarkdown,
+    this.error,
+    this.pendingJumpHighlightCharOffset,
+  });
+
+  ActiveDocumentState copyWith({
+    Object? selectedId = _sentinel,
+    Object? doc = _sentinel,
+    bool? isLoadingBody,
+    bool? isGeneratingBlog,
+    Object? streamingBlogMarkdown = _sentinel,
+    Object? error = _sentinel,
+    Object? pendingJumpHighlightCharOffset = _sentinel,
+  }) {
+    return ActiveDocumentState(
+      selectedId: identical(selectedId, _sentinel)
+          ? this.selectedId
+          : selectedId as String?,
+      doc: identical(doc, _sentinel) ? this.doc : doc as DocumentFull?,
+      isLoadingBody: isLoadingBody ?? this.isLoadingBody,
+      isGeneratingBlog: isGeneratingBlog ?? this.isGeneratingBlog,
+      streamingBlogMarkdown: identical(streamingBlogMarkdown, _sentinel)
+          ? this.streamingBlogMarkdown
+          : streamingBlogMarkdown as String?,
+      error: identical(error, _sentinel) ? this.error : error as String?,
+      pendingJumpHighlightCharOffset:
+          identical(pendingJumpHighlightCharOffset, _sentinel)
+              ? this.pendingJumpHighlightCharOffset
+              : pendingJumpHighlightCharOffset as int?,
+    );
+  }
+}
+
+class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
+  final Ref _ref;
+  void Function()? _cancelBlogStream;
+  StreamSubscription<Map<String, dynamic>>? _blogSub;
+
+  ActiveDocumentNotifier(this._ref) : super(const ActiveDocumentState());
+
+  void _abortActiveStreams() {
+    _cancelBlogStream?.call();
+    _cancelBlogStream = null;
+    _blogSub?.cancel();
+    _blogSub = null;
+  }
+
+  Future<void> selectDocument(String? docId, {int? jumpToOffset}) async {
+    _abortActiveStreams();
+    if (docId == null || docId.isEmpty) {
+      state = const ActiveDocumentState();
+      return;
+    }
+
+    state = ActiveDocumentState(
+      selectedId: docId,
+      isLoadingBody: true,
+      pendingJumpHighlightCharOffset: jumpToOffset,
+    );
+
+    try {
+      // 1. Instant 0ms local SQLite read first!
+      final localRaw = await ReaderQCoreBridge.instance
+          .call('get_document_full', {'id': docId}) as Map<String, dynamic>?;
+      if (state.selectedId != docId) return;
+
+      if (localRaw != null) {
+        final full = DocumentFull.fromJson(localRaw);
+        final needsNetworkBody =
+            !full.meta.hasBody && !docId.startsWith('rw_book_');
+        state = state.copyWith(
+          doc: full,
+          isLoadingBody: needsNetworkBody,
+        );
+        if (!needsNetworkBody) return;
+      }
+
+      // 2. Fetch body + OSS cloud assets asynchronously only if missing locally
+      final task = ReaderQCoreBridge.instance
+          .invokeStream('fetch_document_body', {'id': docId});
+      final fetchedRaw = await task.result as Map<String, dynamic>?;
+      if (state.selectedId != docId) return;
+      if (fetchedRaw != null) {
+        state = state.copyWith(
+          doc: DocumentFull.fromJson(fetchedRaw),
+          isLoadingBody: false,
+        );
+      } else {
+        state = state.copyWith(isLoadingBody: false);
+      }
+    } catch (e) {
+      if (state.selectedId != docId) return;
+      state = state.copyWith(isLoadingBody: false, error: e.toString());
+    }
+  }
+
+  /// On-demand ONLY AI blog generation (never auto-fires silently on open!).
+  Future<void> generateAiBlog({bool force = false}) async {
+    final current = state.doc;
+    if (current == null || state.isGeneratingBlog) return;
+    if (!force &&
+        current.blogMarkdown != null &&
+        current.blogMarkdown!.trim().isNotEmpty) {
+      return;
+    }
+
+    _abortActiveStreams();
+    final targetId = current.meta.id;
+    state = state.copyWith(
+      isGeneratingBlog: true,
+      streamingBlogMarkdown: '',
+      error: null,
+    );
+
+    final streamTask =
+        ReaderQCoreBridge.instance.invokeStream('stream_ai_blog', {
+      'id': targetId,
+    });
+    _cancelBlogStream = streamTask.cancel;
+
+    _blogSub = streamTask.events.listen((evt) {
+      if (state.selectedId != targetId) return;
+      if (evt['event'] == 'chunk' && evt['doc_id'] == targetId) {
+        state = state.copyWith(
+          streamingBlogMarkdown: (evt['markdown'] ?? '').toString(),
+        );
+      }
+    });
+
+    try {
+      final finalRaw = await streamTask.result as Map<String, dynamic>?;
+      if (state.selectedId != targetId) return;
+      if (finalRaw != null) {
+        state = state.copyWith(
+          doc: DocumentFull.fromJson(finalRaw),
+          isGeneratingBlog: false,
+          streamingBlogMarkdown: null,
+        );
+        _ref.read(libraryRefreshTickProvider.notifier).state++;
+      } else {
+        state = state.copyWith(isGeneratingBlog: false);
+      }
+    } catch (e) {
+      if (state.selectedId != targetId) return;
+      state = state.copyWith(
+        isGeneratingBlog: false,
+        streamingBlogMarkdown: null,
+        error: e.toString(),
+      );
+    }
+  }
+
+  Future<void> createHighlight({
+    required String text,
+    String note = '',
+    String color = 'yellow',
+    int? locationStart,
+    int? locationEnd,
+    List<String> tags = const [],
+  }) async {
+    final d = state.doc;
+    if (d == null) return;
+    final listRaw =
+        await ReaderQCoreBridge.instance.call('create_highlight', {
+      'document_id': d.meta.id,
+      'text': text,
+      'note': note,
+      'color': color,
+      'location_start': locationStart,
+      'location_end': locationEnd,
+      'tags': tags,
+    }) as List<dynamic>;
+    final updatedHls = listRaw
+        .map((e) => HighlightItem.fromJson(e as Map<String, dynamic>))
+        .toList();
+    state = state.copyWith(
+      doc: d.copyWith(
+        highlights: updatedHls,
+        meta: d.meta.copyWith(highlightsCount: updatedHls.length),
+      ),
+    );
+    _ref.read(libraryRefreshTickProvider.notifier).state++;
+  }
+
+  Future<void> updateHighlight({
+    required String highlightId,
+    required String note,
+    required String color,
+    required List<String> tags,
+  }) async {
+    final d = state.doc;
+    if (d == null) return;
+    final listRaw =
+        await ReaderQCoreBridge.instance.call('update_highlight', {
+      'id': highlightId,
+      'note': note,
+      'color': color,
+      'tags': tags,
+    }) as List<dynamic>;
+    final updatedHls = listRaw
+        .map((e) => HighlightItem.fromJson(e as Map<String, dynamic>))
+        .toList();
+    state = state.copyWith(doc: d.copyWith(highlights: updatedHls));
+  }
+
+  Future<void> deleteHighlight(String highlightId) async {
+    final d = state.doc;
+    if (d == null) return;
+    final listRaw = await ReaderQCoreBridge.instance
+        .call('delete_highlight', {'id': highlightId}) as List<dynamic>;
+    final updatedHls = listRaw
+        .map((e) => HighlightItem.fromJson(e as Map<String, dynamic>))
+        .toList();
+    state = state.copyWith(
+      doc: d.copyWith(
+        highlights: updatedHls,
+        meta: d.meta.copyWith(highlightsCount: updatedHls.length),
+      ),
+    );
+    _ref.read(libraryRefreshTickProvider.notifier).state++;
+  }
+
+  void clearJumpOffset() {
+    if (state.pendingJumpHighlightCharOffset != null) {
+      state = state.copyWith(pendingJumpHighlightCharOffset: null);
+    }
+  }
+}
+
+final activeDocumentProvider =
+    StateNotifierProvider<ActiveDocumentNotifier, ActiveDocumentState>(
+        (ref) => ActiveDocumentNotifier(ref));
+
+/// Background Readwise 100k+ Checkpointed Sync Controller
+class SyncController extends StateNotifier<SyncProgressState> {
+  final Ref _ref;
+  StreamSubscription<Map<String, dynamic>>? _sub;
+
+  SyncController(this._ref) : super(const SyncProgressState());
+
+  Future<void> startSync({bool full = false}) async {
+    if (state.isSyncing) return;
+    final isDesktop =
+        !kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
+    final task = ReaderQCoreBridge.instance.invokeStream('sync_readwise', {
+      'full': full,
+      'is_desktop': isDesktop,
+    });
+
+    state = SyncProgressState(
+      isSyncing: true,
+      phase: 'starting',
+      cancelFn: task.cancel,
+    );
+
+    _sub?.cancel();
+    _sub = task.events.listen((evt) {
+      final d = evt['data'] as Map<String, dynamic>? ?? const {};
+      state = state.copyWith(
+        isSyncing: true,
+        phase: (d['phase'] ?? 'syncing').toString(),
+        fetched: (d['fetched'] as num?)?.toInt() ?? 0,
+        total: (d['total'] as num?)?.toInt() ?? 0,
+      );
+    });
+
+    try {
+      final res = await task.result as Map<String, dynamic>? ?? const {};
+      final docsN = res['documents_synced'] ?? 0;
+      final hlsN = res['highlights_synced'] ?? 0;
+      state = SyncProgressState(
+        isSyncing: false,
+        phase: 'done',
+        lastResultSummary: '已同步 $docsN 篇文档 / $hlsN 条高亮',
+      );
+      _ref.read(libraryRefreshTickProvider.notifier).state++;
+    } catch (e) {
+      state = SyncProgressState(
+        isSyncing: false,
+        phase: 'error',
+        error: e.toString(),
+      );
+      _ref.read(libraryRefreshTickProvider.notifier).state++;
+    }
+  }
+
+  void cancelSync() {
+    state.cancelFn?.call();
+  }
+}
+
+final syncControllerProvider =
+    StateNotifierProvider<SyncController, SyncProgressState>(
+        (ref) => SyncController(ref));

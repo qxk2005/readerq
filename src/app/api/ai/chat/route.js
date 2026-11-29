@@ -15,20 +15,34 @@ export async function POST(request) {
     }
 
     const generator = chatStream(messages, documentContext);
+    const iterator = generator[Symbol.asyncIterator]();
+
+    // 预拉取首个文本块，若 API Key 未配置或请求失败则直接返回 HTTP 500 JSON
+    const firstChunk = await iterator.next();
 
     const encoder = new TextEncoder();
     const customStream = new ReadableStream({
       async start(controller) {
         try {
-          for await (const chunk of generator) {
-            controller.enqueue(encoder.encode(chunk));
+          if (!firstChunk.done && firstChunk.value) {
+            controller.enqueue(encoder.encode(firstChunk.value));
+          }
+          while (!firstChunk.done) {
+            const { done, value } = await iterator.next();
+            if (done) break;
+            if (value) {
+              controller.enqueue(encoder.encode(value));
+            }
           }
           controller.close();
         } catch (err) {
           console.error('流式对话生成出错:', err);
-          // 在流中输出友好的错误并关闭
-          controller.enqueue(encoder.encode(`\n\n[对话中途出错: ${err.message || '网络连接或 API 返回异常'}]`));
-          controller.close();
+          controller.error(err);
+        }
+      },
+      async cancel() {
+        if (typeof iterator.return === 'function') {
+          try { await iterator.return(); } catch {}
         }
       }
     });

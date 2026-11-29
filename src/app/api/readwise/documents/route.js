@@ -62,8 +62,13 @@ export async function GET(request) {
     const limit = parseInt(searchParams.get('limit') || '50', 10);
     const id = searchParams.get('id');
 
-    // 如果请求单个文档
+    // 如果请求单个文档：优先读取本地 SQLite 缓存（0ms 秒开），仅当缓存缺失或正文为空（或显式 sync=true）时回退请求云端
     if (id) {
+      const cachedDoc = getCachedDocument(id);
+      if (!forceSync && cachedDoc && cachedDoc.html_content && cachedDoc.html_content.trim().length >= 50) {
+        return NextResponse.json(cachedDoc);
+      }
+
       let targetDoc = null;
       try {
         const client = getServerReadwiseClient();
@@ -77,7 +82,14 @@ export async function GET(request) {
       }
 
       if (!targetDoc) {
-        targetDoc = getCachedDocument(id);
+        targetDoc = cachedDoc;
+      } else if (cachedDoc) {
+        if (!targetDoc.blog_content && cachedDoc.blog_content) {
+          targetDoc.blog_content = cachedDoc.blog_content;
+        }
+        if ((targetDoc.reading_progress || 0) < (cachedDoc.reading_progress || 0)) {
+          targetDoc.reading_progress = cachedDoc.reading_progress;
+        }
       }
 
       if (targetDoc) {
@@ -92,7 +104,7 @@ export async function GET(request) {
           }
         }
         upsertDocuments([targetDoc]);
-        return NextResponse.json(targetDoc);
+        return NextResponse.json(getCachedDocument(id) || targetDoc);
       }
 
       return NextResponse.json({ error: '文档未找到' }, { status: 404 });
@@ -105,8 +117,16 @@ export async function GET(request) {
         const updatedAfter = getLatestDocumentDate({ location, category, tag });
         
         const client = getServerReadwiseClient();
-        const documents = await client.fetchAllDocuments({ location, category, tag, updatedAfter });
-        upsertDocuments(documents);
+        const { results } = await client.fetchAllDocuments({ location, category, tag, updatedAfter });
+        if (results?.length) {
+          const regularDocs = results
+            .filter(d => d.category !== 'highlight' && d.category !== 'note')
+            .map(d => {
+              if (d.content) d.html_content = d.content;
+              return d;
+            });
+          if (regularDocs.length > 0) upsertDocuments(regularDocs);
+        }
       } catch (err) {
         console.error('同步失败:', err.message);
       }
@@ -125,14 +145,14 @@ export async function GET(request) {
       offset
     });
 
-    const stats = getDocumentStats();
+    const stats = page === 1 ? getDocumentStats() : null;
 
     return NextResponse.json({
       documents,
-      total: stats.total || documents.length,
+      total: stats ? (stats.total || documents.length) : documents.length,
       page,
       limit,
-      stats
+      ...(stats ? { stats } : {})
     });
   } catch (error) {
     console.error('获取文档列表错误:', error);
