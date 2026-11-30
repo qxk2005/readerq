@@ -28,6 +28,7 @@ class HomeFeedView extends ConsumerStatefulWidget {
 class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
   final ScrollController _scrollController = ScrollController();
   int? _lastColumnCount;
+  bool _isAppreciatingArtwork = false;
 
   static const List<({String? category, String label, IconData icon})>
       _categoryTabs = [
@@ -49,6 +50,82 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
     if (hour < 12) return '早上好，开启今日阅读';
     if (hour < 18) return '午后好，探索深度洞见';
     return '晚上好，沉淀今日新知';
+  }
+
+  bool _hasNonDefaultFilter(WorkspaceFilter f) {
+    final hasLoc = f.location.isNotEmpty && f.location != 'all';
+    return hasLoc ||
+        f.category != null ||
+        f.tag != null ||
+        !f.prioritizeInbox;
+  }
+
+  String _activeFilterSummary(WorkspaceFilter f) {
+    final parts = <String>[];
+    switch (f.location) {
+      case 'new':
+        parts.add('收件箱待读');
+        break;
+      case 'later':
+        parts.add('稍后读');
+        break;
+      case 'archive':
+        parts.add('已归档');
+        break;
+    }
+    switch (f.category) {
+      case 'article':
+        parts.add('文章');
+        break;
+      case 'video':
+        parts.add('视频');
+        break;
+      case 'book':
+        parts.add('书籍与摘录');
+        break;
+    }
+    if (f.tag != null && f.tag!.trim().isNotEmpty) {
+      parts.add('#${f.tag}');
+    }
+    if (!f.prioritizeInbox) {
+      parts.add('纯时间流');
+    }
+    return parts.join(' · ');
+  }
+
+  void _resetAllHomeFilters() {
+    ref.read(workspaceFilterProvider.notifier).update(
+          (s) => s.copyWith(
+            location: 'all',
+            category: null,
+            tag: null,
+            prioritizeInbox: true,
+          ),
+        );
+  }
+
+  Future<void> _openHomeControlSheet() async {
+    final settings = ref.read(settingsProvider);
+    final mq = MediaQuery.of(context);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      barrierColor: Colors.black.withValues(alpha: 0.34),
+      builder: (ctx) => MasterpieceGlassScope(
+        enabled: settings.isWallpaperEnabled,
+        glassOpacity: settings.wallpaperGlassOpacity,
+        wallpaperMode: settings.wallpaperMode,
+        child: Padding(
+          padding: EdgeInsets.only(
+            left: mq.padding.left,
+            right: mq.padding.right,
+            bottom: MediaQuery.viewInsetsOf(ctx).bottom,
+          ),
+          child: const _HomeFilterControlSheet(),
+        ),
+      ),
+    );
   }
 
   int _resolveColumns(double width) {
@@ -100,12 +177,11 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
   Widget build(BuildContext context) {
     final palette = ref.watch(paletteProvider);
     final filter = ref.watch(workspaceFilterProvider);
-    final statsAsync = ref.watch(libraryStatsProvider);
-    final tagsAsync = ref.watch(tagStatsProvider);
     final listState = ref.watch(documentListProvider);
     final selectedId =
         ref.watch(activeDocumentProvider.select((s) => s.selectedId));
     final glassScope = MasterpieceGlassScope.of(context);
+    final hasFilters = _hasNonDefaultFilter(filter);
 
     return ColoredBox(
       color: glassScope.enabled ? Colors.transparent : palette.background,
@@ -120,6 +196,33 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
             selectedId: selectedId,
           );
 
+          void cycleArtwork() {
+            if (glassScope.artwork == null) return;
+            final nextId = MasterpieceGalleryCatalog.nextArtworkId(
+              glassScope.artwork!.id,
+            );
+            ref.read(settingsProvider.notifier).updateMap({
+              'wallpaper_mode': 'fixed',
+              'wallpaper_id': nextId,
+            });
+          }
+
+          // Full-screen Art Appreciation Mode (tap anywhere to return to reading stream!)
+          if (glassScope.enabled &&
+              glassScope.artwork != null &&
+              _isAppreciatingArtwork) {
+            return AnimatedSwitcher(
+              duration: const Duration(milliseconds: 340),
+              child: MasterpieceFullAppreciationView(
+                key: const ValueKey('masterpiece_full_appreciation'),
+                artwork: glassScope.artwork!,
+                horizontalPad: horizontalPad,
+                onExit: () => setState(() => _isAppreciatingArtwork = false),
+                onCycleNextArtwork: cycleArtwork,
+              ),
+            );
+          }
+
           return NotificationListener<ScrollNotification>(
             onNotification: (notification) {
               final metrics = notification.metrics;
@@ -133,12 +236,16 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
               key: const PageStorageKey<String>('readerq_home_feed_scroll'),
               controller: _scrollController,
               slivers: [
-                // 1. Museum Exhibition Placard (when Masterpiece Wallpaper is active) OR Classic Editorial Header
+                // 1. Frameless Museum Placard OR Minimalist Greeting Header (zero 4-row filter clutter!)
                 SliverToBoxAdapter(
                   child: Padding(
                     padding: EdgeInsets.only(
-                      top: widget.compactTopPadding ? 8 : (width < 640 ? 16 : 24),
-                      bottom: 12,
+                      top: glassScope.enabled
+                          ? 0
+                          : (widget.compactTopPadding
+                              ? 10
+                              : (width < 640 ? 18 : 26)),
+                      bottom: 8,
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -146,244 +253,149 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                         if (glassScope.enabled && glassScope.artwork != null)
                           MasterpieceExhibitionHeader(
                             artwork: glassScope.artwork!,
-                            wallpaperMode: glassScope.wallpaperMode,
                             horizontalPad: horizontalPad,
                             compact: width < 560,
-                            onCycleNextArtwork: () {
-                              final nextId =
-                                  MasterpieceGalleryCatalog.nextArtworkId(
-                                glassScope.artwork!.id,
-                              );
-                              ref.read(settingsProvider.notifier).updateMap({
-                                'wallpaper_mode': 'fixed',
-                                'wallpaper_id': nextId,
-                              });
-                            },
-                            trailingToggle: Align(
-                              alignment: Alignment.centerLeft,
-                              child: _PrioritizeInboxToggle(
-                                value: filter.prioritizeInbox,
-                                palette: palette,
-                                onChanged: (val) {
-                                  ref
-                                      .read(workspaceFilterProvider.notifier)
-                                      .update(
-                                        (s) => s.copyWith(prioritizeInbox: val),
-                                      );
-                                },
-                              ),
+                            hasActiveFilters: hasFilters,
+                            accentColor: palette.accent,
+                            onCycleNextArtwork: cycleArtwork,
+                            onOpenFilterSheet: _openHomeControlSheet,
+                            onEnterAppreciationMode: () => setState(
+                              () => _isAppreciatingArtwork = true,
                             ),
                           )
                         else
                           Padding(
                             padding:
                                 EdgeInsets.symmetric(horizontal: horizontalPad),
-                            child: Wrap(
-                              spacing: 16,
-                              runSpacing: 12,
-                              alignment: WrapAlignment.spaceBetween,
-                              crossAxisAlignment: WrapCrossAlignment.center,
+                            child: Row(
                               children: [
-                                Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      _greetingByHour(),
-                                      style: TextStyle(
-                                        fontSize: width < 640 ? 22 : 26,
-                                        fontWeight: FontWeight.w800,
-                                        letterSpacing: -0.4,
-                                        color: palette.textPrimary,
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        _greetingByHour(),
+                                        style: TextStyle(
+                                          fontSize: width < 640 ? 22 : 26,
+                                          fontWeight: FontWeight.w800,
+                                          letterSpacing: -0.4,
+                                          color: palette.textPrimary,
+                                        ),
                                       ),
-                                    ),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      '跨越全终端的智能知识流 · 聚焦真正值得精读的内容',
-                                      style: TextStyle(
-                                        fontSize: 13,
-                                        color: palette.textMuted,
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        '跨越全终端的智能知识流 · 聚焦真正值得精读的内容',
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          color: palette.textMuted,
+                                        ),
                                       ),
-                                    ),
-                                  ],
+                                    ],
+                                  ),
                                 ),
-                                _PrioritizeInboxToggle(
-                                  value: filter.prioritizeInbox,
-                                  palette: palette,
-                                  onChanged: (val) {
-                                    ref
-                                        .read(workspaceFilterProvider.notifier)
-                                        .update(
-                                          (s) =>
-                                              s.copyWith(prioritizeInbox: val),
-                                        );
-                                  },
+                                const SizedBox(width: 12),
+                                ShadButton.outline(
+                                  size: ShadButtonSize.sm,
+                                  icon: Icon(
+                                    LucideIcons.slidersHorizontal,
+                                    size: 14,
+                                    color: hasFilters
+                                        ? palette.accent
+                                        : palette.textSecondary,
+                                  ),
+                                  onPressed: _openHomeControlSheet,
+                                  child: const Text('筛选与馆藏'),
                                 ),
                               ],
                             ),
                           ),
 
-                        const SizedBox(height: 14),
-
-                        // Quick Library Metrics Strip (Full-bleed horizontal scroll with soft edge fade!)
-                        statsAsync.when(
-                          data: (stats) => _LibraryMetricsStrip(
-                            stats: stats,
-                            palette: palette,
-                            horizontalPad: horizontalPad,
-                            compact: width < 520,
-                            onSelectInbox: () {
-                              ref
-                                  .read(workspaceFilterProvider.notifier)
-                                  .update((s) => s.copyWith(location: 'new'));
-                            },
-                            onSelectLater: () {
-                              ref
-                                  .read(workspaceFilterProvider.notifier)
-                                  .update((s) => s.copyWith(location: 'later'));
-                            },
-                            onSelectAll: () {
-                              ref
-                                  .read(workspaceFilterProvider.notifier)
-                                  .update((s) => s.copyWith(location: 'all'));
-                            },
-                          ),
-                          loading: () => const SizedBox(height: 54),
-                          error: (_, __) => const SizedBox.shrink(),
-                        ),
-
-                        const SizedBox(height: 14),
-
-                        // Category Quick Tabs: ALL 4 fit cleanly on 1 single line with ZERO clipping!
-                        Padding(
-                          padding:
-                              EdgeInsets.symmetric(horizontal: horizontalPad),
-                          child: width < 540
-                              ? Row(
-                                  children: [
-                                    for (var i = 0;
-                                        i < _categoryTabs.length;
-                                        i++) ...[
-                                      if (i > 0) const SizedBox(width: 6),
-                                      Expanded(
-                                        flex: i == 3 ? 13 : 10,
-                                        child: _CategoryTabChip(
-                                          label: _categoryTabs[i].label,
-                                          icon: _categoryTabs[i].icon,
-                                          isActive: filter.category ==
-                                              _categoryTabs[i].category,
-                                          palette: palette,
-                                          compact: true,
-                                          onTap: () {
-                                            ref
-                                                .read(workspaceFilterProvider
-                                                    .notifier)
-                                                .update(
-                                                  (s) => s.copyWith(
-                                                    category: _categoryTabs[i]
-                                                        .category,
-                                                  ),
-                                                );
-                                          },
+                        // Conditional slim active filter indicator (hidden completely in default state!)
+                        if (hasFilters) ...[
+                          const SizedBox(height: 8),
+                          Padding(
+                            padding:
+                                EdgeInsets.symmetric(horizontal: horizontalPad),
+                            child: FrostedGlassSurface(
+                              palette: palette,
+                              borderRadius: BorderRadius.circular(999),
+                              blurSigma: 20,
+                              opacityBoost: 0.05,
+                              showShadow: false,
+                              customBorderColor:
+                                  palette.accent.withValues(alpha: 0.55),
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(999),
+                                onTap: _openHomeControlSheet,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 6,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        LucideIcons.slidersHorizontal,
+                                        size: 13,
+                                        color: palette.accent,
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Flexible(
+                                        child: Text(
+                                          '筛选中：${_activeFilterSummary(filter)}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600,
+                                            color: palette.textPrimary,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      GestureDetector(
+                                        behavior: HitTestBehavior.opaque,
+                                        onTap: _resetAllHomeFilters,
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 7,
+                                            vertical: 2,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: palette.accentSoft,
+                                            borderRadius:
+                                                BorderRadius.circular(999),
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Text(
+                                                '重置',
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: palette.accent,
+                                                ),
+                                              ),
+                                              const SizedBox(width: 2),
+                                              Icon(
+                                                LucideIcons.x,
+                                                size: 12,
+                                                color: palette.accent,
+                                              ),
+                                            ],
+                                          ),
                                         ),
                                       ),
                                     ],
-                                  ],
-                                )
-                              : Row(
-                                  children: [
-                                    for (final tab in _categoryTabs)
-                                      Padding(
-                                        padding:
-                                            const EdgeInsets.only(right: 8),
-                                        child: _CategoryTabChip(
-                                          label: tab.label,
-                                          icon: tab.icon,
-                                          isActive:
-                                              filter.category == tab.category,
-                                          palette: palette,
-                                          onTap: () {
-                                            ref
-                                                .read(workspaceFilterProvider
-                                                    .notifier)
-                                                .update(
-                                                  (s) => s.copyWith(
-                                                    category: tab.category,
-                                                  ),
-                                                );
-                                          },
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                        ),
-
-                        const SizedBox(height: 12),
-
-                        // Horizontal Scrollable Top Tags Bar (Full-bleed + Soft Edge Fade Mask!)
-                        tagsAsync.when(
-                          data: (tags) {
-                            if (tags.isEmpty) return const SizedBox.shrink();
-                            final topTags = tags.take(36).toList();
-                            return SizedBox(
-                              height: 32,
-                              child: _EdgeFadeHorizontalScroll(
-                                child: ListView.separated(
-                                  scrollDirection: Axis.horizontal,
-                                  padding: EdgeInsets.only(
-                                    left: horizontalPad,
-                                    right: horizontalPad + 20,
                                   ),
-                                  itemCount: topTags.length + 1,
-                                  separatorBuilder: (_, __) =>
-                                      const SizedBox(width: 6),
-                                  itemBuilder: (context, idx) {
-                                    if (idx == 0) {
-                                      final allActive = filter.tag == null;
-                                      return _TagFilterChip(
-                                        label: '全部标签',
-                                        count: null,
-                                        isActive: allActive,
-                                        palette: palette,
-                                        onTap: () {
-                                          ref
-                                              .read(workspaceFilterProvider
-                                                  .notifier)
-                                              .update(
-                                                (s) => s.copyWith(tag: null),
-                                              );
-                                        },
-                                      );
-                                    }
-                                    final tagStat = topTags[idx - 1];
-                                    final isActive =
-                                        filter.tag?.toLowerCase() ==
-                                            tagStat.key.toLowerCase();
-                                    return _TagFilterChip(
-                                      label: '#${tagStat.name}',
-                                      count: tagStat.totalCount,
-                                      isActive: isActive,
-                                      palette: palette,
-                                      onTap: () {
-                                        ref
-                                            .read(workspaceFilterProvider
-                                                .notifier)
-                                            .update(
-                                              (s) => s.copyWith(
-                                                tag: isActive
-                                                    ? null
-                                                    : tagStat.name,
-                                              ),
-                                            );
-                                      },
-                                    );
-                                  },
                                 ),
                               ),
-                            );
-                          },
-                          loading: () => const SizedBox(height: 32),
-                          error: (_, __) => const SizedBox.shrink(),
-                        ),
+                            ),
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -575,205 +587,413 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
   }
 }
 
-class _PrioritizeInboxToggle extends StatelessWidget {
-  final bool value;
-  final ReaderPalette palette;
-  final ValueChanged<bool> onChanged;
-
-  const _PrioritizeInboxToggle({
-    required this.value,
-    required this.palette,
-    required this.onChanged,
-  });
+/// Summoned Frosted-Glass Control Sheet housing all 4 filter/stats controls on demand:
+/// 1. Inbox Priority toggle
+/// 2. Library Metrics & Quick Location Filter (`全部馆藏` / `收件箱待读` / `稍后读` / `精华划线` / `知识标签`)
+/// 3. 4-Category Selector (`全部 / 文章 / 视频 / 书籍与摘录`)
+/// 4. Searchable Multi-Row Tag Cloud (`全部标签` + `#标签`)
+class _HomeFilterControlSheet extends ConsumerStatefulWidget {
+  const _HomeFilterControlSheet();
 
   @override
-  Widget build(BuildContext context) {
-    return FrostedGlassSurface(
-      palette: palette,
-      borderRadius: BorderRadius.circular(999),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      blurSigma: 18,
-      opacityBoost: 0.04,
-      showShadow: false,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            LucideIcons.inbox,
-            size: 14,
-            color: value ? palette.accent : palette.textMuted,
-          ),
-          const SizedBox(width: 7),
-          Text(
-            '收件箱优先',
-            style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
-              color: palette.textPrimary,
-            ),
-          ),
-          const SizedBox(width: 8),
-          SizedBox(
-            height: 22,
-            child: FittedBox(
-              fit: BoxFit.contain,
-              child: ShadSwitch(
-                value: value,
-                onChanged: onChanged,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+  ConsumerState<_HomeFilterControlSheet> createState() =>
+      _HomeFilterControlSheetState();
 }
 
-/// Reactive horizontal scroll wrapper that applies a soft alpha fade mask at
-/// overflowing left/right edges so pills & metric cards never look harshly sliced!
-class _EdgeFadeHorizontalScroll extends StatefulWidget {
-  final Widget child;
-
-  const _EdgeFadeHorizontalScroll({required this.child});
+class _HomeFilterControlSheetState
+    extends ConsumerState<_HomeFilterControlSheet> {
+  final TextEditingController _tagQueryCtrl = TextEditingController();
+  String _tagQuery = '';
 
   @override
-  State<_EdgeFadeHorizontalScroll> createState() =>
-      _EdgeFadeHorizontalScrollState();
-}
-
-class _EdgeFadeHorizontalScrollState extends State<_EdgeFadeHorizontalScroll> {
-  bool _fadeLeft = false;
-  bool _fadeRight = true;
-
-  void _updateFromMetrics(ScrollMetrics m) {
-    if (m.axis != Axis.horizontal) return;
-    final nextLeft = m.pixels > 3.0;
-    final nextRight = m.maxScrollExtent > 3.0 && m.pixels < m.maxScrollExtent - 3.0;
-    if (nextLeft != _fadeLeft || nextRight != _fadeRight) {
-      setState(() {
-        _fadeLeft = nextLeft;
-        _fadeRight = nextRight;
-      });
-    }
+  void dispose() {
+    _tagQueryCtrl.dispose();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return NotificationListener<ScrollMetricsNotification>(
-      onNotification: (n) {
-        _updateFromMetrics(n.metrics);
-        return false;
-      },
-      child: NotificationListener<ScrollNotification>(
-        onNotification: (n) {
-          _updateFromMetrics(n.metrics);
-          return false;
-        },
-        child: ShaderMask(
-          blendMode: BlendMode.dstIn,
-          shaderCallback: (rect) {
-            return LinearGradient(
-              begin: Alignment.centerLeft,
-              end: Alignment.centerRight,
-              colors: [
-                _fadeLeft ? Colors.transparent : Colors.white,
-                Colors.white,
-                Colors.white,
-                _fadeRight ? Colors.transparent : Colors.white,
-              ],
-              stops: [
-                0.0,
-                _fadeLeft ? 0.055 : 0.0,
-                _fadeRight ? 0.89 : 1.0,
-                1.0,
-              ],
-            ).createShader(rect);
-          },
-          child: widget.child,
+    final palette = ref.watch(paletteProvider);
+    final filter = ref.watch(workspaceFilterProvider);
+    final statsAsync = ref.watch(libraryStatsProvider);
+    final tagsAsync = ref.watch(tagStatsProvider);
+    final bottomSafe = MediaQuery.paddingOf(context).bottom;
+    final hasNonDefault = filter.category != null ||
+        filter.tag != null ||
+        (filter.location.isNotEmpty && filter.location != 'all') ||
+        !filter.prioritizeInbox;
+
+    return Align(
+      alignment: Alignment.bottomCenter,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: 640,
+          maxHeight: MediaQuery.sizeOf(context).height * 0.82,
         ),
-      ),
-    );
-  }
-}
+        child: FrostedGlassSurface(
+          palette: palette,
+          blurSigma: 28,
+          opacityBoost: 0.08,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+          padding: EdgeInsets.fromLTRB(18, 10, 18, 18 + bottomSafe),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // Grabber handle
+                Center(
+                  child: Container(
+                    width: 38,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 12),
+                    decoration: BoxDecoration(
+                      color: palette.textMuted.withValues(alpha: 0.35),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                ),
 
-class _LibraryMetricsStrip extends StatelessWidget {
-  final LibraryStats stats;
-  final ReaderPalette palette;
-  final double horizontalPad;
-  final bool compact;
-  final VoidCallback onSelectInbox;
-  final VoidCallback onSelectLater;
-  final VoidCallback onSelectAll;
+                // Header Row
+                Row(
+                  children: [
+                    Icon(
+                      LucideIcons.slidersHorizontal,
+                      size: 17,
+                      color: palette.accent,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '筛选流与馆藏概览',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w800,
+                          color: palette.textPrimary,
+                        ),
+                      ),
+                    ),
+                    if (hasNonDefault)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: ShadButton.outline(
+                          size: ShadButtonSize.sm,
+                          height: 30,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          onPressed: () {
+                            ref.read(workspaceFilterProvider.notifier).update(
+                                  (s) => s.copyWith(
+                                    location: 'all',
+                                    category: null,
+                                    tag: null,
+                                    prioritizeInbox: true,
+                                  ),
+                                );
+                          },
+                          child: const Text(
+                            '恢复默认',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => Navigator.pop(context),
+                      icon: Icon(
+                        LucideIcons.x,
+                        size: 18,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
 
-  const _LibraryMetricsStrip({
-    required this.stats,
-    required this.palette,
-    required this.horizontalPad,
-    this.compact = false,
-    required this.onSelectInbox,
-    required this.onSelectLater,
-    required this.onSelectAll,
-  });
+                // 1. Prioritize Inbox Toggle Row
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: palette.surfaceElevated.withValues(alpha: 0.65),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: palette.border),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        LucideIcons.inbox,
+                        size: 16,
+                        color: filter.prioritizeInbox
+                            ? palette.accent
+                            : palette.textMuted,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '收件箱优先置顶',
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w700,
+                                color: palette.textPrimary,
+                              ),
+                            ),
+                            Text(
+                              '将新收录未读文章排在归档与稍后读之前',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: palette.textMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      ShadSwitch(
+                        value: filter.prioritizeInbox,
+                        onChanged: (val) {
+                          ref.read(workspaceFilterProvider.notifier).update(
+                                (s) => s.copyWith(prioritizeInbox: val),
+                              );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
 
-  @override
-  Widget build(BuildContext context) {
-    final inboxCount = stats.byLocation['new'] ?? 0;
-    final laterCount = stats.byLocation['later'] ?? 0;
-    final gap = compact ? 8.0 : 10.0;
+                // 2. Library Metrics & Quick Location Partition
+                statsAsync.maybeWhen(
+                  data: (stats) {
+                    final inboxCount = stats.byLocation['new'] ?? 0;
+                    final laterCount = stats.byLocation['later'] ?? 0;
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '馆藏规模与分区速切',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: palette.textMuted,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              _MetricPillCard(
+                                icon: LucideIcons.bookOpen,
+                                label: '全部馆藏',
+                                value: '${stats.totalDocuments}',
+                                palette: palette,
+                                compact: true,
+                                highlightAccent: filter.location == 'all',
+                                onTap: () => ref
+                                    .read(workspaceFilterProvider.notifier)
+                                    .update((s) => s.copyWith(location: 'all')),
+                              ),
+                              _MetricPillCard(
+                                icon: LucideIcons.inbox,
+                                label: '收件箱待读',
+                                value: '$inboxCount',
+                                palette: palette,
+                                compact: true,
+                                highlightAccent: filter.location == 'new',
+                                onTap: () => ref
+                                    .read(workspaceFilterProvider.notifier)
+                                    .update((s) => s.copyWith(location: 'new')),
+                              ),
+                              _MetricPillCard(
+                                icon: LucideIcons.clock,
+                                label: '稍后读',
+                                value: '$laterCount',
+                                palette: palette,
+                                compact: true,
+                                highlightAccent: filter.location == 'later',
+                                onTap: () => ref
+                                    .read(workspaceFilterProvider.notifier)
+                                    .update(
+                                        (s) => s.copyWith(location: 'later')),
+                              ),
+                              _MetricPillCard(
+                                icon: LucideIcons.highlighter,
+                                label: '精华划线',
+                                value: '${stats.totalHighlights}',
+                                palette: palette,
+                                compact: true,
+                              ),
+                              _MetricPillCard(
+                                icon: LucideIcons.tag,
+                                label: '知识标签',
+                                value: '${stats.totalTags}',
+                                palette: palette,
+                                compact: true,
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                  orElse: () => const SizedBox.shrink(),
+                ),
 
-    return _EdgeFadeHorizontalScroll(
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        padding: EdgeInsets.only(
-          left: horizontalPad,
-          right: horizontalPad + 22,
-        ),
-        child: Row(
-          children: [
-            _MetricPillCard(
-              icon: LucideIcons.bookOpen,
-              label: '全部馆藏',
-              value: '${stats.totalDocuments}',
-              palette: palette,
-              compact: compact,
-              onTap: onSelectAll,
+                // 3. 4-Category Selector
+                const SizedBox(height: 16),
+                Text(
+                  '内容体裁',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: palette.textMuted,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    for (var i = 0;
+                        i < _HomeFeedViewState._categoryTabs.length;
+                        i++) ...[
+                      if (i > 0) const SizedBox(width: 6),
+                      Expanded(
+                        flex: i == 3 ? 13 : 10,
+                        child: _CategoryTabChip(
+                          label: _HomeFeedViewState._categoryTabs[i].label,
+                          icon: _HomeFeedViewState._categoryTabs[i].icon,
+                          isActive: filter.category ==
+                              _HomeFeedViewState._categoryTabs[i].category,
+                          palette: palette,
+                          compact: true,
+                          onTap: () {
+                            ref.read(workspaceFilterProvider.notifier).update(
+                                  (s) => s.copyWith(
+                                    category: _HomeFeedViewState
+                                        ._categoryTabs[i].category,
+                                  ),
+                                );
+                          },
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+
+                // 4. Multi-Row Tag Cloud (zero horizontal clipping!)
+                tagsAsync.maybeWhen(
+                  data: (tags) {
+                    if (tags.isEmpty) return const SizedBox.shrink();
+                    final q = _tagQuery.trim().toLowerCase();
+                    final filteredTags = (q.isEmpty
+                            ? tags.take(36)
+                            : tags
+                                .where(
+                                    (t) => t.name.toLowerCase().contains(q))
+                                .take(48))
+                        .toList();
+
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  '热门知识标签',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                    color: palette.textMuted,
+                                  ),
+                                ),
+                              ),
+                              if (tags.length > 10)
+                                SizedBox(
+                                  width: 170,
+                                  height: 30,
+                                  child: ShadInput(
+                                    controller: _tagQueryCtrl,
+                                    onChanged: (v) =>
+                                        setState(() => _tagQuery = v),
+                                    placeholder: Text(
+                                      '筛选标签...',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: palette.textMuted,
+                                      ),
+                                    ),
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: palette.textPrimary,
+                                    ),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 4,
+                                    ),
+                                    prefix: Padding(
+                                      padding: const EdgeInsets.only(right: 4),
+                                      child: Icon(
+                                        LucideIcons.search,
+                                        size: 12,
+                                        color: palette.textMuted,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 7,
+                            runSpacing: 7,
+                            children: [
+                              if (q.isEmpty)
+                                _TagFilterChip(
+                                  label: '全部标签',
+                                  count: null,
+                                  isActive: filter.tag == null,
+                                  palette: palette,
+                                  onTap: () {
+                                    ref
+                                        .read(workspaceFilterProvider.notifier)
+                                        .update((s) => s.copyWith(tag: null));
+                                  },
+                                ),
+                              for (final tagStat in filteredTags)
+                                _TagFilterChip(
+                                  label: '#${tagStat.name}',
+                                  count: tagStat.totalCount,
+                                  isActive: filter.tag?.toLowerCase() ==
+                                      tagStat.key.toLowerCase(),
+                                  palette: palette,
+                                  onTap: () {
+                                    final active = filter.tag?.toLowerCase() ==
+                                        tagStat.key.toLowerCase();
+                                    ref
+                                        .read(workspaceFilterProvider.notifier)
+                                        .update(
+                                          (s) => s.copyWith(
+                                            tag: active ? null : tagStat.name,
+                                          ),
+                                        );
+                                  },
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                  orElse: () => const SizedBox.shrink(),
+                ),
+              ],
             ),
-            SizedBox(width: gap),
-            _MetricPillCard(
-              icon: LucideIcons.inbox,
-              label: '收件箱待读',
-              value: '$inboxCount',
-              palette: palette,
-              compact: compact,
-              highlightAccent: inboxCount > 0,
-              onTap: onSelectInbox,
-            ),
-            SizedBox(width: gap),
-            _MetricPillCard(
-              icon: LucideIcons.clock,
-              label: '稍后读',
-              value: '$laterCount',
-              palette: palette,
-              compact: compact,
-              onTap: onSelectLater,
-            ),
-            SizedBox(width: gap),
-            _MetricPillCard(
-              icon: LucideIcons.highlighter,
-              label: '精华划线',
-              value: '${stats.totalHighlights}',
-              palette: palette,
-              compact: compact,
-            ),
-            SizedBox(width: gap),
-            _MetricPillCard(
-              icon: LucideIcons.tag,
-              label: '知识标签',
-              value: '${stats.totalTags}',
-              palette: palette,
-              compact: compact,
-            ),
-          ],
+          ),
         ),
       ),
     );

@@ -435,25 +435,30 @@ class FrostedShadCard extends StatelessWidget {
   }
 }
 
-/// Museum Exhibition Placard Window at the top of `HomeFeedView`:
-/// Lets the masterpiece breathe in open air at the top of the canvas with classical white serif placard typography
-/// (date, title, artist & year, curatorial note, plus a one-tap artwork switcher).
+/// Frameless Museum Exhibition Placard Window at the top of `HomeFeedView`:
+/// Zero box border, generous open portrait breathing room, classical white serif placard typography,
+/// two discreet 34pt circular frosted micro-icons (`🎨` switch artwork + `🎛️` filter sheet),
+/// and tap-anywhere-on-canvas to enter full-screen art appreciation mode!
 class MasterpieceExhibitionHeader extends StatelessWidget {
   final MasterpieceArtwork artwork;
-  final String wallpaperMode;
   final double horizontalPad;
   final bool compact;
+  final bool hasActiveFilters;
+  final Color accentColor;
   final VoidCallback onCycleNextArtwork;
-  final Widget? trailingToggle;
+  final VoidCallback onOpenFilterSheet;
+  final VoidCallback onEnterAppreciationMode;
 
   const MasterpieceExhibitionHeader({
     super.key,
     required this.artwork,
-    required this.wallpaperMode,
     required this.horizontalPad,
     required this.compact,
+    required this.hasActiveFilters,
+    required this.accentColor,
     required this.onCycleNextArtwork,
-    this.trailingToggle,
+    required this.onOpenFilterSheet,
+    required this.onEnterAppreciationMode,
   });
 
   static const List<String> _weekdayZh = [
@@ -466,169 +471,364 @@ class MasterpieceExhibitionHeader extends StatelessWidget {
     '星期日',
   ];
 
+  static const List<Shadow> _ivoryShadow = [
+    Shadow(
+      color: Color(0xD8000000),
+      blurRadius: 16,
+      offset: Offset(0, 2),
+    ),
+    Shadow(
+      color: Color(0x99000000),
+      blurRadius: 4,
+      offset: Offset(0, 1),
+    ),
+  ];
+
   @override
   Widget build(BuildContext context) {
     final now = DateTime.now();
     final weekday = _weekdayZh[(now.weekday - 1).clamp(0, 6)];
     final dateHeadline = '${now.month}月${now.day}日';
 
-    const ivoryShadow = [
-      Shadow(
-        color: Color(0xCC000000),
-        blurRadius: 14,
-        offset: Offset(0, 2),
-      ),
-      Shadow(
-        color: Color(0x88000000),
-        blurRadius: 4,
-        offset: Offset(0, 1),
-      ),
-    ];
-
-    return Container(
-      margin: EdgeInsets.symmetric(horizontal: horizontalPad),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(18),
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          stops: const [0.0, 0.34, 1.0],
-          colors: [
-            Colors.transparent,
-            Colors.black.withValues(alpha: 0.22),
-            Colors.black.withValues(alpha: 0.56),
-          ],
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onEnterAppreciationMode,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          // Frameless soft feather scrim ONLY behind the lower placard typography — zero box border!
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            stops: const [0.0, 0.48, 0.82, 1.0],
+            colors: [
+              Colors.transparent,
+              Colors.transparent,
+              Colors.black.withValues(alpha: 0.34),
+              Colors.black.withValues(alpha: 0.08),
+            ],
+          ),
         ),
-        border: Border.all(
-          color: Colors.white.withValues(alpha: 0.16),
-          width: 0.8,
-        ),
-      ),
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(
-          16,
-          compact ? 64 : 84,
-          16,
-          14,
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            horizontalPad + 2,
+            compact ? 172 : 136,
+            horizontalPad + 2,
+            10,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '今天 · $weekday',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: 0.6,
+                            color: Color(0xFFEAE4DC),
+                            shadows: _ivoryShadow,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          dateHeadline,
+                          style: TextStyle(
+                            fontSize: compact ? 30 : 34,
+                            fontWeight: FontWeight.w500,
+                            fontFamily: 'Georgia',
+                            letterSpacing: 0.5,
+                            height: 1.10,
+                            color: const Color(0xFFFCFBF9),
+                            shadows: _ivoryShadow,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  // Two ultra-discreet 34pt circular frosted micro-buttons (never cover portrait center!)
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(
-                        '今天 · $weekday',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: 0.6,
-                          color: Color(0xFFEAE4DC),
-                          shadows: ivoryShadow,
-                        ),
+                      _CircularMuseumIconButton(
+                        icon: Icons.palette_outlined,
+                        tooltip: '切换下一幅世界名画',
+                        onTap: onCycleNextArtwork,
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        dateHeadline,
-                        style: TextStyle(
-                          fontSize: compact ? 28 : 32,
-                          fontWeight: FontWeight.w500,
-                          fontFamily: 'Georgia',
-                          letterSpacing: 0.5,
-                          height: 1.12,
-                          color: const Color(0xFFFCFBF9),
-                          shadows: ivoryShadow,
-                        ),
+                      const SizedBox(width: 8),
+                      _CircularMuseumIconButton(
+                        icon: Icons.tune_rounded,
+                        tooltip: '筛选、分类、标签与馆藏统计',
+                        showActiveDot: hasActiveFilters,
+                        dotColor: accentColor,
+                        onTap: onOpenFilterSheet,
                       ),
                     ],
                   ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Text(
+                artwork.title,
+                style: TextStyle(
+                  fontSize: compact ? 19 : 21.5,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.3,
+                  color: const Color(0xFFFFFFFF),
+                  shadows: _ivoryShadow,
                 ),
-                // Compact translucent action pills (Switch Artwork)
-                GestureDetector(
-                  onTap: onCycleNextArtwork,
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(999),
-                    child: BackdropFilter(
-                      filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.34),
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.28),
-                            width: 0.8,
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
+              ),
+              const SizedBox(height: 3),
+              Text(
+                '${artwork.artist} · ${artwork.year}',
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                  color: Color(0xFFE4DDD2),
+                  shadows: _ivoryShadow,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                artwork.museumNote,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  height: 1.48,
+                  color: Color(0xFFF3EEE6),
+                  shadows: _ivoryShadow,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '轻点画面，看全图与赏析',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w500,
+                  color: const Color(0xFFE0D8CC).withValues(alpha: 0.80),
+                  shadows: _ivoryShadow,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Full-screen unobstructed Masterpiece Appreciation Stage (toggled by tapping the top painting).
+/// Tapping anywhere returns smoothly to the reading feed.
+class MasterpieceFullAppreciationView extends StatelessWidget {
+  final MasterpieceArtwork artwork;
+  final double horizontalPad;
+  final VoidCallback onExit;
+  final VoidCallback onCycleNextArtwork;
+
+  const MasterpieceFullAppreciationView({
+    super.key,
+    required this.artwork,
+    required this.horizontalPad,
+    required this.onExit,
+    required this.onCycleNextArtwork,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final now = DateTime.now();
+    final weekday = MasterpieceExhibitionHeader
+        ._weekdayZh[(now.weekday - 1).clamp(0, 6)];
+    final dateHeadline = '${now.month}月${now.day}日';
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onExit,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            stops: const [0.0, 0.58, 1.0],
+            colors: [
+              Colors.transparent,
+              Colors.transparent,
+              Colors.black.withValues(alpha: 0.58),
+            ],
+          ),
+        ),
+        child: Align(
+          alignment: Alignment.bottomLeft,
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              horizontalPad + 4,
+              24,
+              horizontalPad + 4,
+              32,
+            ),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 520),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Icon(
-                              Icons.palette_outlined,
-                              size: 13,
-                              color: Color(0xFFFAF6EE),
-                            ),
-                            const SizedBox(width: 4),
                             Text(
-                              wallpaperMode == 'daily' ? '每日一画 · 换画' : '换一幅',
+                              '今天 · $weekday',
                               style: const TextStyle(
-                                fontSize: 11.5,
+                                fontSize: 13,
                                 fontWeight: FontWeight.w600,
-                                color: Color(0xFFFAF6EE),
+                                letterSpacing: 0.6,
+                                color: Color(0xFFEAE4DC),
+                                shadows: MasterpieceExhibitionHeader._ivoryShadow,
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              dateHeadline,
+                              style: const TextStyle(
+                                fontSize: 38,
+                                fontWeight: FontWeight.w500,
+                                fontFamily: 'Georgia',
+                                letterSpacing: 0.5,
+                                height: 1.10,
+                                color: Color(0xFFFCFBF9),
+                                shadows: MasterpieceExhibitionHeader._ivoryShadow,
                               ),
                             ),
                           ],
                         ),
                       ),
+                      _CircularMuseumIconButton(
+                        icon: Icons.palette_outlined,
+                        tooltip: '换一幅世界名画',
+                        onTap: onCycleNextArtwork,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Text(
+                    artwork.title,
+                    style: const TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.3,
+                      color: Colors.white,
+                      shadows: MasterpieceExhibitionHeader._ivoryShadow,
                     ),
                   ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '${artwork.artist} · ${artwork.year}',
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w500,
+                      color: Color(0xFFE4DDD2),
+                      shadows: MasterpieceExhibitionHeader._ivoryShadow,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    artwork.museumNote,
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      height: 1.56,
+                      color: Color(0xFFF5F0E8),
+                      shadows: MasterpieceExhibitionHeader._ivoryShadow,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Text(
+                    '轻点画面任意处，返回阅读流',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: const Color(0xFFE0D8CC).withValues(alpha: 0.82),
+                      shadows: MasterpieceExhibitionHeader._ivoryShadow,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CircularMuseumIconButton extends StatelessWidget {
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onTap;
+  final bool showActiveDot;
+  final Color? dotColor;
+
+  const _CircularMuseumIconButton({
+    required this.icon,
+    required this.tooltip,
+    required this.onTap,
+    this.showActiveDot = false,
+    this.dotColor,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            ClipOval(
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                child: Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.38),
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.26),
+                      width: 0.85,
+                    ),
+                  ),
+                  child: Icon(
+                    icon,
+                    size: 16,
+                    color: const Color(0xFFFAF6EE),
+                  ),
                 ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Text(
-              artwork.title,
-              style: TextStyle(
-                fontSize: compact ? 18.5 : 21,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 0.3,
-                color: const Color(0xFFFFFFFF),
-                shadows: ivoryShadow,
               ),
             ),
-            const SizedBox(height: 3),
-            Text(
-              '${artwork.artist} · ${artwork.year}',
-              style: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w500,
-                color: Color(0xFFE2DACF),
-                shadows: ivoryShadow,
+            if (showActiveDot)
+              Positioned(
+                right: 0,
+                top: 0,
+                child: Container(
+                  width: 8.5,
+                  height: 8.5,
+                  decoration: BoxDecoration(
+                    color: dotColor ?? const Color(0xFFF59E0B),
+                    shape: BoxShape.circle,
+                    border: Border.all(color: Colors.white, width: 1.3),
+                  ),
+                ),
               ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              artwork.museumNote,
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 12,
-                height: 1.48,
-                color: Color(0xFFF2EDE4),
-                shadows: ivoryShadow,
-              ),
-            ),
-            if (trailingToggle != null) ...[
-              const SizedBox(height: 10),
-              trailingToggle!,
-            ],
           ],
         ),
       ),
