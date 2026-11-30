@@ -131,72 +131,81 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
               key: const PageStorageKey<String>('readerq_home_feed_scroll'),
               controller: _scrollController,
               slivers: [
-                // 1. Editorial Header, Metrics, Inbox Priority Toggle & Category Tabs
+                // 1. Editorial Header, Bleed-Edge Faded Metrics, Full-Row 4 Categories & Faded Top Tags
                 SliverToBoxAdapter(
                   child: Padding(
-                    padding: EdgeInsets.fromLTRB(
-                      horizontalPad,
-                      widget.compactTopPadding ? 10 : (width < 640 ? 18 : 26),
-                      horizontalPad,
-                      12,
+                    padding: EdgeInsets.only(
+                      top: widget.compactTopPadding ? 8 : (width < 640 ? 18 : 26),
+                      bottom: 12,
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         // Top Row: Greeting + Prioritize Inbox Switch
-                        Wrap(
-                          spacing: 16,
-                          runSpacing: 12,
-                          alignment: WrapAlignment.spaceBetween,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  _greetingByHour(),
-                                  style: TextStyle(
-                                    fontSize: width < 640 ? 22 : 26,
-                                    fontWeight: FontWeight.w800,
-                                    letterSpacing: -0.4,
-                                    color: palette.textPrimary,
+                        Padding(
+                          padding:
+                              EdgeInsets.symmetric(horizontal: horizontalPad),
+                          child: Wrap(
+                            spacing: 16,
+                            runSpacing: 12,
+                            alignment: WrapAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    _greetingByHour(),
+                                    style: TextStyle(
+                                      fontSize: width < 640 ? 22 : 26,
+                                      fontWeight: FontWeight.w800,
+                                      letterSpacing: -0.4,
+                                      color: palette.textPrimary,
+                                    ),
                                   ),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  '跨越全终端的智能知识流 · 聚焦真正值得精读的内容',
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    color: palette.textMuted,
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    '跨越全终端的智能知识流 · 聚焦真正值得精读的内容',
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      color: palette.textMuted,
+                                    ),
                                   ),
-                                ),
-                              ],
-                            ),
-                            _PrioritizeInboxToggle(
-                              value: filter.prioritizeInbox,
-                              palette: palette,
-                              onChanged: (val) {
-                                ref
-                                    .read(workspaceFilterProvider.notifier)
-                                    .update(
-                                      (s) => s.copyWith(prioritizeInbox: val),
-                                    );
-                              },
-                            ),
-                          ],
+                                ],
+                              ),
+                              _PrioritizeInboxToggle(
+                                value: filter.prioritizeInbox,
+                                palette: palette,
+                                onChanged: (val) {
+                                  ref
+                                      .read(workspaceFilterProvider.notifier)
+                                      .update(
+                                        (s) => s.copyWith(prioritizeInbox: val),
+                                      );
+                                },
+                              ),
+                            ],
+                          ),
                         ),
 
-                        const SizedBox(height: 18),
+                        const SizedBox(height: 16),
 
-                        // Quick Library Metrics Strip
+                        // Quick Library Metrics Strip (Full-bleed horizontal scroll with soft edge fade!)
                         statsAsync.when(
                           data: (stats) => _LibraryMetricsStrip(
                             stats: stats,
                             palette: palette,
+                            horizontalPad: horizontalPad,
+                            compact: width < 520,
                             onSelectInbox: () {
                               ref
                                   .read(workspaceFilterProvider.notifier)
                                   .update((s) => s.copyWith(location: 'new'));
+                            },
+                            onSelectLater: () {
+                              ref
+                                  .read(workspaceFilterProvider.notifier)
+                                  .update((s) => s.copyWith(location: 'later'));
                             },
                             onSelectAll: () {
                               ref
@@ -204,95 +213,137 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                                   .update((s) => s.copyWith(location: 'all'));
                             },
                           ),
-                          loading: () => const SizedBox(height: 58),
+                          loading: () => const SizedBox(height: 54),
                           error: (_, __) => const SizedBox.shrink(),
                         ),
 
-                        const SizedBox(height: 18),
+                        const SizedBox(height: 14),
 
-                        // Category Quick Tabs
-                        SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            children: _categoryTabs.map((tab) {
-                              final isActive = filter.category == tab.category;
-                              return Padding(
-                                padding: const EdgeInsets.only(right: 8),
-                                child: _CategoryTabChip(
-                                  label: tab.label,
-                                  icon: tab.icon,
-                                  isActive: isActive,
-                                  palette: palette,
-                                  onTap: () {
-                                    ref
-                                        .read(workspaceFilterProvider.notifier)
-                                        .update(
-                                          (s) => s.copyWith(
-                                            category: tab.category,
-                                          ),
-                                        );
-                                  },
+                        // Category Quick Tabs: ALL 4 fit cleanly on 1 single line with ZERO clipping!
+                        Padding(
+                          padding:
+                              EdgeInsets.symmetric(horizontal: horizontalPad),
+                          child: width < 540
+                              ? Row(
+                                  children: [
+                                    for (var i = 0;
+                                        i < _categoryTabs.length;
+                                        i++) ...[
+                                      if (i > 0) const SizedBox(width: 6),
+                                      Expanded(
+                                        flex: i == 3 ? 13 : 10,
+                                        child: _CategoryTabChip(
+                                          label: _categoryTabs[i].label,
+                                          icon: _categoryTabs[i].icon,
+                                          isActive: filter.category ==
+                                              _categoryTabs[i].category,
+                                          palette: palette,
+                                          compact: true,
+                                          onTap: () {
+                                            ref
+                                                .read(workspaceFilterProvider
+                                                    .notifier)
+                                                .update(
+                                                  (s) => s.copyWith(
+                                                    category: _categoryTabs[i]
+                                                        .category,
+                                                  ),
+                                                );
+                                          },
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                )
+                              : Row(
+                                  children: [
+                                    for (final tab in _categoryTabs)
+                                      Padding(
+                                        padding:
+                                            const EdgeInsets.only(right: 8),
+                                        child: _CategoryTabChip(
+                                          label: tab.label,
+                                          icon: tab.icon,
+                                          isActive:
+                                              filter.category == tab.category,
+                                          palette: palette,
+                                          onTap: () {
+                                            ref
+                                                .read(workspaceFilterProvider
+                                                    .notifier)
+                                                .update(
+                                                  (s) => s.copyWith(
+                                                    category: tab.category,
+                                                  ),
+                                                );
+                                          },
+                                        ),
+                                      ),
+                                  ],
                                 ),
-                              );
-                            }).toList(),
-                          ),
                         ),
 
                         const SizedBox(height: 12),
 
-                        // Horizontal Scrollable Top Tags Bar
+                        // Horizontal Scrollable Top Tags Bar (Full-bleed + Soft Edge Fade Mask!)
                         tagsAsync.when(
                           data: (tags) {
                             if (tags.isEmpty) return const SizedBox.shrink();
                             final topTags = tags.take(36).toList();
                             return SizedBox(
                               height: 32,
-                              child: ListView.separated(
-                                scrollDirection: Axis.horizontal,
-                                itemCount: topTags.length + 1,
-                                separatorBuilder: (_, __) =>
-                                    const SizedBox(width: 6),
-                                itemBuilder: (context, idx) {
-                                  if (idx == 0) {
-                                    final allActive = filter.tag == null;
+                              child: _EdgeFadeHorizontalScroll(
+                                child: ListView.separated(
+                                  scrollDirection: Axis.horizontal,
+                                  padding: EdgeInsets.only(
+                                    left: horizontalPad,
+                                    right: horizontalPad + 20,
+                                  ),
+                                  itemCount: topTags.length + 1,
+                                  separatorBuilder: (_, __) =>
+                                      const SizedBox(width: 6),
+                                  itemBuilder: (context, idx) {
+                                    if (idx == 0) {
+                                      final allActive = filter.tag == null;
+                                      return _TagFilterChip(
+                                        label: '全部标签',
+                                        count: null,
+                                        isActive: allActive,
+                                        palette: palette,
+                                        onTap: () {
+                                          ref
+                                              .read(workspaceFilterProvider
+                                                  .notifier)
+                                              .update(
+                                                (s) => s.copyWith(tag: null),
+                                              );
+                                        },
+                                      );
+                                    }
+                                    final tagStat = topTags[idx - 1];
+                                    final isActive =
+                                        filter.tag?.toLowerCase() ==
+                                            tagStat.key.toLowerCase();
                                     return _TagFilterChip(
-                                      label: '全部标签',
-                                      count: null,
-                                      isActive: allActive,
+                                      label: '#${tagStat.name}',
+                                      count: tagStat.totalCount,
+                                      isActive: isActive,
                                       palette: palette,
                                       onTap: () {
                                         ref
                                             .read(workspaceFilterProvider
                                                 .notifier)
                                             .update(
-                                              (s) => s.copyWith(tag: null),
+                                              (s) => s.copyWith(
+                                                tag: isActive
+                                                    ? null
+                                                    : tagStat.name,
+                                              ),
                                             );
                                       },
                                     );
-                                  }
-                                  final tagStat = topTags[idx - 1];
-                                  final isActive =
-                                      filter.tag?.toLowerCase() ==
-                                          tagStat.key.toLowerCase();
-                                  return _TagFilterChip(
-                                    label: '#${tagStat.name}',
-                                    count: tagStat.totalCount,
-                                    isActive: isActive,
-                                    palette: palette,
-                                    onTap: () {
-                                      ref
-                                          .read(
-                                              workspaceFilterProvider.notifier)
-                                          .update(
-                                            (s) => s.copyWith(
-                                              tag: isActive
-                                                  ? null
-                                                  : tagStat.name,
-                                            ),
-                                          );
-                                    },
-                                  );
-                                },
+                                  },
+                                ),
                               ),
                             );
                           },
@@ -530,16 +581,89 @@ class _PrioritizeInboxToggle extends StatelessWidget {
   }
 }
 
+/// Reactive horizontal scroll wrapper that applies a soft alpha fade mask at
+/// overflowing left/right edges so pills & metric cards never look harshly sliced!
+class _EdgeFadeHorizontalScroll extends StatefulWidget {
+  final Widget child;
+
+  const _EdgeFadeHorizontalScroll({required this.child});
+
+  @override
+  State<_EdgeFadeHorizontalScroll> createState() =>
+      _EdgeFadeHorizontalScrollState();
+}
+
+class _EdgeFadeHorizontalScrollState extends State<_EdgeFadeHorizontalScroll> {
+  bool _fadeLeft = false;
+  bool _fadeRight = true;
+
+  void _updateFromMetrics(ScrollMetrics m) {
+    if (m.axis != Axis.horizontal) return;
+    final nextLeft = m.pixels > 3.0;
+    final nextRight = m.maxScrollExtent > 3.0 && m.pixels < m.maxScrollExtent - 3.0;
+    if (nextLeft != _fadeLeft || nextRight != _fadeRight) {
+      setState(() {
+        _fadeLeft = nextLeft;
+        _fadeRight = nextRight;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return NotificationListener<ScrollMetricsNotification>(
+      onNotification: (n) {
+        _updateFromMetrics(n.metrics);
+        return false;
+      },
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (n) {
+          _updateFromMetrics(n.metrics);
+          return false;
+        },
+        child: ShaderMask(
+          blendMode: BlendMode.dstIn,
+          shaderCallback: (rect) {
+            return LinearGradient(
+              begin: Alignment.centerLeft,
+              end: Alignment.centerRight,
+              colors: [
+                _fadeLeft ? Colors.transparent : Colors.white,
+                Colors.white,
+                Colors.white,
+                _fadeRight ? Colors.transparent : Colors.white,
+              ],
+              stops: [
+                0.0,
+                _fadeLeft ? 0.055 : 0.0,
+                _fadeRight ? 0.89 : 1.0,
+                1.0,
+              ],
+            ).createShader(rect);
+          },
+          child: widget.child,
+        ),
+      ),
+    );
+  }
+}
+
 class _LibraryMetricsStrip extends StatelessWidget {
   final LibraryStats stats;
   final ReaderPalette palette;
+  final double horizontalPad;
+  final bool compact;
   final VoidCallback onSelectInbox;
+  final VoidCallback onSelectLater;
   final VoidCallback onSelectAll;
 
   const _LibraryMetricsStrip({
     required this.stats,
     required this.palette,
+    required this.horizontalPad,
+    this.compact = false,
     required this.onSelectInbox,
+    required this.onSelectLater,
     required this.onSelectAll,
   });
 
@@ -547,49 +671,62 @@ class _LibraryMetricsStrip extends StatelessWidget {
   Widget build(BuildContext context) {
     final inboxCount = stats.byLocation['new'] ?? 0;
     final laterCount = stats.byLocation['later'] ?? 0;
+    final gap = compact ? 8.0 : 10.0;
 
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: Row(
-        children: [
-          _MetricPillCard(
-            icon: LucideIcons.bookOpen,
-            label: '全部馆藏',
-            value: '${stats.totalDocuments}',
-            palette: palette,
-            onTap: onSelectAll,
-          ),
-          const SizedBox(width: 10),
-          _MetricPillCard(
-            icon: LucideIcons.inbox,
-            label: '收件箱待读',
-            value: '$inboxCount',
-            palette: palette,
-            highlightAccent: inboxCount > 0,
-            onTap: onSelectInbox,
-          ),
-          const SizedBox(width: 10),
-          _MetricPillCard(
-            icon: LucideIcons.clock,
-            label: '稍后读',
-            value: '$laterCount',
-            palette: palette,
-          ),
-          const SizedBox(width: 10),
-          _MetricPillCard(
-            icon: LucideIcons.highlighter,
-            label: '精华划线',
-            value: '${stats.totalHighlights}',
-            palette: palette,
-          ),
-          const SizedBox(width: 10),
-          _MetricPillCard(
-            icon: LucideIcons.tag,
-            label: '知识标签',
-            value: '${stats.totalTags}',
-            palette: palette,
-          ),
-        ],
+    return _EdgeFadeHorizontalScroll(
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: EdgeInsets.only(
+          left: horizontalPad,
+          right: horizontalPad + 22,
+        ),
+        child: Row(
+          children: [
+            _MetricPillCard(
+              icon: LucideIcons.bookOpen,
+              label: '全部馆藏',
+              value: '${stats.totalDocuments}',
+              palette: palette,
+              compact: compact,
+              onTap: onSelectAll,
+            ),
+            SizedBox(width: gap),
+            _MetricPillCard(
+              icon: LucideIcons.inbox,
+              label: '收件箱待读',
+              value: '$inboxCount',
+              palette: palette,
+              compact: compact,
+              highlightAccent: inboxCount > 0,
+              onTap: onSelectInbox,
+            ),
+            SizedBox(width: gap),
+            _MetricPillCard(
+              icon: LucideIcons.clock,
+              label: '稍后读',
+              value: '$laterCount',
+              palette: palette,
+              compact: compact,
+              onTap: onSelectLater,
+            ),
+            SizedBox(width: gap),
+            _MetricPillCard(
+              icon: LucideIcons.highlighter,
+              label: '精华划线',
+              value: '${stats.totalHighlights}',
+              palette: palette,
+              compact: compact,
+            ),
+            SizedBox(width: gap),
+            _MetricPillCard(
+              icon: LucideIcons.tag,
+              label: '知识标签',
+              value: '${stats.totalTags}',
+              palette: palette,
+              compact: compact,
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -601,6 +738,7 @@ class _MetricPillCard extends StatelessWidget {
   final String value;
   final ReaderPalette palette;
   final bool highlightAccent;
+  final bool compact;
   final VoidCallback? onTap;
 
   const _MetricPillCard({
@@ -609,6 +747,7 @@ class _MetricPillCard extends StatelessWidget {
     required this.value,
     required this.palette,
     this.highlightAccent = false,
+    this.compact = false,
     this.onTap,
   });
 
@@ -621,7 +760,10 @@ class _MetricPillCard extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(11),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 11 : 14,
+            vertical: compact ? 8 : 10,
+          ),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(11),
             border: Border.all(
@@ -634,8 +776,8 @@ class _MetricPillCard extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               Container(
-                width: 30,
-                height: 30,
+                width: compact ? 26 : 30,
+                height: compact ? 26 : 30,
                 decoration: BoxDecoration(
                   color: highlightAccent
                       ? palette.accentSoft
@@ -644,13 +786,13 @@ class _MetricPillCard extends StatelessWidget {
                 ),
                 child: Icon(
                   icon,
-                  size: 15,
+                  size: compact ? 13.5 : 15,
                   color: highlightAccent
                       ? palette.accent
                       : palette.textSecondary,
                 ),
               ),
-              const SizedBox(width: 10),
+              SizedBox(width: compact ? 8 : 10),
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
@@ -658,7 +800,7 @@ class _MetricPillCard extends StatelessWidget {
                   Text(
                     value,
                     style: TextStyle(
-                      fontSize: 15,
+                      fontSize: compact ? 14 : 15,
                       fontWeight: FontWeight.w700,
                       color: palette.textPrimary,
                     ),
@@ -666,7 +808,7 @@ class _MetricPillCard extends StatelessWidget {
                   Text(
                     label,
                     style: TextStyle(
-                      fontSize: 11,
+                      fontSize: compact ? 10.5 : 11,
                       color: palette.textMuted,
                     ),
                   ),
@@ -685,6 +827,7 @@ class _CategoryTabChip extends StatelessWidget {
   final IconData icon;
   final bool isActive;
   final ReaderPalette palette;
+  final bool compact;
   final VoidCallback onTap;
 
   const _CategoryTabChip({
@@ -692,11 +835,33 @@ class _CategoryTabChip extends StatelessWidget {
     required this.icon,
     required this.isActive,
     required this.palette,
+    this.compact = false,
     required this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
+    final content = Row(
+      mainAxisSize: MainAxisSize.min,
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Icon(
+          icon,
+          size: compact ? 13 : 14,
+          color: isActive ? palette.onAccent : palette.textSecondary,
+        ),
+        SizedBox(width: compact ? 4 : 6),
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: compact ? 12.2 : 13,
+            fontWeight: isActive ? FontWeight.w600 : FontWeight.w500,
+            color: isActive ? palette.onAccent : palette.textSecondary,
+          ),
+        ),
+      ],
+    );
+
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -704,7 +869,11 @@ class _CategoryTabChip extends StatelessWidget {
         borderRadius: BorderRadius.circular(9),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 150),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+          alignment: Alignment.center,
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 6 : 14,
+            vertical: 7,
+          ),
           decoration: BoxDecoration(
             color: isActive ? palette.accent : palette.surface,
             borderRadius: BorderRadius.circular(9),
@@ -712,25 +881,12 @@ class _CategoryTabChip extends StatelessWidget {
               color: isActive ? palette.accent : palette.border,
             ),
           ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                icon,
-                size: 14,
-                color: isActive ? palette.onAccent : palette.textSecondary,
-              ),
-              const SizedBox(width: 6),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: isActive ? FontWeight.w600 : FontWeight.w500,
-                  color: isActive ? palette.onAccent : palette.textSecondary,
-                ),
-              ),
-            ],
-          ),
+          child: compact
+              ? FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: content,
+                )
+              : content,
         ),
       ),
     );

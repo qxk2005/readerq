@@ -15,6 +15,18 @@ Pod::Spec.new do |s|
   s.script_phase = {
     :name => 'Build ReaderQ Rust Core (iOS/iPadOS)',
     :execution_position => :before_compile,
+    :input_files => [
+      '$(PODS_TARGET_SRCROOT)/../../../rust/Cargo.toml',
+      '$(PODS_TARGET_SRCROOT)/../../../rust/Cargo.lock',
+      '$(PODS_TARGET_SRCROOT)/../../../rust/src/lib.rs',
+      '$(PODS_TARGET_SRCROOT)/../../../rust/src/db.rs',
+      '$(PODS_TARGET_SRCROOT)/../../../rust/src/sync_ai.rs',
+      '$(PODS_TARGET_SRCROOT)/../../../rust/src/oss_vault.rs',
+      '$(PODS_TARGET_SRCROOT)/../../../rust/src/models.rs',
+      '$(PODS_TARGET_SRCROOT)/../../../rust/src/html_ast.rs',
+      '$(PODS_TARGET_SRCROOT)/../../../rust/src/fsrs_zen.rs',
+      '$(PODS_TARGET_SRCROOT)/../../../rust/src/compression.rs'
+    ],
     :output_files => ['$(BUILT_PRODUCTS_DIR)/readerq_rust_ios/libreaderq_core.a'],
     :script => <<-SCRIPT
       set -e
@@ -30,7 +42,12 @@ Pod::Spec.new do |s|
         TARGET="aarch64-apple-ios"
       fi
       cargo build --release --manifest-path "$RUST_MANIFEST" --target "$TARGET"
-      cp "$RUST_DIR/target/${TARGET}/release/libreaderq_core.a" "$OUT_DIR/libreaderq_core.a"
+      SRC_LIB="$RUST_DIR/target/${TARGET}/release/libreaderq_core.a"
+      DST_LIB="$OUT_DIR/libreaderq_core.a"
+      if [ ! -f "$DST_LIB" ] || ! cmp -s "$SRC_LIB" "$DST_LIB"; then
+        cp "$SRC_LIB" "$DST_LIB"
+        touch "$REAL_POD_DIR/Classes/readerq_ffi.c"
+      fi
     SCRIPT
   }
 

@@ -745,9 +745,10 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   // ===========================================================================
   Widget _buildApiAndAiTab(ReaderPalette palette, AppSettings settings) {
     const modelPresets = [
-      ('gpt-4o-mini', 'GPT-4o mini'),
+      ('deepseek-v4-flash', 'DeepSeek-V4 Flash'),
       ('deepseek-chat', 'DeepSeek-V3 (chat)'),
       ('deepseek-reasoner', 'DeepSeek-R1 (reasoner)'),
+      ('gpt-4o-mini', 'GPT-4o mini'),
     ];
 
     final isApple = IcloudConfigSyncService.instance.isApplePlatform;
