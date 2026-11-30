@@ -27,6 +27,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.27.4'
           channel: stable
       - name: Build Windows Release
         working-directory: flutter_app
@@ -48,6 +49,7 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.27.4'
           channel: stable
       - name: Build macOS & Unsigned iOS/iPadOS App
         working-directory: flutter_app
@@ -78,6 +80,7 @@ jobs:
         run: cargo install cargo-ndk
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.27.4'
           channel: stable
       - name: Build Android APKs
         working-directory: flutter_app

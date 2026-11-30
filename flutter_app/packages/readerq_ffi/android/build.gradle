@@ -55,6 +55,9 @@ android {
 tasks.register("buildRustAndroid", Exec) {
     def rustDir = file("../../../rust")
     def jniOutDir = file("src/main/jniLibs")
+    inputs.dir("${rustDir}/src")
+    inputs.files("${rustDir}/Cargo.toml", "${rustDir}/Cargo.lock")
+    outputs.dir(jniOutDir)
     workingDir rustDir
     environment "PATH", "${System.getProperty('user.home')}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${System.getenv('PATH')}"
     def sdkDir = android.sdkDirectory

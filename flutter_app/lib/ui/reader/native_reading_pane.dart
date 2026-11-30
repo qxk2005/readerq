@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:ui' show DisplayFeatureType;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/foundation.dart';
@@ -19,7 +18,6 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../models/reader_models.dart';
-import '../../services/ios_duo_shell_service.dart';
 import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
@@ -208,62 +206,12 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     });
   }
 
-  bool _hasVerticalFoldHinge(BuildContext context) {
-    final mq = MediaQuery.of(context);
-    for (final f in mq.displayFeatures) {
-      final isVertical = f.bounds.height >= mq.size.height * 0.7 &&
-          f.bounds.left > 120 &&
-          f.bounds.right < mq.size.width - 120;
-      if (isVertical &&
-          (f.type == DisplayFeatureType.hinge ||
-              f.type == DisplayFeatureType.fold)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   void _openOrToggleInspector(BuildContext context, {String tab = 'notebook'}) {
-    final duoState = ref.read(duoShellStateProvider);
-    if (duoState.isVerticalBarActive) {
-      // Both unfolded inner screen AND folded outer cover screen switch in-place with zero modal sheets & zero blank margin!
-      final cur = ref.read(rightInspectorTabProvider);
-      ref.read(rightInspectorTabProvider.notifier).state =
-          (cur == tab) ? null : tab;
-      return;
-    }
-
-    final width = MediaQuery.sizeOf(context).width;
-    final hasHinge = _hasVerticalFoldHinge(context);
-
-    if (width >= 980 && !hasHinge) {
-      final cur = ref.read(rightInspectorTabProvider);
-      ref.read(rightInspectorTabProvider.notifier).state =
-          (cur == tab) ? null : tab;
-      return;
-    }
-
-    final side = width < 640 ? ShadSheetSide.bottom : ShadSheetSide.right;
-    showShadSheet<void>(
-      context: context,
-      side: side,
-      builder: (sheetCtx) {
-        final mq = MediaQuery.of(sheetCtx);
-        return Material(
-          color: Colors.transparent,
-          child: SizedBox(
-            width: side == ShadSheetSide.right ? 380 : mq.size.width,
-            height: side == ShadSheetSide.bottom
-                ? mq.size.height * 0.86
-                : mq.size.height,
-            child: InspectorPanels(
-              initialTab: tab,
-              isSheet: true,
-            ),
-          ),
-        );
-      },
-    );
+    // Unified across all 6 platforms (iPhone duo, Android Slab/Foldable, iPad, macOS, Windows):
+    // Switches in-place via `_DuoBookRightReadingStage` (< 980dp / foldables / phones) or 3rd column (>= 980dp desktop) with zero modal sheets & zero blank margin!
+    final cur = ref.read(rightInspectorTabProvider);
+    ref.read(rightInspectorTabProvider.notifier).state =
+        (cur == tab) ? null : tab;
   }
 
   void _askGhostReaderAboutSelection(BuildContext context, String text) {
@@ -271,20 +219,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     if (trimmed.isEmpty) return;
     final prompt = '请结合本文上下文，用通俗清晰的语言深入解析以下片段：\n\n「$trimmed」';
     ref.read(pendingGhostReaderPromptProvider.notifier).state = prompt;
-
-    final duoState = ref.read(duoShellStateProvider);
-    if (duoState.isVerticalBarActive) {
-      ref.read(rightInspectorTabProvider.notifier).state = 'ai';
-      return;
-    }
-
-    final width = MediaQuery.sizeOf(context).width;
-    final hasHinge = _hasVerticalFoldHinge(context);
-    if (width >= 980 && !hasHinge) {
-      ref.read(rightInspectorTabProvider.notifier).state = 'ai';
-    } else {
-      _openOrToggleInspector(context, tab: 'ai');
-    }
+    ref.read(rightInspectorTabProvider.notifier).state = 'ai';
   }
 
   ({int? start, int? end}) _locateSubstringOffsets(

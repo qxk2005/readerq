@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
+import 'dart:ui'
+    show DisplayFeature, DisplayFeatureState, DisplayFeatureType, ImageFilter;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -428,7 +429,7 @@ class _AdaptiveWorkspaceShellState
               (curNav == 'settings' || curNav == 'highlights')
                   ? 'library'
                   : curNav;
-        } else if (next == null && duoState.isVerticalBarActive) {
+        } else if (next == null) {
           if (ref.read(rightInspectorTabProvider) != null) {
             ref.read(rightInspectorTabProvider.notifier).state = null;
           }
@@ -524,13 +525,34 @@ class _AdaptiveWorkspaceShellState
     );
   }
 
+  void _selectMainWorkspaceTab(String tab) {
+    _dismissAnyModalRoutes();
+    final prevTab = ref.read(workspaceFilterProvider).navTab;
+    _duoReadingOriginTab =
+        (tab == 'settings' || tab == 'highlights') ? 'library' : tab;
+    ref
+        .read(workspaceFilterProvider.notifier)
+        .update((s) => s.copyWith(navTab: tab));
+    ref.read(rightInspectorTabProvider.notifier).state = null;
+    if (tab == 'home' ||
+        tab == 'zen' ||
+        tab == 'review' ||
+        tab == 'settings' ||
+        tab == 'highlights') {
+      ref.read(activeDocumentProvider.notifier).selectDocument(null);
+    } else if (prevTab != 'library') {
+      ref.read(activeDocumentProvider.notifier).selectDocument(null);
+      _autoPreloadedFilterKey = null;
+    }
+  }
+
   void _ensureDuoUnfoldContinuity({
-    required DuoShellState duoState,
+    required bool isBookSplitDevice,
     required WorkspaceFilter filter,
     required ActiveDocumentState activeDoc,
     required bool isScreenWideUnfolded,
   }) {
-    if (!duoState.isVerticalBarActive || !isScreenWideUnfolded) {
+    if (!isBookSplitDevice || !isScreenWideUnfolded) {
       _autoPreloadedFilterKey = null;
       return;
     }
@@ -586,17 +608,20 @@ class _AdaptiveWorkspaceShellState
     final isIosDuoMode = duoState.isVerticalBarActive;
     final isDuoUnfolded =
         isIosDuoMode && (duoState.isUnfolded || size.width >= 620);
+    final isAndroidFoldableBook = !isIosDuoMode && verticalHinge != null;
 
-    if (isIosDuoMode) {
-      // Keep watch on documentListProvider so unfolding onto inner screen auto-populates right page as soon as list loads
+    if (isIosDuoMode || isAndroidFoldableBook) {
+      // Keep watch on documentListProvider so unfolding onto inner screen auto-populates right page on Library tab
       ref.watch(documentListProvider.select((s) => s.items.length));
       _ensureDuoUnfoldContinuity(
-        duoState: duoState,
+        isBookSplitDevice: true,
         filter: filter,
         activeDoc: activeDoc,
-        isScreenWideUnfolded: isDuoUnfolded,
+        isScreenWideUnfolded: isIosDuoMode ? isDuoUnfolded : true,
       );
+    }
 
+    if (isIosDuoMode) {
       final isInReadingContext = activeDoc.selectedId != null;
 
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -628,14 +653,14 @@ class _AdaptiveWorkspaceShellState
     final bool showMasterpieceCanvas = settings.isWallpaperEnabled &&
         (activeDoc.selectedId == null ||
             (isDuoUnfolded && !duoLeftCollapsed) ||
+            isAndroidFoldableBook ||
             (!isIosDuoMode && !isCompactPhone));
 
     return PopScope(
-      canPop: activeDoc.selectedId == null &&
-          (!isIosDuoMode || rightTab == null),
+      canPop: activeDoc.selectedId == null && rightTab == null,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
-        if (isIosDuoMode && rightTab != null) {
+        if (rightTab != null) {
           ref.read(rightInspectorTabProvider.notifier).state = null;
         } else if (activeDoc.selectedId != null) {
           ref.read(activeDocumentProvider.notifier).selectDocument(null);
@@ -648,21 +673,18 @@ class _AdaptiveWorkspaceShellState
         wallpaperMode: settings.wallpaperMode,
         child: Scaffold(
           backgroundColor: palette.background,
+          extendBody: isCompactPhone && activeDoc.selectedId == null,
           // Never show bottom bar on iPhone duo — right-hand Liquid Glass vertical bar owns navigation!
           bottomNavigationBar: isCompactPhone && activeDoc.selectedId == null
               ? _CompactCapsuleBottomBar(
                   palette: palette,
                   currentTab: filter.navTab,
-                  onSelectTab: (tab) {
-                    ref.read(workspaceFilterProvider.notifier).update(
-                          (s) => s.copyWith(navTab: tab),
-                        );
-                  },
+                  onSelectTab: _selectMainWorkspaceTab,
                 )
               : null,
           body: Stack(
             children: [
-              // Layer 0: Full-bleed World Masterpiece Canvas (extends beneath iOS 27 Liquid Glass Vertical Bar!)
+              // Layer 0: Full-bleed World Masterpiece Canvas (extends beneath iOS 27 Liquid Glass Vertical Bar & Android Floating Capsule!)
               if (settings.isWallpaperEnabled)
                 Positioned.fill(
                   child: AnimatedOpacity(
@@ -702,12 +724,19 @@ class _AdaptiveWorkspaceShellState
                           ))
                     : isCompactPhone
                         ? _buildCompactPhoneStack(
-                            palette, filter, activeDoc, isTabletop)
+                            palette,
+                            filter,
+                            activeDoc,
+                            rightTab,
+                            isTabletop,
+                          )
                         : verticalHinge != null
                             ? _buildFoldableHingeSplitLayout(
+                                mq: mq,
                                 palette: palette,
                                 filter: filter,
                                 activeDoc: activeDoc,
+                                rightTab: rightTab,
                                 hinge: verticalHinge,
                                 isTabletop: isTabletop,
                               )
@@ -1070,41 +1099,66 @@ class _AdaptiveWorkspaceShellState
     );
   }
 
-  /// 1. Regular iPhone & OPPO ColorOS Slab Phone (`< 600dp`): Full SafeArea + Single-Pane Stack
+  /// 1. Regular iPhone & Android ColorOS Slab Phone (`< 600dp`):
+  /// - Full-bleed Masterpiece + Floating Frosted-Glass Bottom Capsule Bar (`extendBody: true`) when browsing
+  /// - Pure Reading Paper + Full-Width In-Place `AI 导师 / 划线笔记 / 文章信息` Switching (`_DuoBookRightReadingStage`) when reading
   Widget _buildCompactPhoneStack(
     ReaderPalette palette,
     WorkspaceFilter filter,
     ActiveDocumentState activeDoc,
+    String? rightTab,
     bool isTabletop,
   ) {
     if (activeDoc.selectedId != null) {
       return SafeArea(
         bottom: false,
-        child: NativeReadingPane(
-          isFoldableTabletop: isTabletop,
-          onBack: () =>
-              ref.read(activeDocumentProvider.notifier).selectDocument(null),
+        child: _DuoBookRightReadingStage(
+          palette: palette,
+          inspectorTab: rightTab,
+          onCloseInspector: () =>
+              ref.read(rightInspectorTabProvider.notifier).state = null,
+          readerPage: NativeReadingPane(
+            key: _sharedDuoReaderKey,
+            isFoldableTabletop: isTabletop,
+            onBack: () =>
+                ref.read(activeDocumentProvider.notifier).selectDocument(null),
+          ),
         ),
       );
     }
 
+    final allowBleedUnderBottomPill =
+        filter.navTab == 'home' || filter.navTab == 'settings';
+
     return SafeArea(
-      bottom: false,
+      bottom: !allowBleedUnderBottomPill,
       child: switch (filter.navTab) {
         'home' => HomeFeedView(
-            onOpenDocument: (d) =>
-                ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
+            key: _sharedDuoHomeKey,
+            onOpenDocument: (d) {
+              _duoReadingOriginTab = 'home';
+              ref.read(activeDocumentProvider.notifier).selectDocument(d.id);
+            },
           ),
         'library' => DocumentListPane(
-            onDocumentSelected: (d) =>
-                ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
+            key: _sharedDuoLibraryKey,
+            onDocumentSelected: (d) {
+              _duoReadingOriginTab = 'library';
+              ref.read(activeDocumentProvider.notifier).selectDocument(d.id);
+            },
           ),
         'zen' => ZenReadView(
-            onOpenDocument: (d) =>
-                ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
+            key: _sharedDuoZenKey,
+            preferMainWorkspaceOnOpen: true,
+            onOpenDocument: (d) {
+              _duoReadingOriginTab = 'zen';
+              ref.read(activeDocumentProvider.notifier).selectDocument(d.id);
+            },
           ),
         'review' => DailyReviewView(
+            key: _sharedDuoReviewKey,
             onJumpToDocument: (docId, offset) {
+              _duoReadingOriginTab = 'review';
               ref
                   .read(activeDocumentProvider.notifier)
                   .selectDocument(docId, jumpToOffset: offset);
@@ -1113,87 +1167,227 @@ class _AdaptiveWorkspaceShellState
         'highlights' => const InspectorPanels(initialTab: 'notebook'),
         'settings' => const SettingsView(),
         _ => HomeFeedView(
-            onOpenDocument: (d) =>
-                ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
+            key: _sharedDuoHomeKey,
+            onOpenDocument: (d) {
+              _duoReadingOriginTab = 'home';
+              ref.read(activeDocumentProvider.notifier).selectDocument(d.id);
+            },
           ),
       },
     );
   }
 
-  /// 2. Android Foldable Inner Screen & Surface Duo: Exact Physical Hinge Alignment!
+  /// 2. Android Foldable Inner Screen (`OPPO Find N / Galaxy Fold / Pixel Fold / Surface Duo`):
+  /// Full parity with `iPhone duo` Unfolded Book Architecture:
+  /// - When not reading on `home / zen / review / settings / highlights`: Full-width dual-screen gallery stage over World Masterpiece!
+  /// - When reading (`selectedId != null`) or in `library`: Left half = Locked Origin List (Frosted Glass), Right half = Pure Reading Paper + In-Pane AI/Notebook/Info!
   Widget _buildFoldableHingeSplitLayout({
+    required MediaQueryData mq,
     required ReaderPalette palette,
     required WorkspaceFilter filter,
     required ActiveDocumentState activeDoc,
+    required String? rightTab,
     required DisplayFeature hinge,
     required bool isTabletop,
   }) {
-    final leftWidth = hinge.bounds.left;
-    final hingeGap = hinge.bounds.width.clamp(1.0, 48.0);
+    final isFullStageOnly = (filter.navTab == 'home' ||
+            filter.navTab == 'zen' ||
+            filter.navTab == 'review' ||
+            filter.navTab == 'settings' ||
+            filter.navTab == 'highlights') &&
+        activeDoc.selectedId == null;
 
-    return SafeArea(
-      child: Row(
-        children: [
-          SizedBox(
-            width: leftWidth,
-            child: Row(
-              children: [
-                _SideNavigationRail(
-                  palette: palette,
-                  currentTab: filter.navTab,
-                  isMacOS: false,
-                  onSelectTab: (tab) {
-                    ref.read(workspaceFilterProvider.notifier).update(
-                          (s) => s.copyWith(navTab: tab),
-                        );
-                  },
-                  onAddUrl: _showSaveUrlDialog,
-                  onCommandPalette: _showCommandPalette,
-                ),
-                VerticalDivider(width: 1, thickness: 1, color: palette.border),
-                Expanded(
-                  child: switch (filter.navTab) {
-                    'home' => HomeFeedView(
-                        onOpenDocument: (d) => ref
-                            .read(activeDocumentProvider.notifier)
-                            .selectDocument(d.id),
-                      ),
-                    'zen' => ZenReadView(
-                        onOpenDocument: (d) => ref
-                            .read(activeDocumentProvider.notifier)
-                            .selectDocument(d.id),
-                      ),
-                    'review' => DailyReviewView(
-                        onJumpToDocument: (docId, offset) => ref
-                            .read(activeDocumentProvider.notifier)
-                            .selectDocument(docId, jumpToOffset: offset),
-                      ),
-                    'settings' => const SettingsView(),
-                    'highlights' =>
-                      const InspectorPanels(initialTab: 'notebook'),
-                    _ => DocumentListPane(
-                        onDocumentSelected: (d) => ref
-                            .read(activeDocumentProvider.notifier)
-                            .selectDocument(d.id),
-                      ),
-                  },
-                ),
-              ],
+    final navRail = _SideNavigationRail(
+      palette: palette,
+      currentTab: filter.navTab,
+      isMacOS: false,
+      onSelectTab: _selectMainWorkspaceTab,
+      onAddUrl: _showSaveUrlDialog,
+      onCommandPalette: _showCommandPalette,
+    );
+
+    if (isFullStageOnly) {
+      return SafeArea(
+        bottom: false,
+        child: Row(
+          children: [
+            navRail,
+            Expanded(
+              child: switch (filter.navTab) {
+                'home' => HomeFeedView(
+                    key: _sharedDuoHomeKey,
+                    onOpenDocument: (d) {
+                      _duoReadingOriginTab = 'home';
+                      ref
+                          .read(activeDocumentProvider.notifier)
+                          .selectDocument(d.id);
+                    },
+                  ),
+                'zen' => ZenReadView(
+                    key: _sharedDuoZenKey,
+                    preferMainWorkspaceOnOpen: true,
+                    onOpenDocument: (d) {
+                      _duoReadingOriginTab = 'zen';
+                      ref
+                          .read(activeDocumentProvider.notifier)
+                          .selectDocument(d.id);
+                    },
+                  ),
+                'review' => DailyReviewView(
+                    key: _sharedDuoReviewKey,
+                    onJumpToDocument: (docId, offset) {
+                      _duoReadingOriginTab = 'review';
+                      ref
+                          .read(activeDocumentProvider.notifier)
+                          .selectDocument(docId, jumpToOffset: offset);
+                    },
+                  ),
+                'highlights' => const InspectorPanels(initialTab: 'notebook'),
+                _ => const SettingsView(),
+              },
             ),
-          ),
-          Container(
-            width: hingeGap,
-            color: palette.sidebarBg,
-          ),
-          Expanded(
-            child: NativeReadingPane(isFoldableTabletop: isTabletop),
-          ),
-        ],
+          ],
+        ),
+      );
+    }
+
+    final originTab = (activeDoc.selectedId != null)
+        ? _duoReadingOriginTab
+        : ((filter.navTab == 'settings' || filter.navTab == 'highlights')
+            ? 'library'
+            : filter.navTab);
+
+    final companionPage = _DuoBookOriginListPage(
+      originTab: originTab,
+      homeKey: _sharedDuoHomeKey,
+      libraryKey: _sharedDuoLibraryKey,
+      zenKey: _sharedDuoZenKey,
+      reviewKey: _sharedDuoReviewKey,
+    );
+
+    final rightBookPage = _DuoBookRightReadingStage(
+      palette: palette,
+      inspectorTab: rightTab,
+      onCloseInspector: () =>
+          ref.read(rightInspectorTabProvider.notifier).state = null,
+      readerPage: NativeReadingPane(
+        key: _sharedDuoReaderKey,
+        isFoldableTabletop: isTabletop,
+        onBack: activeDoc.selectedId != null
+            ? () =>
+                ref.read(activeDocumentProvider.notifier).selectDocument(null)
+            : null,
+      ),
+    );
+
+    final gutterWidth = hinge.bounds.width.clamp(10.0, 32.0);
+    final foldCreaseGutter = _PaneDragDivider(
+      palette: palette,
+      width: gutterWidth,
+      isFoldCrease: true,
+      onDragDelta: (dx) {
+        setState(() {
+          _duoSplitDelta = (_duoSplitDelta + dx).clamp(-140.0, 140.0);
+        });
+      },
+    );
+
+    return LayoutBuilder(
+      builder: (context, fullConstraints) {
+        final fullSceneW = fullConstraints.maxWidth;
+        final availW = (fullSceneW - mq.padding.left - mq.padding.right)
+            .clamp(480.0, fullSceneW);
+        final minLeft = (availW * 0.36).clamp(288.0, 360.0);
+        final maxLeft = (availW * 0.60).clamp(minLeft, 580.0);
+        final naturalLeftWidth = (hinge.bounds.center.dx -
+                mq.padding.left -
+                gutterWidth * 0.5 +
+                _duoSplitDelta)
+            .clamp(minLeft, maxLeft);
+        final rightPaperStartX =
+            mq.padding.left + naturalLeftWidth + gutterWidth * 0.5;
+
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            Positioned(
+              left: rightPaperStartX.clamp(0.0, fullSceneW),
+              right: 0,
+              top: 0,
+              bottom: 0,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: palette.background,
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(
+                        alpha: palette.isDark ? 0.34 : 0.12,
+                      ),
+                      blurRadius: 16,
+                      offset: const Offset(-4, 0),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            SafeArea(
+              bottom: false,
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: naturalLeftWidth,
+                    child: Row(
+                      children: [
+                        navRail,
+                        Expanded(child: companionPage),
+                      ],
+                    ),
+                  ),
+                  foldCreaseGutter,
+                  Expanded(child: rightBookPage),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildDesktopReadingStage({
+    required ReaderPalette palette,
+    required String? rightTab,
+    required bool isTabletop,
+    required double screenWidth,
+    required VoidCallback? onBack,
+  }) {
+    final readerPane = NativeReadingPane(
+      key: _sharedDuoReaderKey,
+      isFoldableTabletop: isTabletop,
+      onBack: onBack,
+    );
+    if (screenWidth < 980) {
+      return _DuoBookRightReadingStage(
+        palette: palette,
+        inspectorTab: rightTab,
+        onCloseInspector: () =>
+            ref.read(rightInspectorTabProvider.notifier).state = null,
+        readerPage: readerPane,
+      );
+    }
+    return MasterpieceGlassScope(
+      enabled: false,
+      glassOpacity: 0.82,
+      child: ColoredBox(
+        color: palette.background,
+        child: readerPane,
       ),
     );
   }
 
   /// 3. iPad, macOS & Windows PC (`>= 600dp`): Linear / Readwise Reader Multi-Pane Resizable Workspace
+  /// - Left Rail & Browse List: Optical Frosted Glass over World Masterpiece
+  /// - Center Reading Stage & Right Companion Column (`>= 980dp`): Pure Opaque Reading Paper!
   Widget _buildDesktopAndTabletWorkspace({
     required ReaderPalette palette,
     required WorkspaceFilter filter,
@@ -1206,40 +1400,40 @@ class _AdaptiveWorkspaceShellState
     final isFullStageTab = filter.navTab == 'zen' ||
         filter.navTab == 'review' ||
         filter.navTab == 'settings' ||
+        filter.navTab == 'highlights' ||
         (filter.navTab == 'home' && activeDoc.selectedId == null);
+    final glassScope = MasterpieceGlassScope.of(context);
 
     return SafeArea(
       top: !_isMacOS,
       child: Row(
         children: [
-          if (!sidebarCollapsed) ...[
+          if (!sidebarCollapsed)
             _SideNavigationRail(
               palette: palette,
               currentTab: filter.navTab,
               isMacOS: _isMacOS,
-              onSelectTab: (tab) {
-                ref.read(workspaceFilterProvider.notifier).update(
-                      (s) => s.copyWith(navTab: tab),
-                    );
-                if (tab == 'home') {
-                  ref
-                      .read(activeDocumentProvider.notifier)
-                      .selectDocument(null);
-                }
-              },
+              onSelectTab: _selectMainWorkspaceTab,
               onAddUrl: _showSaveUrlDialog,
               onCommandPalette: _showCommandPalette,
             ),
-            VerticalDivider(width: 1, thickness: 1, color: palette.border),
-          ],
           if (!sidebarCollapsed && !isFullStageTab && screenWidth >= 760) ...[
             SizedBox(
               width: _docListWidth.clamp(250.0, screenWidth * 0.42),
-              child: DocumentListPane(
-                onDocumentSelected: (d) => ref
-                    .read(activeDocumentProvider.notifier)
-                    .selectDocument(d.id),
-              ),
+              child: filter.navTab == 'home'
+                  ? HomeFeedView(
+                      key: _sharedDuoHomeKey,
+                      compactTopPadding: true,
+                      onOpenDocument: (d) => ref
+                          .read(activeDocumentProvider.notifier)
+                          .selectDocument(d.id),
+                    )
+                  : DocumentListPane(
+                      key: _sharedDuoLibraryKey,
+                      onDocumentSelected: (d) => ref
+                          .read(activeDocumentProvider.notifier)
+                          .selectDocument(d.id),
+                    ),
             ),
             _PaneDragDivider(
               palette: palette,
@@ -1255,62 +1449,85 @@ class _AdaptiveWorkspaceShellState
             child: Column(
               children: [
                 if (sidebarCollapsed)
-                  Container(
-                    height: 44,
-                    padding: EdgeInsets.only(
-                      left: _isMacOS ? 78 : 12,
-                      right: 12,
-                    ),
-                    decoration: BoxDecoration(
-                      color: palette.sidebarBg,
-                      border: Border(
-                        bottom: BorderSide(color: palette.border),
+                  FrostedGlassSurface(
+                    palette: palette,
+                    blurSigma: 22,
+                    opacityBoost: 0.05,
+                    showShadow: false,
+                    borderRadius: BorderRadius.zero,
+                    customFillColor: glassScope.enabled
+                        ? null
+                        : palette.sidebarBg,
+                    customBorderColor: Colors.transparent,
+                    child: Container(
+                      height: 44,
+                      padding: EdgeInsets.only(
+                        left: _isMacOS ? 78 : 12,
+                        right: 12,
                       ),
-                    ),
-                    child: Row(
-                      children: [
-                        IconButton(
-                          tooltip: '展开左侧导航栏 ([)',
-                          icon: Icon(LucideIcons.panelLeftOpen,
-                              size: 17, color: palette.textSecondary),
-                          onPressed: () => ref
-                              .read(leftSidebarCollapsedProvider.notifier)
-                              .state = false,
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          'ReaderQ',
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: palette.textSecondary,
+                      decoration: BoxDecoration(
+                        border: Border(
+                          bottom: BorderSide(
+                            color: glassScope.enabled
+                                ? palette.glassRimBorder
+                                : palette.border,
                           ),
                         ),
-                      ],
+                      ),
+                      child: Row(
+                        children: [
+                          IconButton(
+                            tooltip: '展开左侧导航栏 ([)',
+                            icon: Icon(LucideIcons.panelLeftOpen,
+                                size: 17, color: palette.textSecondary),
+                            onPressed: () => ref
+                                .read(leftSidebarCollapsedProvider.notifier)
+                                .state = false,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            'ReaderQ',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: palette.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 Expanded(
                   child: switch (filter.navTab) {
                     'zen' => activeDoc.selectedId != null
-                        ? NativeReadingPane(
-                            isFoldableTabletop: isTabletop,
+                        ? _buildDesktopReadingStage(
+                            palette: palette,
+                            rightTab: rightTab,
+                            isTabletop: isTabletop,
+                            screenWidth: screenWidth,
                             onBack: () => ref
                                 .read(activeDocumentProvider.notifier)
                                 .selectDocument(null),
                           )
                         : ZenReadView(
+                            key: _sharedDuoZenKey,
+                            preferMainWorkspaceOnOpen: true,
                             onOpenDocument: (d) => ref
                                 .read(activeDocumentProvider.notifier)
                                 .selectDocument(d.id),
                           ),
                     'review' => activeDoc.selectedId != null
-                        ? NativeReadingPane(
-                            isFoldableTabletop: isTabletop,
+                        ? _buildDesktopReadingStage(
+                            palette: palette,
+                            rightTab: rightTab,
+                            isTabletop: isTabletop,
+                            screenWidth: screenWidth,
                             onBack: () => ref
                                 .read(activeDocumentProvider.notifier)
                                 .selectDocument(null),
                           )
                         : DailyReviewView(
+                            key: _sharedDuoReviewKey,
                             onJumpToDocument: (docId, offset) => ref
                                 .read(activeDocumentProvider.notifier)
                                 .selectDocument(docId, jumpToOffset: offset),
@@ -1319,25 +1536,33 @@ class _AdaptiveWorkspaceShellState
                     'highlights' =>
                       const InspectorPanels(initialTab: 'notebook'),
                     'home' => activeDoc.selectedId != null
-                        ? NativeReadingPane(
-                            isFoldableTabletop: isTabletop,
+                        ? _buildDesktopReadingStage(
+                            palette: palette,
+                            rightTab: rightTab,
+                            isTabletop: isTabletop,
+                            screenWidth: screenWidth,
                             onBack: () => ref
                                 .read(activeDocumentProvider.notifier)
                                 .selectDocument(null),
                           )
                         : HomeFeedView(
+                            key: _sharedDuoHomeKey,
                             onOpenDocument: (d) => ref
                                 .read(activeDocumentProvider.notifier)
                                 .selectDocument(d.id),
                           ),
                     _ => screenWidth < 760 && activeDoc.selectedId == null
                         ? DocumentListPane(
+                            key: _sharedDuoLibraryKey,
                             onDocumentSelected: (d) => ref
                                 .read(activeDocumentProvider.notifier)
                                 .selectDocument(d.id),
                           )
-                        : NativeReadingPane(
-                            isFoldableTabletop: isTabletop,
+                        : _buildDesktopReadingStage(
+                            palette: palette,
+                            rightTab: rightTab,
+                            isTabletop: isTabletop,
+                            screenWidth: screenWidth,
                             onBack: screenWidth < 760
                                 ? () => ref
                                     .read(activeDocumentProvider.notifier)
@@ -1361,7 +1586,23 @@ class _AdaptiveWorkspaceShellState
             ),
             SizedBox(
               width: _rightPaneWidth,
-              child: InspectorPanels(initialTab: rightTab),
+              child: MasterpieceGlassScope(
+                enabled: activeDoc.selectedId == null && glassScope.enabled,
+                glassOpacity: glassScope.glassOpacity,
+                artwork: glassScope.artwork,
+                wallpaperMode: glassScope.wallpaperMode,
+                child: ColoredBox(
+                  color: activeDoc.selectedId != null
+                      ? palette.background
+                      : Colors.transparent,
+                  child: InspectorPanels(
+                    initialTab: rightTab,
+                    onClose: () =>
+                        ref.read(rightInspectorTabProvider.notifier).state =
+                            null,
+                  ),
+                ),
+              ),
             ),
           ],
         ],
@@ -1507,7 +1748,7 @@ class _PaneDragDivider extends StatelessWidget {
   }
 }
 
-/// Sleek Linear-style vertical rail (never overflows, traffic-light safe on macOS)
+/// Sleek Linear-style vertical rail (never overflows, traffic-light safe on macOS, Optical Frosted Glass over World Masterpiece)
 class _SideNavigationRail extends ConsumerWidget {
   final ReaderPalette palette;
   final String currentTab;
@@ -1527,6 +1768,7 @@ class _SideNavigationRail extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final glassScope = MasterpieceGlassScope.of(context);
     final items = const [
       ('home', '首页', LucideIcons.compass),
       ('library', '文库', LucideIcons.inbox),
@@ -1536,14 +1778,23 @@ class _SideNavigationRail extends ConsumerWidget {
       ('settings', '设置', LucideIcons.settings),
     ];
 
-    return Container(
+    final railBody = Container(
       width: 68,
-      color: palette.sidebarBg,
+      decoration: BoxDecoration(
+        color: glassScope.enabled
+            ? palette.glassFill(glassScope.glassOpacity, boost: 0.04)
+            : palette.sidebarBg,
+        border: Border(
+          right: BorderSide(
+            color: glassScope.enabled ? palette.glassRimBorder : palette.border,
+          ),
+        ),
+      ),
       padding: EdgeInsets.only(top: isMacOS ? 38 : 12, bottom: 12),
       child: Column(
         children: [
           Tooltip(
-            message: '命令面板 (⌘K)',
+            message: '命令面板 (⌘K / Ctrl+K)',
             child: InkWell(
               borderRadius: BorderRadius.circular(10),
               onTap: onCommandPalette,
@@ -1568,7 +1819,7 @@ class _SideNavigationRail extends ConsumerWidget {
           ),
           const SizedBox(height: 10),
           IconButton(
-            tooltip: '收录新链接 (⌘N)',
+            tooltip: '收录新链接 (⌘N / Ctrl+N)',
             onPressed: onAddUrl,
             icon: Icon(LucideIcons.plus, size: 18, color: palette.textPrimary),
           ),
@@ -1587,7 +1838,10 @@ class _SideNavigationRail extends ConsumerWidget {
                         padding: const EdgeInsets.symmetric(vertical: 8),
                         decoration: BoxDecoration(
                           color: currentTab == id
-                              ? palette.accentSoft
+                              ? (glassScope.enabled
+                                  ? palette
+                                      .glassSelectedFill(glassScope.glassOpacity)
+                                  : palette.accentSoft)
                               : Colors.transparent,
                           borderRadius: BorderRadius.circular(10),
                         ),
@@ -1623,14 +1877,14 @@ class _SideNavigationRail extends ConsumerWidget {
             ),
           ),
           IconButton(
-            tooltip: '同步 Readwise (⌘⇧S)',
+            tooltip: '同步 Readwise (⌘⇧S / Ctrl+Shift+S)',
             onPressed: () =>
                 ref.read(syncControllerProvider.notifier).startSync(),
             icon: Icon(LucideIcons.refreshCw,
                 size: 17, color: palette.textSecondary),
           ),
           IconButton(
-            tooltip: '切换阅读主题 (⌘⇧L)',
+            tooltip: '切换阅读主题 (⌘⇧L / Ctrl+Shift+L)',
             onPressed: () => ref.read(settingsProvider.notifier).cycleTheme(),
             icon: Icon(
               palette.isDark ? LucideIcons.sun : LucideIcons.moon,
@@ -1648,10 +1902,20 @@ class _SideNavigationRail extends ConsumerWidget {
         ],
       ),
     );
+
+    if (!glassScope.enabled) {
+      return railBody;
+    }
+    return ClipRect(
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+        child: railBody,
+      ),
+    );
   }
 }
 
-/// 5-Tab Clean Capsule Bottom Bar for Regular iPhone & OPPO ColorOS Slab Phone
+/// 5-Tab Floating Frosted-Glass Capsule Bar for Regular iPhone & Android ColorOS Slab Phone
 class _CompactCapsuleBottomBar extends StatelessWidget {
   final ReaderPalette palette;
   final String currentTab;
@@ -1665,6 +1929,7 @@ class _CompactCapsuleBottomBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final glassScope = MasterpieceGlassScope.of(context);
     const tabs = [
       ('home', '首页', LucideIcons.compass),
       ('library', '文库', LucideIcons.inbox),
@@ -1673,60 +1938,68 @@ class _CompactCapsuleBottomBar extends StatelessWidget {
       ('settings', '设置', LucideIcons.settings),
     ];
 
-    return Container(
-      decoration: BoxDecoration(
-        color: palette.surface,
-        border: Border(top: BorderSide(color: palette.border)),
-      ),
-      child: SafeArea(
-        top: false,
-        child: SizedBox(
-          height: 58,
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
-            children: [
-              for (final (id, label, icon) in tabs)
-                Expanded(
-                  child: InkWell(
-                    onTap: () => onSelectTab(id),
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 14, vertical: 4),
-                          decoration: BoxDecoration(
-                            color: currentTab == id
-                                ? palette.accentSoft
-                                : Colors.transparent,
-                            borderRadius: BorderRadius.circular(14),
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+        child: FrostedGlassSurface(
+          palette: palette,
+          blurSigma: 26,
+          opacityBoost: 0.06,
+          borderRadius: BorderRadius.circular(999),
+          customFillColor: glassScope.enabled ? null : palette.surfaceElevated,
+          child: SizedBox(
+            height: 58,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                for (final (id, label, icon) in tabs)
+                  Expanded(
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: () => onSelectTab(id),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 14, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: currentTab == id
+                                  ? (glassScope.enabled
+                                      ? palette.glassSelectedFill(
+                                          glassScope.glassOpacity)
+                                      : palette.accentSoft)
+                                  : Colors.transparent,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Icon(
+                              icon,
+                              size: 18.5,
+                              color: currentTab == id
+                                  ? palette.accent
+                                  : palette.textSecondary,
+                            ),
                           ),
-                          child: Icon(
-                            icon,
-                            size: 19,
-                            color: currentTab == id
-                                ? palette.accent
-                                : palette.textMuted,
+                          const SizedBox(height: 2),
+                          Text(
+                            label,
+                            style: TextStyle(
+                              fontSize: 10.8,
+                              fontWeight: currentTab == id
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                              color: currentTab == id
+                                  ? palette.accent
+                                  : palette.textSecondary,
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          label,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: currentTab == id
-                                ? FontWeight.w700
-                                : FontWeight.w500,
-                            color: currentTab == id
-                                ? palette.accent
-                                : palette.textMuted,
-                          ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -1754,41 +2027,37 @@ class _SyncFloatingPill extends StatelessWidget {
       'prefetch' => '预缓存收件箱 ${syncState.fetched}/${syncState.total}',
       _ => '正在同步 Readwise...',
     };
-    return Material(
-      color: palette.surfaceElevated,
-      elevation: 4,
-      borderRadius: BorderRadius.circular(20),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: palette.border),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SizedBox(
-              width: 14,
-              height: 14,
-              child: CircularProgressIndicator(
-                  strokeWidth: 2, color: palette.accent),
+    return FrostedGlassSurface(
+      palette: palette,
+      blurSigma: 24,
+      opacityBoost: 0.08,
+      borderRadius: BorderRadius.circular(999),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: 14,
+            height: 14,
+            child: CircularProgressIndicator(
+                strokeWidth: 2, color: palette.accent),
+          ),
+          const SizedBox(width: 10),
+          Text(
+            phaseLabel,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: palette.textPrimary,
             ),
-            const SizedBox(width: 10),
-            Text(
-              phaseLabel,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: palette.textPrimary,
-              ),
-            ),
-            const SizedBox(width: 8),
-            InkWell(
-              onTap: onCancel,
-              child: Icon(LucideIcons.x, size: 14, color: palette.textMuted),
-            ),
-          ],
-        ),
+          ),
+          const SizedBox(width: 8),
+          InkWell(
+            onTap: onCancel,
+            borderRadius: BorderRadius.circular(999),
+            child: Icon(LucideIcons.x, size: 14, color: palette.textMuted),
+          ),
+        ],
       ),
     );
   }
@@ -1807,82 +2076,77 @@ class _FloatingTtsMiniBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: palette.surfaceElevated,
-      elevation: 8,
-      borderRadius: BorderRadius.circular(16),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: palette.border),
-        ),
-        child: Row(
-          children: [
-            Icon(LucideIcons.volume2, size: 18, color: palette.accent),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    state.documentTitle ?? '正在朗读',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                      color: palette.textPrimary,
-                    ),
+    return FrostedGlassSurface(
+      palette: palette,
+      blurSigma: 26,
+      opacityBoost: 0.08,
+      borderRadius: BorderRadius.circular(18),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+      child: Row(
+        children: [
+          Icon(LucideIcons.volume2, size: 18, color: palette.accent),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  state.documentTitle ?? '正在朗读',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: palette.textPrimary,
                   ),
-                  Text(
-                    '段落 ${state.currentBlockIndex + 1} / ${state.totalBlocks}',
-                    style: TextStyle(fontSize: 11, color: palette.textMuted),
-                  ),
-                ],
-              ),
-            ),
-            TextButton(
-              onPressed: () {
-                const speeds = [1.0, 1.25, 1.5, 1.75, 2.0, 0.85];
-                final next =
-                    speeds[(speeds.indexOf(state.speed) + 1) % speeds.length];
-                controller.setSpeed(next);
-              },
-              child: Text(
-                '${state.speed}x',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                  color: palette.accent,
                 ),
-              ),
+                Text(
+                  '段落 ${state.currentBlockIndex + 1} / ${state.totalBlocks}',
+                  style: TextStyle(fontSize: 11, color: palette.textMuted),
+                ),
+              ],
             ),
-            IconButton(
-              icon: Icon(LucideIcons.chevronLeft,
-                  size: 18, color: palette.textPrimary),
-              onPressed: () => controller.skipDelta(-1),
-            ),
-            IconButton(
-              icon: Icon(
-                state.isPlaying ? LucideIcons.pause : LucideIcons.play,
-                size: 18,
+          ),
+          TextButton(
+            onPressed: () {
+              const speeds = [1.0, 1.25, 1.5, 1.75, 2.0, 0.85];
+              final next =
+                  speeds[(speeds.indexOf(state.speed) + 1) % speeds.length];
+              controller.setSpeed(next);
+            },
+            child: Text(
+              '${state.speed}x',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
                 color: palette.accent,
               ),
-              onPressed: controller.togglePauseResume,
             ),
-            IconButton(
-              icon: Icon(LucideIcons.chevronRight,
-                  size: 18, color: palette.textPrimary),
-              onPressed: () => controller.skipDelta(1),
+          ),
+          IconButton(
+            icon: Icon(LucideIcons.chevronLeft,
+                size: 18, color: palette.textPrimary),
+            onPressed: () => controller.skipDelta(-1),
+          ),
+          IconButton(
+            icon: Icon(
+              state.isPlaying ? LucideIcons.pause : LucideIcons.play,
+              size: 18,
+              color: palette.accent,
             ),
-            IconButton(
-              icon: Icon(LucideIcons.x, size: 16, color: palette.textMuted),
-              onPressed: controller.stop,
-            ),
-          ],
-        ),
+            onPressed: controller.togglePauseResume,
+          ),
+          IconButton(
+            icon: Icon(LucideIcons.chevronRight,
+                size: 18, color: palette.textPrimary),
+            onPressed: () => controller.skipDelta(1),
+          ),
+          IconButton(
+            icon: Icon(LucideIcons.x, size: 16, color: palette.textMuted),
+            onPressed: controller.stop,
+          ),
+        ],
       ),
     );
   }

@@ -741,7 +741,7 @@ class AppSettings {
       homeFoldedColumns:
           ((j['home_folded_columns'] as num?)?.toInt() ?? 2).clamp(1, 2),
       homeUnfoldedColumns:
-          ((j['home_unfolded_columns'] as num?)?.toInt() ?? 3).clamp(2, 4),
+          ((j['home_unfolded_columns'] as num?)?.toInt() ?? 3).clamp(2, 6),
     );
   }
 }

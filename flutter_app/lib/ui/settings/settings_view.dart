@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -536,6 +537,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       );
       await task.result;
       await ref.read(settingsProvider.notifier).reload();
+      unawaited(
+        ref.read(settingsProvider.notifier).syncOssPreferencesSilently(),
+      );
       if (!mounted) return;
       final restored = ref.read(settingsProvider);
       _hydrateControllersFromSettings(restored, force: true);
@@ -676,7 +680,12 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           final isCompactTabs = constraints.maxWidth < 760;
 
           return SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(18, 18, 18, 64),
+            padding: EdgeInsets.fromLTRB(
+              18,
+              18,
+              18,
+              64 + MediaQuery.paddingOf(context).bottom,
+            ),
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 980),
@@ -1150,7 +1159,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             ],
           ),
           description: Text(
-            '使用主密码在本地 Rust 核心层执行 PBKDF2-HMAC-SHA256 + AES-256-GCM 零知识加密。在 iPhone / iPad / 折叠屏 / OPPO / macOS / Windows 新设备上只需填写下方 OSS 参数与主密码即可一键恢复全套配置！',
+            '使用主密码在本地 Rust 核心层执行 PBKDF2-HMAC-SHA256 + AES-256-GCM 零知识加密。在 iPhone / iPad / 折叠屏 / Android / macOS / Windows 新设备上只需填写下方 OSS 参数与主密码即可一键恢复全套密钥；连接 OSS 后，主题、名画壁纸、发现列数、排版与模型偏好更会在六端间自动静默同步（零明文密钥上传）！',
             style: TextStyle(fontSize: 12.5, height: 1.5, color: palette.textSecondary),
           ),
           child: Padding(
@@ -2513,7 +2522,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             ),
             const SizedBox(height: 14),
             Text(
-              '展开内屏 / 平板宽幅列数',
+              '展开内屏 / 平板与桌面宽幅列数',
               style: TextStyle(
                 fontSize: 13,
                 fontWeight: FontWeight.w600,
@@ -2547,6 +2556,22 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                   active: settings.homeUnfoldedColumns == 4,
                   onTap: () => ref.read(settingsProvider.notifier).updateMap({
                     'home_unfolded_columns': '4',
+                  }),
+                ),
+                _buildPresetPill(
+                  palette: palette,
+                  label: '5 列宽屏桌面',
+                  active: settings.homeUnfoldedColumns == 5,
+                  onTap: () => ref.read(settingsProvider.notifier).updateMap({
+                    'home_unfolded_columns': '5',
+                  }),
+                ),
+                _buildPresetPill(
+                  palette: palette,
+                  label: '6 列超宽画廊',
+                  active: settings.homeUnfoldedColumns == 6,
+                  onTap: () => ref.read(settingsProvider.notifier).updateMap({
+                    'home_unfolded_columns': '6',
                   }),
                 ),
               ],

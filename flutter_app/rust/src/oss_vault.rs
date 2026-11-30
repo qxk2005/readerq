@@ -405,12 +405,39 @@ pub async fn pull_encrypted_settings_vault(
 // Conflict-Free Timestamp Merge Sync for ZenRead, DailyReview & Document Assets
 // ============================================================================
 
+const OSS_SYNCED_PREF_KEYS: &[&str] = &[
+    "openai_base_url",
+    "openai_model",
+    "oss_path_prefix",
+    "theme",
+    "font_size",
+    "line_height",
+    "content_width",
+    "font_family",
+    "doc_list_mode",
+    "cold_cache_quota_mb",
+    "desktop_mirror_all_bodies",
+    "auto_add_readerq_tag",
+    "daily_review_target",
+    "tts_provider",
+    "tts_speed",
+    "wallpaper_mode",
+    "wallpaper_id",
+    "wallpaper_glass_opacity",
+    "home_folded_columns",
+    "home_unfolded_columns",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CloudSyncProfile {
     pub updated_at: String,
     pub zen_ratings: HashMap<String, CloudZenRating>,
     pub reading_progress: HashMap<String, f64>,
     pub review_stats: HashMap<String, CloudReviewStat>,
+    #[serde(default)]
+    pub prefs_updated_ms: i64,
+    #[serde(default)]
+    pub ui_preferences: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -489,6 +516,33 @@ pub fn export_local_cloud_profile(conn: &rusqlite::Connection) -> Result<CloudSy
         }
     }
 
+    // Export strictly non-secret UI/model preferences for automatic 6-platform (Win/Android/Mac/iOS) sync
+    {
+        let mut settings_map = HashMap::new();
+        let mut s = conn.prepare("SELECT key, value FROM settings")?;
+        let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for r in rows {
+            let (k, v) = r?;
+            let unquoted = serde_json::from_str::<String>(&v).unwrap_or(v);
+            settings_map.insert(k, unquoted);
+        }
+        profile.prefs_updated_ms = settings_map
+            .get("prefs_updated_ms")
+            .or_else(|| settings_map.get("icloud_applied_ms"))
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        for &pk in OSS_SYNCED_PREF_KEYS {
+            if let Some(val) = settings_map.get(pk).filter(|s| !s.trim().is_empty()) {
+                let exported = if pk == "wallpaper_mode" && val == "custom" {
+                    "daily".to_string()
+                } else {
+                    val.clone()
+                };
+                profile.ui_preferences.insert(pk.to_string(), exported);
+            }
+        }
+    }
+
     Ok(profile)
 }
 
@@ -530,6 +584,12 @@ pub fn merge_cloud_profiles(local: &CloudSyncProfile, remote: &CloudSyncProfile)
         }
     }
 
+    // LWW merge for non-secret 6-platform UI/model preferences
+    if remote.prefs_updated_ms > local.prefs_updated_ms && !remote.ui_preferences.is_empty() {
+        merged.prefs_updated_ms = remote.prefs_updated_ms;
+        merged.ui_preferences = remote.ui_preferences.clone();
+    }
+
     merged
 }
 
@@ -567,6 +627,36 @@ pub fn apply_merged_profile_to_db(
             rusqlite::params![date, st.reviewed_count, st.target_count, st.streak_days, st.completed_at],
         )?;
     }
+
+    if merged.prefs_updated_ms > 0 && !merged.ui_preferences.is_empty() {
+        let local_ms: i64 = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'prefs_updated_ms'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|s| s.trim_matches('"').parse::<i64>().ok())
+            .unwrap_or(0);
+        if merged.prefs_updated_ms > local_ms {
+            for &pk in OSS_SYNCED_PREF_KEYS {
+                if let Some(val) = merged.ui_preferences.get(pk) {
+                    if !val.trim().is_empty() {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                            rusqlite::params![pk, val],
+                        )?;
+                    }
+                }
+            }
+            let ms_str = merged.prefs_updated_ms.to_string();
+            tx.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('prefs_updated_ms', ?1)",
+                rusqlite::params![ms_str],
+            )?;
+        }
+    }
+
     tx.commit()?;
     Ok(())
 }
@@ -737,4 +827,57 @@ pub async fn upload_highlight_image_to_oss(
         ext
     );
     oss_put_bytes(client, cfg, &key, &ct, bytes).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_oss_profile_lww_preferences_without_secrets() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "readerq_oss_pref_test_{}.db",
+            rand::random::<u64>()
+        ));
+        let mut conn = crate::db::open_db(&tmp_path).unwrap();
+
+        let mut map = HashMap::new();
+        map.insert("readwise_token".to_string(), "rw_secret_123".to_string());
+        map.insert("openai_api_key".to_string(), "sk_secret_456".to_string());
+        map.insert("theme".to_string(), "sepia".to_string());
+        map.insert("home_unfolded_columns".to_string(), "5".to_string());
+        crate::db::save_settings_map(&conn, &map).unwrap();
+
+        let exported = export_local_cloud_profile(&conn).unwrap();
+        assert_eq!(exported.ui_preferences.get("theme").map(String::as_str), Some("sepia"));
+        assert_eq!(
+            exported.ui_preferences.get("home_unfolded_columns").map(String::as_str),
+            Some("5")
+        );
+        // Secrets MUST NEVER enter unencrypted OSS profile!
+        assert!(!exported.ui_preferences.contains_key("readwise_token"));
+        assert!(!exported.ui_preferences.contains_key("openai_api_key"));
+
+        let mut newer_remote = CloudSyncProfile {
+            prefs_updated_ms: exported.prefs_updated_ms + 5_000,
+            ..Default::default()
+        };
+        newer_remote
+            .ui_preferences
+            .insert("theme".to_string(), "zen".to_string());
+        newer_remote
+            .ui_preferences
+            .insert("home_unfolded_columns".to_string(), "6".to_string());
+        newer_remote
+            .ui_preferences
+            .insert("openai_api_key".to_string(), "injected_bad".to_string());
+
+        let merged = merge_cloud_profiles(&exported, &newer_remote);
+        apply_merged_profile_to_db(&mut conn, &merged).unwrap();
+
+        let loaded = crate::db::get_settings(&conn).unwrap();
+        assert_eq!(loaded.theme, "zen");
+        assert_eq!(loaded.home_unfolded_columns, 6);
+        assert_eq!(loaded.openai_api_key.as_deref(), Some("sk_secret_456"));
+    }
 }

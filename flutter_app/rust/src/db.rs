@@ -1527,7 +1527,7 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
         home_unfolded_columns: map
             .get("home_unfolded_columns")
             .and_then(|s| s.parse::<i64>().ok())
-            .map(|v| v.clamp(2, 4))
+            .map(|v| v.clamp(2, 6))
             .unwrap_or(3),
     })
 }
@@ -1536,6 +1536,10 @@ pub fn save_settings_map(conn: &Connection, updates: &HashMap<String, String>) -
     let mut stmt = conn.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)")?;
     for (k, v) in updates {
         stmt.execute(params![k, v])?;
+    }
+    if !updates.contains_key("prefs_updated_ms") {
+        let now_ms = chrono::Utc::now().timestamp_millis().to_string();
+        stmt.execute(params!["prefs_updated_ms", now_ms])?;
     }
     Ok(())
 }

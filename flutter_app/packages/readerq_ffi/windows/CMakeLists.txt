@@ -17,10 +17,12 @@ else()
 endif()
 
 set(RUST_DLL "${RUST_DIR}/target/${RUST_WIN_TARGET}/release/readerq_core.dll")
+file(GLOB_RECURSE RUST_SOURCES CONFIGURE_DEPENDS "${RUST_DIR}/src/*.rs")
 
 add_custom_command(
   OUTPUT "${RUST_DLL}"
   COMMAND cargo build --release --manifest-path "${RUST_DIR}/Cargo.toml" --target "${RUST_WIN_TARGET}"
+  DEPENDS ${RUST_SOURCES} "${RUST_DIR}/Cargo.toml" "${RUST_DIR}/Cargo.lock"
   WORKING_DIRECTORY "${RUST_DIR}"
   COMMENT "Building ReaderQ Rust Core (${RUST_WIN_TARGET})"
 )

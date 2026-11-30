@@ -26,6 +26,14 @@ void main() {
       equals('vermeer_pearl'),
     );
     expect(MasterpieceGalleryCatalog.builtInArtworks.length, equals(8));
+    expect(
+      AppSettings.fromJson({'home_unfolded_columns': 6}).homeUnfoldedColumns,
+      equals(6),
+    );
+    expect(
+      AppSettings.fromJson({'home_unfolded_columns': 9}).homeUnfoldedColumns,
+      equals(6),
+    );
   });
 
   test('Rust FFI Core initializes SQLite WAL + FTS5 and executes queries',

@@ -144,7 +144,49 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
   @override
   void dispose() {
     _icloudSub?.cancel();
+    _ossSyncDebounce?.cancel();
     super.dispose();
+  }
+
+  Timer? _ossSyncDebounce;
+  bool _isSyncingOssPrefs = false;
+
+  bool _hasOssCredentials(AppSettings s) {
+    return (s.ossRegion?.trim().isNotEmpty ?? false) &&
+        (s.ossBucket?.trim().isNotEmpty ?? false) &&
+        (s.ossAccessKeyId?.trim().isNotEmpty ?? false) &&
+        (s.ossAccessKeySecret?.trim().isNotEmpty ?? false) &&
+        !(s.ossAccessKeySecret?.contains('•') ?? false);
+  }
+
+  Future<void> syncOssPreferencesSilently() async {
+    if (!ReaderQCoreBridge.instance.isInitialized) return;
+    if (_isSyncingOssPrefs || !_hasOssCredentials(state)) return;
+    _isSyncingOssPrefs = true;
+    try {
+      final task = ReaderQCoreBridge.instance.invokeStream('sync_oss_cloud');
+      final res = await task.result;
+      if (!mounted) return;
+      if (res is Map<String, dynamic> && res['settings'] is Map) {
+        state = AppSettings.fromJson(
+          Map<String, dynamic>.from(res['settings'] as Map),
+        );
+      }
+    } catch (_) {
+      // Non-blocking silent cross-platform sync
+    } finally {
+      _isSyncingOssPrefs = false;
+    }
+  }
+
+  void _scheduleOssPreferenceSync() {
+    if (!_hasOssCredentials(state)) return;
+    _ossSyncDebounce?.cancel();
+    _ossSyncDebounce = Timer(const Duration(milliseconds: 1400), () {
+      if (mounted) {
+        unawaited(syncOssPreferencesSilently());
+      }
+    });
   }
 
   Future<void> _onRemoteIcloudEnvelope(Map<String, dynamic> envelope) async {
@@ -168,9 +210,14 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
         as Map<String, dynamic>;
     state = AppSettings.fromJson(raw);
 
-    if (!_initialCloudChecked && IcloudConfigSyncService.instance.isApplePlatform) {
+    if (!_initialCloudChecked) {
       _initialCloudChecked = true;
-      unawaited(_reconcileWithIcloudOnStartup());
+      if (IcloudConfigSyncService.instance.isApplePlatform) {
+        unawaited(_reconcileWithIcloudOnStartup());
+      }
+      if (_hasOssCredentials(state)) {
+        unawaited(syncOssPreferencesSilently());
+      }
     }
   }
 
@@ -216,6 +263,9 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
         state.icloudSyncEnabled &&
         IcloudConfigSyncService.instance.isApplePlatform) {
       unawaited(pushToIcloudNow());
+    }
+    if (syncToIcloud && _hasOssCredentials(state)) {
+      _scheduleOssPreferenceSync();
     }
   }
 

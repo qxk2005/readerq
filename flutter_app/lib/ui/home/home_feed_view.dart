@@ -1,4 +1,5 @@
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -271,7 +272,9 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
     if (width < 560) {
       return settings.homeFoldedColumns.clamp(1, 2);
     }
-    return settings.homeUnfoldedColumns.clamp(2, 4);
+    final desired = settings.homeUnfoldedColumns.clamp(2, 6);
+    final maxByWidth = ((width - 36) / 185).floor().clamp(2, 6);
+    return desired.clamp(2, maxByWidth);
   }
 
   bool _hasNonDefaultFilter(WorkspaceFilter f) {
@@ -759,37 +762,49 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                             const SizedBox(height: 10),
                             SizedBox(
                               height: isNarrowPane ? 320 : 352,
-                              child: ListView.separated(
-                                scrollDirection: Axis.horizontal,
-                                physics: const BouncingScrollPhysics(),
-                                padding: EdgeInsets.symmetric(
-                                  horizontal: horizontalPad,
+                              child: ScrollConfiguration(
+                                behavior:
+                                    ScrollConfiguration.of(context).copyWith(
+                                  dragDevices: const {
+                                    PointerDeviceKind.touch,
+                                    PointerDeviceKind.mouse,
+                                    PointerDeviceKind.trackpad,
+                                  },
                                 ),
-                                itemCount: heroItems.length,
-                                separatorBuilder: (_, __) =>
-                                    SizedBox(width: isNarrowPane ? 13 : 16),
-                                itemBuilder: (context, idx) {
-                                  final doc = heroItems[idx];
-                                  final heroCardW = isNarrowPane
-                                      ? (width * 0.78).clamp(264.0, 316.0)
-                                      : 342.0;
-                                  return SizedBox(
-                                    width: heroCardW,
-                                    child: _AppleHeroPosterCard(
-                                      key: ValueKey('hero_${doc.id}'),
-                                      doc: doc,
-                                      colorSpec: _ApplePosterColorSpec.resolve(
-                                        idx,
-                                        palette.isDark,
+                                child: ListView.separated(
+                                  scrollDirection: Axis.horizontal,
+                                  physics: const BouncingScrollPhysics(),
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: horizontalPad,
+                                  ),
+                                  itemCount: heroItems.length,
+                                  separatorBuilder: (_, __) =>
+                                      SizedBox(width: isNarrowPane ? 13 : 16),
+                                  itemBuilder: (context, idx) {
+                                    final doc = heroItems[idx];
+                                    final heroCardW = isNarrowPane
+                                        ? (width * 0.78).clamp(264.0, 316.0)
+                                        : 342.0;
+                                    return SizedBox(
+                                      width: heroCardW,
+                                      child: _AppleHeroPosterCard(
+                                        key: ValueKey('hero_${doc.id}'),
+                                        doc: doc,
+                                        colorSpec:
+                                            _ApplePosterColorSpec.resolve(
+                                          idx,
+                                          palette.isDark,
+                                        ),
+                                        isSelected: doc.id == selectedId,
+                                        palette: palette,
+                                        onOpen: () => _openDoc(doc),
+                                        onLater: () => _moveDoc(doc, 'later'),
+                                        onArchive: () =>
+                                            _moveDoc(doc, 'archive'),
                                       ),
-                                      isSelected: doc.id == selectedId,
-                                      palette: palette,
-                                      onOpen: () => _openDoc(doc),
-                                      onLater: () => _moveDoc(doc, 'later'),
-                                      onArchive: () => _moveDoc(doc, 'archive'),
-                                    ),
-                                  );
-                                },
+                                    );
+                                  },
+                                ),
                               ),
                             ),
                           ],
@@ -821,7 +836,7 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                         horizontalPad,
                         0,
                         horizontalPad,
-                        28,
+                        28 + MediaQuery.paddingOf(context).bottom,
                       ),
                       sliver: SliverGrid(
                         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
@@ -1733,13 +1748,16 @@ class _HomeFilterControlSheetState
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Text(
-                                '展开大屏：',
+                                '展开/宽屏：',
                                 style: TextStyle(
                                   fontSize: 12,
                                   color: palette.textSecondary,
                                 ),
                               ),
-                              for (final c in [2, 3, 4]) ...[
+                              for (final c in MediaQuery.sizeOf(context).width >=
+                                      960
+                                  ? const [2, 3, 4, 5, 6]
+                                  : const [2, 3, 4]) ...[
                                 if (c > 2) const SizedBox(width: 6),
                                 _buildColumnChoiceChip(
                                   palette: palette,

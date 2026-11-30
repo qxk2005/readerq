@@ -904,14 +904,16 @@ async fn dispatch_async(
             let cfg = oss_config_from_settings(&settings)?;
             let client = build_http_client()?;
             let merged = sync_profile_with_oss(&client, &cfg, &local_prof).await?;
-            {
+            let updated_settings = {
                 let mut conn = open_db(&db_path)?;
                 apply_merged_profile_to_db(&mut conn, &merged)?;
-            }
+                get_settings(&conn)?
+            };
             Ok(json!({
                 "synced_ratings": merged.zen_ratings.len(),
                 "synced_progress": merged.reading_progress.len(),
-                "updated_at": merged.updated_at
+                "updated_at": merged.updated_at,
+                "settings": updated_settings
             }))
         }
         "push_encrypted_vault" => {

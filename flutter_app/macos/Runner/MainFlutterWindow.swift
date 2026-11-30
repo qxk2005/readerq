@@ -30,7 +30,7 @@ final class MacIcloudKvBridge {
   private var activeObserver: NSObjectProtocol?
   private var lastNotifiedPayload: String?
 
-  private func readSynchronizedPayload() -> String? {
+  private func probeAndReadPayload() -> (available: Bool, payload: String?) {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: Self.serviceName,
@@ -41,10 +41,17 @@ final class MacIcloudKvBridge {
     ]
     var item: CFTypeRef?
     let status = SecItemCopyMatching(query as CFDictionary, &item)
-    guard status == errSecSuccess, let data = item as? Data else {
-      return nil
+    if status == errSecMissingEntitlement {
+      return (false, nil)
     }
-    return String(data: data, encoding: .utf8)
+    guard status == errSecSuccess, let data = item as? Data else {
+      return (status == errSecItemNotFound, nil)
+    }
+    return (true, String(data: data, encoding: .utf8))
+  }
+
+  private func readSynchronizedPayload() -> String? {
+    return probeAndReadPayload().payload
   }
 
   private func writeSynchronizedPayload(_ payload: String) -> OSStatus {
@@ -111,13 +118,13 @@ final class MacIcloudKvBridge {
 
       switch call.method {
       case "getStatus":
-        let raw = self.readSynchronizedPayload()
-        self.lastNotifiedPayload = raw
+        let probe = self.probeAndReadPayload()
+        self.lastNotifiedPayload = probe.payload
         result([
           "supported": true,
-          "available": true,
+          "available": probe.available,
           "deviceName": deviceName,
-          "payload": raw as Any,
+          "payload": probe.payload as Any,
         ])
       case "pushConfig":
         guard let args = call.arguments as? [String: Any],
@@ -129,17 +136,17 @@ final class MacIcloudKvBridge {
         result([
           "ok": status == errSecSuccess,
           "status": Int(status),
-          "available": true,
+          "available": status != errSecMissingEntitlement,
           "deviceName": deviceName,
         ])
       case "pullConfig":
-        let raw = self.readSynchronizedPayload()
-        self.lastNotifiedPayload = raw
+        let probe = self.probeAndReadPayload()
+        self.lastNotifiedPayload = probe.payload
         result([
           "supported": true,
-          "available": true,
+          "available": probe.available,
           "deviceName": deviceName,
-          "payload": raw as Any,
+          "payload": probe.payload as Any,
         ])
       default:
         result(FlutterMethodNotImplemented)
