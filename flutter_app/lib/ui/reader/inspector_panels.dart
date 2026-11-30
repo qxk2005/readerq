@@ -9,6 +9,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../models/reader_models.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
+import '../common/native_markdown_view.dart';
 import '../common/tag_capsule_editor.dart';
 
 /// Shared trigger allowing text-selection "AI 解释" in `NativeReadingPane`
@@ -1679,7 +1680,7 @@ class _CardIconAction extends StatelessWidget {
   }
 }
 
-class _AiMessageBubble extends StatelessWidget {
+class _AiMessageBubble extends StatefulWidget {
   final _ChatTurn turn;
   final bool isStreaming;
   final ReaderPalette palette;
@@ -1691,63 +1692,138 @@ class _AiMessageBubble extends StatelessWidget {
   });
 
   @override
+  State<_AiMessageBubble> createState() => _AiMessageBubbleState();
+}
+
+class _AiMessageBubbleState extends State<_AiMessageBubble> {
+  bool _copied = false;
+
+  void _copyContent() {
+    Clipboard.setData(ClipboardData(text: widget.turn.content));
+    setState(() => _copied = true);
+    Future<void>.delayed(const Duration(milliseconds: 1500), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final turn = widget.turn;
+    final palette = widget.palette;
     final isUser = turn.role == 'user';
-    return Align(
-      alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
-      child: Container(
-        constraints: const BoxConstraints(maxWidth: 340),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-        decoration: BoxDecoration(
-          color: isUser
-              ? palette.accent
-              : (turn.isError
-                  ? palette.danger.withValues(alpha: 0.12)
-                  : palette.surface),
-          borderRadius: BorderRadius.circular(11),
-          border: isUser
-              ? null
-              : Border.all(
-                  color: turn.isError ? palette.danger : palette.border,
-                ),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SelectableText(
-              turn.content,
-              style: TextStyle(
-                fontSize: 13,
-                height: 1.52,
-                color: isUser
-                    ? palette.onAccent
-                    : (turn.isError ? palette.danger : palette.textPrimary),
-              ),
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxBubbleW = isUser
+            ? (constraints.maxWidth * 0.86).clamp(180.0, 460.0)
+            : constraints.maxWidth;
+
+        return Align(
+          alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
+          child: Container(
+            width: isUser ? null : double.infinity,
+            constraints: BoxConstraints(maxWidth: maxBubbleW),
+            padding: EdgeInsets.symmetric(
+              horizontal: isUser ? 12 : 14,
+              vertical: isUser ? 9 : 11,
             ),
-            if (isStreaming) ...[
-              const SizedBox(height: 6),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  SizedBox(
-                    width: 11,
-                    height: 11,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 1.8,
-                      color: palette.accent,
+            decoration: BoxDecoration(
+              color: isUser
+                  ? palette.accent
+                  : (turn.isError
+                      ? palette.danger.withValues(alpha: 0.12)
+                      : palette.surface),
+              borderRadius: BorderRadius.circular(11),
+              border: isUser
+                  ? null
+                  : Border.all(
+                      color: turn.isError ? palette.danger : palette.border,
+                    ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (isUser || turn.isError)
+                  SelectableText(
+                    turn.content,
+                    style: TextStyle(
+                      fontSize: 13,
+                      height: 1.52,
+                      color: isUser ? palette.onAccent : palette.danger,
+                    ),
+                  )
+                else
+                  NativeMarkdownView(
+                    markdown: turn.content,
+                    palette: palette,
+                    baseFontSize: 13.5,
+                    lineHeight: 1.56,
+                  ),
+                if (widget.isStreaming) ...[
+                  const SizedBox(height: 8),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 11,
+                        height: 11,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 1.8,
+                          color: palette.accent,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        '流式生成中...',
+                        style:
+                            TextStyle(fontSize: 11, color: palette.textMuted),
+                      ),
+                    ],
+                  ),
+                ] else if (!isUser &&
+                    !turn.isError &&
+                    turn.content.trim().isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: _copyContent,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              _copied ? LucideIcons.check : LucideIcons.copy,
+                              size: 11.5,
+                              color:
+                                  _copied ? palette.accent : palette.textMuted,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              _copied ? '已复制' : '复制回答',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: _copied
+                                    ? palette.accent
+                                    : palette.textMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
                   ),
-                  const SizedBox(width: 6),
-                  Text(
-                    '流式生成中...',
-                    style: TextStyle(fontSize: 11, color: palette.textMuted),
-                  ),
                 ],
-              ),
-            ],
-          ],
-        ),
-      ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }

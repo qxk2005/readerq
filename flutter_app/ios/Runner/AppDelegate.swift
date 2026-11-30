@@ -351,7 +351,8 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     super.viewDidLoad()
     self.delegate = self
     self.mode = .tabBar
-    self.tabBarMinimizeBehavior = .onScrollDown
+    // Disable automatic scroll-direction tab bar hiding so the 5 bottom-right tabs NEVER flicker on scroll!
+    self.tabBarMinimizeBehavior = .never
     self.view.backgroundColor = .clear
     self.view.isOpaque = false
 
@@ -387,6 +388,8 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
 
     registerForTraitChanges(UITraitCollection.systemTraitsAffectingVerticalBarEdge) {
       (self: Self, _) in
+      self.isUnfoldedState = self.view.bounds.width >= 620.0
+      self.syncTabBarVisibility(animated: false)
       self.reportMetricsIfChanged()
       self.rebuildVerticalBarItems()
       self.hostOwner?.syncSafeAreaToFlutter()
@@ -395,6 +398,12 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
 
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
+    let nowUnfolded = view.bounds.width >= 620.0
+    if nowUnfolded != isUnfoldedState {
+      isUnfoldedState = nowUnfolded
+      syncTabBarVisibility(animated: false)
+      rebuildVerticalBarItems()
+    }
     reportMetricsIfChanged()
     hostOwner?.syncSafeAreaToFlutter()
   }
@@ -505,28 +514,25 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     }
     activeTabId = effectiveTab
 
-    if (!isReading || isUnfoldedState) && isTabBarHidden {
-      setTabBarHidden(false, animated: true)
-    }
-
+    syncTabBarVisibility(animated: true)
     rebuildVerticalBarItems()
     hostOwner?.syncSafeAreaToFlutter()
   }
 
-  func applyScrollMinimization(_ minimized: Bool) {
-    if isUnfoldedState && minimized {
-      return
-    }
-    guard isReading else {
-      if isTabBarHidden {
-        setTabBarHidden(false, animated: true)
-      }
-      return
-    }
-    if isTabBarHidden != minimized {
-      setTabBarHidden(minimized, animated: true)
+  private func syncTabBarVisibility(animated: Bool) {
+    // Deterministic rule:
+    // - Folded outer cover screen (`!isUnfoldedState`): HIDE bottom-right 5 tabs throughout Reading & Highlight/AI panels (`isReading || !inspectorTab.isEmpty`); SHOW on browse lists!
+    // - Unfolded inner screen (`isUnfoldedState`): ALWAYS keep bottom-right 5 tabs visible (`false`), never flickering on scroll!
+    let hasInspector = !inspectorTab.isEmpty
+    let shouldHide = !isUnfoldedState && (isReading || hasInspector)
+    if isTabBarHidden != shouldHide {
+      setTabBarHidden(shouldHide, animated: animated)
       hostOwner?.syncSafeAreaToFlutter()
     }
+  }
+
+  func applyScrollMinimization(_ minimized: Bool) {
+    syncTabBarVisibility(animated: true)
   }
 
   // MARK: - Golden 3-Button Zero-Overflow Vertical Bar (`1 + 2 = 3` in Reading, `0 + 3 = 3` in Browse)

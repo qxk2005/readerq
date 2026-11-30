@@ -9,6 +9,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../common/native_latex_math.dart';
+import '../common/native_markdown_view.dart';
 import '../common/tag_capsule_editor.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
@@ -60,7 +61,6 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
 
   int _lastProgressSyncEpochMs = 0;
   double _highestSyncedProgress = 0.0;
-  double _lastScrollPixels = 0.0;
   int? _flashingBlockIndex;
   Timer? _flashClearTimer;
 
@@ -85,14 +85,12 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   void initState() {
     super.initState();
     _readerScrollController.addListener(_onReaderScrolled);
-    _blogScrollController.addListener(_onBlogScrolled);
   }
 
   @override
   void dispose() {
     _flashClearTimer?.cancel();
     _readerScrollController.removeListener(_onReaderScrolled);
-    _blogScrollController.removeListener(_onBlogScrolled);
     _readerScrollController.dispose();
     _readerListController.dispose();
     _blogScrollController.dispose();
@@ -102,29 +100,10 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     super.dispose();
   }
 
-  void _reportScrollMinimization(ScrollPosition pos) {
-    final pixels = pos.pixels;
-    final delta = pixels - _lastScrollPixels;
-    _lastScrollPixels = pixels;
-    if (!widget.hideTopToolbar) return;
-
-    if (pixels <= 28.0 || delta < -14.0) {
-      IosDuoShellService.instance.setTabBarMinimized(false);
-    } else if (delta > 16.0 && pixels > 64.0) {
-      IosDuoShellService.instance.setTabBarMinimized(true);
-    }
-  }
-
-  void _onBlogScrolled() {
-    if (!_blogScrollController.hasClients) return;
-    _reportScrollMinimization(_blogScrollController.position);
-  }
-
   /// High-frequency 120Hz scroll listener: updates ONLY `_readingProgressNotifier`
   /// and throttles Rust SQLite persistence to at most once every 800ms!
   void _onReaderScrolled() {
     if (!_readerScrollController.hasClients) return;
-    _reportScrollMinimization(_readerScrollController.position);
     final doc = ref.read(activeDocumentProvider).doc;
     if (doc == null || _viewMode != 'reader' || doc.meta.isVideo) return;
 
@@ -179,7 +158,6 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     _pickerStartBlockIdx = null;
     _activeSelectionText = '';
     _flashingBlockIndex = null;
-    _lastScrollPixels = 0.0;
     final initProg = (doc?.meta.readingProgress ?? 0.0).clamp(0.0, 1.0);
     _highestSyncedProgress = initProg;
     _readingProgressNotifier.value = initProg;
@@ -246,30 +224,25 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
 
   void _openOrToggleInspector(BuildContext context, {String tab = 'notebook'}) {
     final duoState = ref.read(duoShellStateProvider);
-    if (duoState.isVerticalBarActive && duoState.isUnfolded) {
-      final cur = ref.read(rightInspectorTabProvider);
-      if (cur == tab && !ref.read(duoLeftPageCollapsedProvider)) {
-        ref.read(rightInspectorTabProvider.notifier).state = null;
-      } else {
-        ref.read(rightInspectorTabProvider.notifier).state = tab;
-        ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
-      }
-      return;
-    }
-
-    final width = MediaQuery.sizeOf(context).width;
-    final hasHinge = _hasVerticalFoldHinge(context);
-
-    if (width >= 980 && !hasHinge && !duoState.isVerticalBarActive) {
+    if (duoState.isVerticalBarActive) {
+      // Both unfolded inner screen AND folded outer cover screen switch in-place with zero modal sheets & zero blank margin!
       final cur = ref.read(rightInspectorTabProvider);
       ref.read(rightInspectorTabProvider.notifier).state =
           (cur == tab) ? null : tab;
       return;
     }
 
-    final side = (width < 640 || duoState.isVerticalBarActive)
-        ? ShadSheetSide.bottom
-        : ShadSheetSide.right;
+    final width = MediaQuery.sizeOf(context).width;
+    final hasHinge = _hasVerticalFoldHinge(context);
+
+    if (width >= 980 && !hasHinge) {
+      final cur = ref.read(rightInspectorTabProvider);
+      ref.read(rightInspectorTabProvider.notifier).state =
+          (cur == tab) ? null : tab;
+      return;
+    }
+
+    final side = width < 640 ? ShadSheetSide.bottom : ShadSheetSide.right;
     showShadSheet<void>(
       context: context,
       side: side,
@@ -277,19 +250,14 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         final mq = MediaQuery.of(sheetCtx);
         return Material(
           color: Colors.transparent,
-          child: Padding(
-            padding: side == ShadSheetSide.bottom
-                ? EdgeInsets.only(left: mq.padding.left, right: mq.padding.right)
-                : EdgeInsets.zero,
-            child: SizedBox(
-              width: side == ShadSheetSide.right ? 380 : mq.size.width,
-              height: side == ShadSheetSide.bottom
-                  ? mq.size.height * 0.86
-                  : mq.size.height,
-              child: InspectorPanels(
-                initialTab: tab,
-                isSheet: true,
-              ),
+          child: SizedBox(
+            width: side == ShadSheetSide.right ? 380 : mq.size.width,
+            height: side == ShadSheetSide.bottom
+                ? mq.size.height * 0.86
+                : mq.size.height,
+            child: InspectorPanels(
+              initialTab: tab,
+              isSheet: true,
             ),
           ),
         );
@@ -304,15 +272,14 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     ref.read(pendingGhostReaderPromptProvider.notifier).state = prompt;
 
     final duoState = ref.read(duoShellStateProvider);
-    if (duoState.isVerticalBarActive && duoState.isUnfolded) {
+    if (duoState.isVerticalBarActive) {
       ref.read(rightInspectorTabProvider.notifier).state = 'ai';
-      ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
       return;
     }
 
     final width = MediaQuery.sizeOf(context).width;
     final hasHinge = _hasVerticalFoldHinge(context);
-    if (width >= 980 && !hasHinge && !duoState.isVerticalBarActive) {
+    if (width >= 980 && !hasHinge) {
       ref.read(rightInspectorTabProvider.notifier).state = 'ai';
     } else {
       _openOrToggleInspector(context, tab: 'ai');
@@ -1778,10 +1745,20 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                     ),
                   ),
                   const SizedBox(height: 22),
-                  SelectableText(
-                    liveMd.isEmpty ? '正在连接模型并构思大纲...' : liveMd,
-                    style: _resolveBodyTextStyle(palette, settings),
-                  ),
+                  if (liveMd.isEmpty)
+                    Text(
+                      '正在连接模型并构思大纲...',
+                      style: _resolveBodyTextStyle(palette, settings).copyWith(
+                        color: palette.textMuted,
+                      ),
+                    )
+                  else
+                    NativeMarkdownView(
+                      markdown: liveMd,
+                      palette: palette,
+                      baseFontSize: settings.fontSize,
+                      lineHeight: settings.lineHeight,
+                    ),
                 ],
               ),
             ),
