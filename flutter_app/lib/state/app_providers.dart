@@ -648,15 +648,35 @@ class SyncController extends StateNotifier<SyncProgressState> {
       cancelFn: task.cancel,
     );
 
+    int lastUiTickMs = 0;
+    int lastLibraryRefreshMs = 0;
+    bool didFirstBatchRefresh = false;
+
     _sub?.cancel();
     _sub = task.events.listen((evt) {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
       final d = evt['data'] as Map<String, dynamic>? ?? const {};
-      state = state.copyWith(
-        isSyncing: true,
-        phase: (d['phase'] ?? 'syncing').toString(),
-        fetched: (d['fetched'] as num?)?.toInt() ?? 0,
-        total: (d['total'] as num?)?.toInt() ?? 0,
-      );
+      final nextPhase = (d['phase'] ?? 'syncing').toString();
+      final nextFetched = (d['fetched'] as num?)?.toInt() ?? 0;
+      final nextTotal = (d['total'] as num?)?.toInt() ?? 0;
+
+      if (nextPhase != state.phase || nowMs - lastUiTickMs >= 240) {
+        lastUiTickMs = nowMs;
+        state = state.copyWith(
+          isSyncing: true,
+          phase: nextPhase,
+          fetched: nextFetched,
+          total: nextTotal,
+        );
+      }
+
+      // Refresh library counts & visible lists periodically via lock-free WAL reader!
+      if (nextFetched > 0 &&
+          (!didFirstBatchRefresh || nowMs - lastLibraryRefreshMs >= 4500)) {
+        didFirstBatchRefresh = true;
+        lastLibraryRefreshMs = nowMs;
+        _ref.read(libraryRefreshTickProvider.notifier).state++;
+      }
     });
 
     try {

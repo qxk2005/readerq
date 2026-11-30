@@ -76,10 +76,17 @@ class _AdaptiveWorkspaceShellState
         if (!duoState.isUnfolded) {
           // On outer cover screen, tapping a main tab jumps straight to that tab's root view.
           ref.read(activeDocumentProvider.notifier).selectDocument(null);
-        } else if (tab == 'zen' || tab == 'review' || tab == 'settings') {
+          ref.read(rightInspectorTabProvider.notifier).state = null;
+        } else if (tab == 'home' ||
+            tab == 'zen' ||
+            tab == 'review' ||
+            tab == 'settings') {
+          // On unfolded inner screen, Home (Discovery Gallery), Zen, Review & Settings open full-width across the inner screen.
           ref.read(activeDocumentProvider.notifier).selectDocument(null);
+          ref.read(rightInspectorTabProvider.notifier).state = null;
+          ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
         } else {
-          // Switching to Home/Library on unfolded inner screen: ensure left list page is visible.
+          // Switching to Library on unfolded inner screen: ensure two-page book split (Left List + Right Reader) is visible.
           ref.read(rightInspectorTabProvider.notifier).state = null;
           ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
           _autoPreloadedFilterKey = null;
@@ -95,7 +102,11 @@ class _AdaptiveWorkspaceShellState
         break;
 
       case 'toggle_ai':
-        _openOrToggleDuoInspector('ai', isUnfolded: duoState.isUnfolded);
+        _openOrToggleDuoInspector(
+          'ai',
+          isUnfolded: duoState.isUnfolded,
+          closeAnyIfOpen: true,
+        );
         break;
 
       case 'toggle_notebook':
@@ -163,20 +174,22 @@ class _AdaptiveWorkspaceShellState
 
       case 'search':
         final navTab = ref.read(workspaceFilterProvider).navTab;
-        if (navTab == 'library' ||
-            (duoState.isUnfolded &&
-                (navTab == 'home' || navTab == 'library') &&
-                !ref.read(duoLeftPageCollapsedProvider))) {
-          if (navTab != 'library') {
-            ref
-                .read(workspaceFilterProvider.notifier)
-                .update((s) => s.copyWith(navTab: 'library'));
-          }
-          ref.read(rightInspectorTabProvider.notifier).state = null;
-          ref.read(duoSearchFocusTickProvider.notifier).state++;
-        } else {
-          _showCommandPalette();
+        if (navTab != 'library') {
+          ref
+              .read(workspaceFilterProvider.notifier)
+              .update((s) => s.copyWith(navTab: 'library'));
         }
+        if (!duoState.isUnfolded) {
+          ref.read(activeDocumentProvider.notifier).selectDocument(null);
+        } else {
+          ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
+        }
+        ref.read(rightInspectorTabProvider.notifier).state = null;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            ref.read(duoSearchFocusTickProvider.notifier).state++;
+          }
+        });
         break;
 
       case 'sync':
@@ -188,12 +201,19 @@ class _AdaptiveWorkspaceShellState
         }
         break;
     }
+
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  void _openOrToggleDuoInspector(String tab, {required bool isUnfolded}) {
+  void _openOrToggleDuoInspector(
+    String tab, {
+    required bool isUnfolded,
+    bool closeAnyIfOpen = false,
+  }) {
     if (isUnfolded) {
       final cur = ref.read(rightInspectorTabProvider);
-      if (cur == tab && !ref.read(duoLeftPageCollapsedProvider)) {
+      final isCollapsed = ref.read(duoLeftPageCollapsedProvider);
+      if (!isCollapsed && (cur == tab || (closeAnyIfOpen && cur != null))) {
         ref.read(rightInspectorTabProvider.notifier).state = null;
       } else {
         ref.read(rightInspectorTabProvider.notifier).state = tab;
@@ -484,8 +504,9 @@ class _AdaptiveWorkspaceShellState
       _autoPreloadedFilterKey = null;
       return;
     }
-    final isListBackedTab =
-        filter.navTab == 'home' || filter.navTab == 'library';
+    // Only Library (`library`) auto-preloads a right-page article when unfolded;
+    // Home (`home`) stays a full-width multi-column Discovery Gallery until a card is tapped.
+    final isListBackedTab = filter.navTab == 'library';
     if (!isListBackedTab || activeDoc.selectedId != null) {
       return;
     }
@@ -642,21 +663,27 @@ class _AdaptiveWorkspaceShellState
                             ),
             ),
 
-            // Top Sync Banner (respects iPhone duo leading/trailing Liquid Glass vertical bar inset!)
+            // Bottom-Left Sync Progress Pill (never covers top search inputs, page titles, or right vertical bar!)
             if (syncState.isSyncing)
               Positioned(
-                top: mq.padding.top + (_isMacOS ? 34 : 10),
-                left: isIosDuoMode && duoState.isTrailing
-                    ? mq.padding.left + 14
-                    : null,
-                right: isIosDuoMode && duoState.isTrailing
-                    ? null
-                    : mq.padding.right + 16,
-                child: _SyncFloatingPill(
-                  palette: palette,
-                  syncState: syncState,
-                  onCancel: () =>
-                      ref.read(syncControllerProvider.notifier).cancelSync(),
+                left: mq.padding.left + 14,
+                bottom: mq.padding.bottom + 14,
+                child: ValueListenableBuilder<TtsPlaybackState>(
+                  valueListenable: ttsCtrl,
+                  builder: (ctx, ttsState, child) {
+                    return Padding(
+                      padding: EdgeInsets.only(
+                        bottom: ttsState.isActive ? 62 : 0,
+                      ),
+                      child: child,
+                    );
+                  },
+                  child: _SyncFloatingPill(
+                    palette: palette,
+                    syncState: syncState,
+                    onCancel: () =>
+                        ref.read(syncControllerProvider.notifier).cancelSync(),
+                  ),
                 ),
               ),
 
@@ -757,7 +784,8 @@ class _AdaptiveWorkspaceShellState
     required DisplayFeature? hinge,
     required bool isTabletop,
   }) {
-    final isFullStageOnly = (filter.navTab == 'zen' ||
+    final isFullStageOnly = (filter.navTab == 'home' ||
+            filter.navTab == 'zen' ||
             filter.navTab == 'review' ||
             filter.navTab == 'settings') &&
         activeDoc.selectedId == null;
@@ -766,6 +794,12 @@ class _AdaptiveWorkspaceShellState
       return SafeArea(
         bottom: false,
         child: switch (filter.navTab) {
+          'home' => HomeFeedView(
+              compactTopPadding: true,
+              onOpenDocument: (d) => ref
+                  .read(activeDocumentProvider.notifier)
+                  .selectDocument(d.id),
+            ),
           'zen' => ZenReadView(
               onOpenDocument: (d) => ref
                   .read(activeDocumentProvider.notifier)
@@ -1288,18 +1322,58 @@ class _DuoBookCompanionPage extends ConsumerWidget {
       );
     }
 
-    if (filter.navTab == 'home') {
-      return HomeFeedView(
-        compactTopPadding: true,
-        onOpenDocument: (d) =>
-            ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
-      );
-    }
-
-    return DocumentListPane(
+    final listPane = DocumentListPane(
       onDocumentSelected: (d) =>
           ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
     );
+
+    if (filter.navTab == 'home') {
+      return ColoredBox(
+        color: palette.background,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              height: 38,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              decoration: BoxDecoration(
+                color: palette.surface,
+                border: Border(bottom: BorderSide(color: palette.border)),
+              ),
+              alignment: Alignment.centerLeft,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: () =>
+                    ref.read(activeDocumentProvider.notifier).selectDocument(null),
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(LucideIcons.compass,
+                          size: 14, color: palette.accent),
+                      const SizedBox(width: 6),
+                      Text(
+                        '返回发现画廊',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: palette.accent,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            Expanded(child: listPane),
+          ],
+        ),
+      );
+    }
+
+    return listPane;
   }
 }
 

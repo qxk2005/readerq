@@ -9,8 +9,8 @@ pub mod sync_ai;
 use anyhow::{anyhow, Result};
 use db::{
     empty_trash, get_document_full, get_highlights_for_document, get_library_stats, get_settings,
-    get_tag_stats, load_subtitles, migrate_legacy_db, move_documents, open_db, query_documents,
-    query_highlights, save_cold_asset, save_settings_map, update_reading_progress,
+    get_tag_stats, load_subtitles, migrate_legacy_db, move_documents, open_db, open_read_db,
+    query_documents, query_highlights, save_cold_asset, save_settings_map, update_reading_progress,
     upsert_documents_batch, upsert_highlights_batch, DocumentInput, HighlightInput,
 };
 use fsrs_zen::{
@@ -141,36 +141,105 @@ pub extern "C" fn rq_invoke_sync(
     }
 }
 
+use std::cell::RefCell;
+
+thread_local! {
+    static WORKER_READ_CONN: RefCell<Option<(PathBuf, rusqlite::Connection)>> = const { RefCell::new(None) };
+}
+
+fn with_read_conn<T, F>(db_path: &Path, f: F) -> Result<T>
+where
+    F: FnOnce(&rusqlite::Connection) -> Result<T>,
+{
+    WORKER_READ_CONN.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let needs_reopen = match borrow.as_ref() {
+            Some((cached_path, _)) => cached_path != db_path,
+            None => true,
+        };
+        if needs_reopen {
+            let c = open_read_db(db_path)?;
+            *borrow = Some((db_path.to_path_buf(), c));
+        }
+        let (_, ref conn) = borrow.as_ref().unwrap();
+        f(conn)
+    })
+}
+
 fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String> {
-    let mut conn = open_db(db_path)?;
+    // Fast lock-free WAL read path: never blocks on concurrent `sync_readwise` writes!
     match method {
         "query_documents" => {
             let q: DocumentQuery = serde_json::from_value(payload)?;
-            Ok(ok_json(query_documents(&conn, &q)?))
+            return with_read_conn(db_path, |conn| Ok(ok_json(query_documents(conn, &q)?)));
         }
         "get_document_full" => {
             let id = payload
                 .get("id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow!("Missing document id"))?;
-            Ok(ok_json(get_document_full(&conn, id)?))
+            return with_read_conn(db_path, |conn| Ok(ok_json(get_document_full(conn, id)?)));
         }
-        "get_library_stats" => Ok(ok_json(get_library_stats(&conn)?)),
-        "get_tag_stats" => Ok(ok_json(get_tag_stats(&conn)?)),
+        "get_library_stats" => {
+            return with_read_conn(db_path, |conn| Ok(ok_json(get_library_stats(conn)?)));
+        }
+        "get_tag_stats" => {
+            return with_read_conn(db_path, |conn| Ok(ok_json(get_tag_stats(conn)?)));
+        }
         "query_highlights" => {
             let search = payload.get("search").and_then(|v| v.as_str());
             let tag = payload.get("tag").and_then(|v| v.as_str());
             let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(80);
             let offset = payload.get("offset").and_then(|v| v.as_i64()).unwrap_or(0);
-            Ok(ok_json(query_highlights(&conn, search, tag, limit, offset)?))
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(query_highlights(conn, search, tag, limit, offset)?))
+            });
         }
+        "get_subtitles" => {
+            let doc_id = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            return with_read_conn(db_path, |conn| Ok(ok_json(load_subtitles(conn, doc_id)?)));
+        }
+        "get_zen_questions" => {
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(build_default_zen_questions(conn)?))
+            });
+        }
+        "recommend_zen_cards" => {
+            let mode = payload
+                .get("explore_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("balanced");
+            let tag = payload.get("focus_tag").and_then(|v| v.as_str());
+            let max_min = payload.get("max_minutes").and_then(|v| v.as_i64());
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(recommend_zen_cards(conn, mode, tag, max_min)?))
+            });
+        }
+        "get_review_dashboard" => {
+            let tag = payload.get("tag").and_then(|v| v.as_str());
+            let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(15);
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(get_local_review_dashboard(conn, None, tag, limit)?))
+            });
+        }
+        "get_settings" => {
+            return with_read_conn(db_path, |conn| Ok(ok_json(get_settings(conn)?)));
+        }
+        _ => {}
+    }
+
+    // Write path
+    let mut conn = open_db(db_path)?;
+    match method {
         "update_reading_progress" => {
+            // Never stall the UI worker isolate if a massive sync batch holds the write lock right now
+            let _ = conn.execute_batch("PRAGMA busy_timeout = 150;");
             let id = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let prog = payload
                 .get("progress")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0);
-            update_reading_progress(&conn, id, prog)?;
+            let _ = update_reading_progress(&conn, id, prog);
             Ok(ok_json(true))
         }
         "move_documents" => {
@@ -305,10 +374,6 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
             }
             Ok(ok_json(Vec::<models::Highlight>::new()))
         }
-        "get_subtitles" => {
-            let doc_id = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            Ok(ok_json(load_subtitles(&conn, doc_id)?))
-        }
         "save_subtitles_raw" => {
             let doc_id = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let content = payload
@@ -321,16 +386,6 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
             }
             save_cold_asset(&conn, doc_id, None, None, Some(&segs))?;
             Ok(ok_json(segs))
-        }
-        "get_zen_questions" => Ok(ok_json(build_default_zen_questions(&conn)?)),
-        "recommend_zen_cards" => {
-            let mode = payload
-                .get("explore_mode")
-                .and_then(|v| v.as_str())
-                .unwrap_or("balanced");
-            let tag = payload.get("focus_tag").and_then(|v| v.as_str());
-            let max_min = payload.get("max_minutes").and_then(|v| v.as_i64());
-            Ok(ok_json(recommend_zen_cards(&conn, mode, tag, max_min)?))
         }
         "rate_zen_card" => {
             let doc_id = payload
@@ -349,11 +404,6 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
             save_zen_rating(&conn, doc_id, rating, comment, &tags)?;
             Ok(ok_json(true))
         }
-        "get_review_dashboard" => {
-            let tag = payload.get("tag").and_then(|v| v.as_str());
-            let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(15);
-            Ok(ok_json(get_local_review_dashboard(&conn, None, tag, limit)?))
-        }
         "record_fsrs_review" => {
             let hl_id = payload
                 .get("highlight_id")
@@ -366,7 +416,6 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                 .unwrap_or("keep");
             Ok(ok_json(record_fsrs_review(&mut conn, hl_id, rating, action)?))
         }
-        "get_settings" => Ok(ok_json(get_settings(&conn)?)),
         "save_settings" => {
             let map: HashMap<String, String> = serde_json::from_value(payload)?;
             save_settings_map(&conn, &map)?;

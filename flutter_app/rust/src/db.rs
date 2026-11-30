@@ -6,10 +6,15 @@ use crate::models::{
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use once_cell::sync::Lazy;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+static INITIALIZED_DB_PATHS: Lazy<Mutex<HashSet<PathBuf>>> =
+    Lazy::new(|| Mutex::new(HashSet::new()));
 
 pub fn open_db(db_path: &Path) -> Result<Connection> {
     if let Some(parent) = db_path.parent() {
@@ -18,19 +23,66 @@ pub fn open_db(db_path: &Path) -> Result<Connection> {
     let conn = Connection::open(db_path)
         .with_context(|| format!("Failed to open SQLite DB at {}", db_path.display()))?;
 
-    conn.execute_batch(
-        "
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        PRAGMA temp_store = MEMORY;
-        PRAGMA cache_size = -64000;
-        PRAGMA mmap_size = 268435456;
-        PRAGMA foreign_keys = ON;
-        PRAGMA busy_timeout = 5000;
-        ",
-    )?;
+    let needs_schema = {
+        let guard = INITIALIZED_DB_PATHS.lock().unwrap();
+        !guard.contains(db_path)
+    };
 
-    init_schema(&conn)?;
+    if needs_schema {
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -64000;
+            PRAGMA mmap_size = 268435456;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 6000;
+            ",
+        )?;
+        init_schema(&conn)?;
+        if let Ok(mut guard) = INITIALIZED_DB_PATHS.lock() {
+            guard.insert(db_path.to_path_buf());
+        }
+    } else {
+        conn.execute_batch(
+            "
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -32000;
+            PRAGMA mmap_size = 268435456;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 6000;
+            ",
+        )?;
+    }
+
+    Ok(conn)
+}
+
+/// Lock-free WAL snapshot reader connection: never blocks on background 100k sync write transactions!
+pub fn open_read_db(db_path: &Path) -> Result<Connection> {
+    let is_ready = {
+        let guard = INITIALIZED_DB_PATHS.lock().unwrap();
+        guard.contains(db_path)
+    };
+    if !is_ready {
+        let _ = open_db(db_path)?;
+    }
+
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("Failed to open read-only SQLite DB at {}", db_path.display()))?;
+
+    let _ = conn.execute_batch(
+        "
+        PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -32000;
+        PRAGMA mmap_size = 268435456;
+        ",
+    );
     Ok(conn)
 }
 

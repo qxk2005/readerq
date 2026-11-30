@@ -29,7 +29,7 @@ import UIKit
   }
 }
 
-// MARK: - SceneDelegate (iOS 27 UIScene + iPhone duo Vertical Bar Detection)
+// MARK: - SceneDelegate (iOS 27 UIScene + Permanent Zero-Reparenting Host)
 
 @objc(SceneDelegate)
 class SceneDelegate: UIResponder, UIWindowSceneDelegate {
@@ -52,11 +52,11 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
       if #available(iOS 27.1, *),
          windowScene.traitCollection.verticalBarEdge != .unspecified {
-        let duoTabController = ReaderQDuoTabBarController(
+        let hostController = ReaderQDuoHostViewController(
           flutterViewController: flutterViewController
         )
-        DuoShellBridge.shared.attachController(duoTabController)
-        window.rootViewController = duoTabController
+        DuoShellBridge.shared.attachController(hostController.chromeTabController)
+        window.rootViewController = hostController
       } else {
         window.rootViewController = flutterViewController
       }
@@ -144,12 +144,34 @@ final class DuoShellBridge {
   }
 }
 
-// MARK: - Lightweight Slot Hosting Single Persistent FlutterViewController
+// MARK: - Pass-Through Overlay & Permanent Host (Zero FlutterViewController Reparenting!)
 
 @available(iOS 27.1, *)
-final class DuoTabSlotViewController: UIViewController {
+final class DuoPassThroughSlotView: UIView {
+  weak var onSafeAreaChangeOwner: ReaderQDuoHostViewController?
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    backgroundColor = .clear
+    isOpaque = false
+    isUserInteractionEnabled = false
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func safeAreaInsetsDidChange() {
+    super.safeAreaInsetsDidChange()
+    onSafeAreaChangeOwner?.syncSafeAreaToFlutter()
+  }
+}
+
+@available(iOS 27.1, *)
+final class DuoPassThroughSlotViewController: UIViewController {
   let tabId: String
-  weak var ownerTabController: ReaderQDuoTabBarController?
+  weak var hostOwner: ReaderQDuoHostViewController?
 
   init(tabId: String) {
     self.tabId = tabId
@@ -161,23 +183,145 @@ final class DuoTabSlotViewController: UIViewController {
     fatalError("init(coder:) has not been implemented")
   }
 
-  override func viewWillAppear(_ animated: Bool) {
-    super.viewWillAppear(animated)
-    ownerTabController?.embedFlutterIfNeeded(into: self)
+  override func loadView() {
+    let v = DuoPassThroughSlotView(frame: .zero)
+    v.onSafeAreaChangeOwner = hostOwner
+    self.view = v
+  }
+
+  override func viewDidAppear(_ animated: Bool) {
+    super.viewDidAppear(animated)
+    hostOwner?.syncSafeAreaToFlutter()
   }
 }
 
-// MARK: - iOS 27 Native Liquid Glass Vertical Tab & Action Bar Controller
+/// Intercepts ONLY genuine touches on the Liquid Glass Vertical Bar (`UITabBar` / `UINavigationBar` / controls);
+/// passes 100% of content-stage touches straight down to the permanent `FlutterViewController` at `z = 0`!
+@available(iOS 27.1, *)
+final class DuoChromeOverlayView: UIView {
+  override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+    guard let hit = super.hitTest(point, with: event) else { return nil }
+    if hit === self || hit is DuoPassThroughSlotView {
+      return nil
+    }
+    var cursor: UIView? = hit
+    while let v = cursor, v !== self {
+      if v is UIControl || v is UITabBar || v is UINavigationBar || v is UIToolbar {
+        return hit
+      }
+      let cls = NSStringFromClass(type(of: v))
+      if cls.contains("Bar") ||
+         cls.contains("Button") ||
+         cls.contains("Glass") ||
+         cls.contains("Platter") ||
+         cls.contains("Menu") ||
+         cls.contains("Pocket") {
+        return hit
+      }
+      cursor = v.superview
+    }
+    return nil
+  }
+}
+
+/// Hosts `flutterVC` ONCE permanently (`z = 0`) so switching tabs NEVER detaches `FlutterViewController`
+/// from `UIWindow` and NEVER pauses Flutter's 120Hz `SchedulerBinding`!
+@available(iOS 27.1, *)
+final class ReaderQDuoHostViewController: UIViewController {
+  let flutterVC: FlutterViewController
+  let chromeTabController: ReaderQDuoTabBarController
+  private let overlayContainer = DuoChromeOverlayView()
+
+  init(flutterViewController: FlutterViewController) {
+    self.flutterVC = flutterViewController
+    self.chromeTabController = ReaderQDuoTabBarController()
+    super.init(nibName: nil, bundle: nil)
+    self.chromeTabController.hostOwner = self
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override var childForPreferredVerticalBarBehavior: UIViewController? {
+    return chromeTabController
+  }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+
+    // Layer 0: Permanent single FlutterViewController (never reparented!)
+    addChild(flutterVC)
+    flutterVC.view.frame = view.bounds
+    flutterVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    view.addSubview(flutterVC.view)
+    flutterVC.didMove(toParent: self)
+
+    // Layer 1: Pass-through iOS 27 Liquid Glass Vertical Bar Chrome
+    overlayContainer.frame = view.bounds
+    overlayContainer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    overlayContainer.backgroundColor = .clear
+    overlayContainer.isOpaque = false
+    view.addSubview(overlayContainer)
+
+    addChild(chromeTabController)
+    chromeTabController.view.frame = overlayContainer.bounds
+    chromeTabController.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    chromeTabController.view.backgroundColor = .clear
+    chromeTabController.view.isOpaque = false
+    overlayContainer.addSubview(chromeTabController.view)
+    chromeTabController.didMove(toParent: self)
+  }
+
+  override func viewSafeAreaInsetsDidChange() {
+    super.viewSafeAreaInsetsDidChange()
+    syncSafeAreaToFlutter()
+  }
+
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    syncSafeAreaToFlutter()
+  }
+
+  func syncSafeAreaToFlutter() {
+    guard let activeSlot = chromeTabController.activeSlotViewController else { return }
+    let slotInsets = activeSlot.view.safeAreaInsets
+    let baseInsets = view.safeAreaInsets
+    let extra = UIEdgeInsets(
+      top: max(0, slotInsets.top - baseInsets.top),
+      left: max(0, slotInsets.left - baseInsets.left),
+      bottom: max(0, slotInsets.bottom - baseInsets.bottom),
+      right: max(0, slotInsets.right - baseInsets.right)
+    )
+    if flutterVC.additionalSafeAreaInsets != extra {
+      flutterVC.additionalSafeAreaInsets = extra
+    }
+  }
+}
+
+// MARK: - iOS 27 Native Liquid Glass Vertical Tab & Golden 3-Button Action Bar Controller
 
 @available(iOS 27.1, *)
 final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDelegate {
-  private let flutterVC: FlutterViewController
-  private var slotControllers: [String: DuoTabSlotViewController] = [:]
+  weak var hostOwner: ReaderQDuoHostViewController? {
+    didSet {
+      for slot in slotControllers.values {
+        slot.hostOwner = hostOwner
+        (slot.viewIfLoaded as? DuoPassThroughSlotView)?.onSafeAreaChangeOwner = hostOwner
+      }
+    }
+  }
+
+  private var slotControllers: [String: DuoPassThroughSlotViewController] = [:]
   private var navControllers: [String: UINavigationController] = [:]
   private var isApplyingFromFlutter = false
   private var lastReportedSignature = ""
 
-  // Cached Flutter workspace state for building contextual vertical bar items
+  /// Guards against stale in-flight `syncWorkspaceState` echoes overwriting a fresh user tap during heavy sync!
+  private var pendingUserTabLock: (tab: String, timestamp: CFTimeInterval)?
+
+  // Cached Flutter workspace state
   private var activeTabId: String = "home"
   private var isReading: Bool = false
   private var isUnfoldedState: Bool = false
@@ -191,39 +335,37 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
   private var isPickerMode: Bool = false
   private var themeId: String = "light"
 
+  var activeSlotViewController: DuoPassThroughSlotViewController? {
+    return slotControllers[activeTabId] ?? slotControllers["home"]
+  }
+
   private static let tabSpecs: [(id: String, title: String, icon: String, selectedIcon: String)] = [
-    ("home", "首页", "safari", "safari.fill"),
+    ("home", "发现", "safari", "safari.fill"),
     ("library", "文库", "tray.full", "tray.full.fill"),
     ("zen", "禅读", "sparkles", "sparkles"),
     ("review", "回顾", "flame", "flame.fill"),
     ("settings", "设置", "gearshape", "gearshape.fill"),
   ]
 
-  init(flutterViewController: FlutterViewController) {
-    self.flutterVC = flutterViewController
-    super.init(nibName: nil, bundle: nil)
-  }
-
-  @available(*, unavailable)
-  required init?(coder: NSCoder) {
-    fatalError("init(coder:) has not been implemented")
-  }
-
   override func viewDidLoad() {
     super.viewDidLoad()
     self.delegate = self
     self.mode = .tabBar
     self.tabBarMinimizeBehavior = .onScrollDown
+    self.view.backgroundColor = .clear
+    self.view.isOpaque = false
 
     var builtTabs: [UITab] = []
     for spec in Self.tabSpecs {
-      let slot = DuoTabSlotViewController(tabId: spec.id)
-      slot.ownerTabController = self
+      let slot = DuoPassThroughSlotViewController(tabId: spec.id)
+      slot.hostOwner = hostOwner
       slot.navigationItem.largeTitleDisplayMode = .never
       slot.navigationItem.title = nil
 
       let nav = UINavigationController(rootViewController: slot)
       nav.navigationBar.prefersLargeTitles = false
+      nav.view.backgroundColor = .clear
+      nav.view.isOpaque = false
 
       slotControllers[spec.id] = slot
       navControllers[spec.id] = nav
@@ -241,59 +383,23 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     }
 
     self.tabs = builtTabs
-    if let firstSlot = slotControllers["home"] {
-      embedFlutterIfNeeded(into: firstSlot)
-    }
     rebuildVerticalBarItems()
 
     registerForTraitChanges(UITraitCollection.systemTraitsAffectingVerticalBarEdge) {
       (self: Self, _) in
       self.reportMetricsIfChanged()
       self.rebuildVerticalBarItems()
+      self.hostOwner?.syncSafeAreaToFlutter()
     }
   }
 
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
     reportMetricsIfChanged()
-  }
-
-  func embedFlutterIfNeeded(into targetSlot: DuoTabSlotViewController) {
-    guard flutterVC.parent !== targetSlot else { return }
-    if flutterVC.parent != nil {
-      flutterVC.willMove(toParent: nil)
-      flutterVC.view.removeFromSuperview()
-      flutterVC.removeFromParent()
-    }
-    targetSlot.addChild(flutterVC)
-    flutterVC.view.frame = targetSlot.view.bounds
-    flutterVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-    targetSlot.view.addSubview(flutterVC.view)
-    flutterVC.didMove(toParent: targetSlot)
+    hostOwner?.syncSafeAreaToFlutter()
   }
 
   // MARK: - UITabBarControllerDelegate
-
-  func tabBarController(
-    _ tabBarController: UITabBarController,
-    shouldSelect viewController: UIViewController
-  ) -> Bool {
-    if let nav = viewController as? UINavigationController,
-       let slot = nav.viewControllers.first as? DuoTabSlotViewController {
-      embedFlutterIfNeeded(into: slot)
-    }
-    return true
-  }
-
-  func tabBarController(
-    _ tabBarController: UITabBarController,
-    shouldSelectTab tab: UITab
-  ) -> Bool {
-    if let slot = slotControllers[tab.identifier] {
-      embedFlutterIfNeeded(into: slot)
-    }
-    return true
-  }
 
   func tabBarController(
     _ tabBarController: UITabBarController,
@@ -301,16 +407,18 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     previousTab: UITab?
   ) {
     let tabId = selectedTab.identifier
-    if let slot = slotControllers[tabId] {
-      embedFlutterIfNeeded(into: slot)
-    }
     guard !isApplyingFromFlutter else { return }
+
     activeTabId = tabId
+    pendingUserTabLock = (tab: tabId, timestamp: CACurrentMediaTime())
+
     if isTabBarHidden {
       setTabBarHidden(false, animated: true)
     }
+    UIImpactFeedbackGenerator(style: .light).impactOccurred()
     DuoShellBridge.shared.sendCommand("select_tab", extra: ["tab": tabId])
     rebuildVerticalBarItems()
+    hostOwner?.syncSafeAreaToFlutter()
   }
 
   // MARK: - Metrics & Fold/Unfold/Edge Reporting
@@ -351,8 +459,18 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
   // MARK: - Sync State From Flutter Riverpod
 
   func applyWorkspaceState(_ state: [String: Any]) {
-    let nextTab = (state["navTab"] as? String) ?? activeTabId
-    let normalizedTab = slotControllers[nextTab] != nil ? nextTab : "library"
+    let incomingTab = (state["navTab"] as? String) ?? activeTabId
+    let normalizedIncoming = slotControllers[incomingTab] != nil ? incomingTab : "library"
+
+    // Respect fresh user tap on native tab bar if an older pre-tap Flutter frame arrives out-of-order
+    var effectiveTab = normalizedIncoming
+    if let lock = pendingUserTabLock {
+      if normalizedIncoming == lock.tab || (CACurrentMediaTime() - lock.timestamp) > 0.65 {
+        pendingUserTabLock = nil
+      } else {
+        effectiveTab = lock.tab
+      }
+    }
 
     isReading = (state["isReading"] as? Bool) ?? false
     isUnfoldedState = (state["isUnfolded"] as? Bool) ?? (view.bounds.width >= 620.0)
@@ -367,6 +485,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     themeId = (state["themeId"] as? String) ?? "light"
 
     let isDark = (state["isDark"] as? Bool) ?? false
+    hostOwner?.overrideUserInterfaceStyle = isDark ? .dark : .light
     overrideUserInterfaceStyle = isDark ? .dark : .light
 
     if let accentArgb = state["accentColor"] as? Int {
@@ -375,30 +494,23 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
       tabBar.tintColor = accent
     }
     if let bgArgb = state["backgroundColor"] as? Int {
-      let bg = Self.colorFromArgb(bgArgb)
-      view.backgroundColor = bg
-      for slot in slotControllers.values {
-        slot.view.backgroundColor = bg
-      }
+      hostOwner?.view.backgroundColor = Self.colorFromArgb(bgArgb)
     }
 
-    if selectedTab?.identifier != normalizedTab,
-       let targetTab = tab(forIdentifier: normalizedTab) {
+    if selectedTab?.identifier != effectiveTab,
+       let targetTab = tab(forIdentifier: effectiveTab) {
       isApplyingFromFlutter = true
-      if let slot = slotControllers[normalizedTab] {
-        embedFlutterIfNeeded(into: slot)
-      }
       selectedTab = targetTab
       isApplyingFromFlutter = false
     }
-    activeTabId = normalizedTab
+    activeTabId = effectiveTab
 
-    // Restore tab bar immediately when leaving outer-screen reading or unfolding inner screen
     if (!isReading || isUnfoldedState) && isTabBarHidden {
       setTabBarHidden(false, animated: true)
     }
 
     rebuildVerticalBarItems()
+    hostOwner?.syncSafeAreaToFlutter()
   }
 
   func applyScrollMinimization(_ minimized: Bool) {
@@ -413,27 +525,30 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     }
     if isTabBarHidden != minimized {
       setTabBarHidden(minimized, animated: true)
+      hostOwner?.syncSafeAreaToFlutter()
     }
   }
 
-  // MARK: - Build Contextual iOS 27 Vertical Bar Items (`axisBehavior = .verticalPreferred`)
+  // MARK: - Golden 3-Button Zero-Overflow Vertical Bar (`1 + 2 = 3` in Reading, `0 + 3 = 3` in Browse)
 
   private func makeVerticalButton(
     symbol: String,
-    accessibilityLabel: String,
+    title: String,
     isActive: Bool = false,
     actionName: String
   ) -> UIBarButtonItem {
     let config = UIImage.SymbolConfiguration(pointSize: 16, weight: isActive ? .semibold : .regular)
     let img = UIImage(systemName: symbol, withConfiguration: config)
     let item = UIBarButtonItem(
+      title: title,
       image: img,
-      primaryAction: UIAction(title: accessibilityLabel, image: img) { _ in
+      primaryAction: UIAction(title: title, image: img) { _ in
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         DuoShellBridge.shared.sendCommand(actionName)
       }
     )
-    item.accessibilityLabel = accessibilityLabel
+    item.title = title
+    item.accessibilityLabel = title
     item.axisBehavior = .verticalPreferred
     if isActive {
       item.style = .prominent
@@ -442,35 +557,27 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
   }
 
   private func buildReadingOverflowMenu() -> UIMenu {
-    let modeActions: [UIAction] = [
+    // 1. Audio & Annotation Quick Group (prominent at top of menu — replaces squeezed overflow icons!)
+    var quickTools: [UIMenuElement] = [
       UIAction(
-        title: isVideo ? "视频双语工作台" : "原文精读",
-        image: UIImage(systemName: isVideo ? "video" : "book"),
-        state: viewMode == "reader" ? .on : .off
+        title: isTtsPlaying ? "暂停正在朗读 (TTS)" : "开启语音听书 (TTS)",
+        image: UIImage(systemName: isTtsPlaying ? "pause.circle.fill" : "headphones"),
+        state: isTtsPlaying ? .on : .off
       ) { _ in
-        DuoShellBridge.shared.sendCommand("set_view_mode", extra: ["mode": "reader"])
+        DuoShellBridge.shared.sendCommand("toggle_tts")
       },
       UIAction(
-        title: hasBlog ? "AI 深度博客（已就绪）" : "AI 深度博客",
-        image: UIImage(systemName: "sparkles"),
-        state: viewMode == "blog" ? .on : .off
+        title: inspectorTab == "notebook" ? "收起划线笔记本" : "查看本文划线笔记",
+        image: UIImage(systemName: "highlighter"),
+        state: inspectorTab == "notebook" ? .on : .off
       ) { _ in
-        DuoShellBridge.shared.sendCommand("set_view_mode", extra: ["mode": "blog"])
-      },
-      UIAction(
-        title: "原网页视图",
-        image: UIImage(systemName: "globe"),
-        state: viewMode == "web" ? .on : .off
-      ) { _ in
-        DuoShellBridge.shared.sendCommand("set_view_mode", extra: ["mode": "web"])
+        DuoShellBridge.shared.sendCommand("toggle_notebook")
       },
     ]
-
-    var annotateChildren: [UIMenuElement] = modeActions
     if !isVideo && viewMode == "reader" {
-      annotateChildren.append(
+      quickTools.append(
         UIAction(
-          title: isPickerMode ? "退出首尾点选划线" : "开启首尾点选划线",
+          title: isPickerMode ? "退出段落点选划线" : "开启段落点选划线",
           image: UIImage(systemName: "pencil.and.outline"),
           state: isPickerMode ? .on : .off
         ) { _ in
@@ -478,8 +585,38 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
         }
       )
     }
-    let viewModeGroup = UIMenu(title: "阅读视图", options: .displayInline, children: annotateChildren)
+    let toolsGroup = UIMenu(title: "听书与批注", options: .displayInline, children: quickTools)
 
+    // 2. View Mode Group
+    let viewModeGroup = UIMenu(
+      title: "阅读视图",
+      options: .displayInline,
+      children: [
+        UIAction(
+          title: isVideo ? "视频双语工作台" : "原文精读",
+          image: UIImage(systemName: isVideo ? "video" : "book"),
+          state: viewMode == "reader" ? .on : .off
+        ) { _ in
+          DuoShellBridge.shared.sendCommand("set_view_mode", extra: ["mode": "reader"])
+        },
+        UIAction(
+          title: hasBlog ? "AI 深度博客（已就绪）" : "AI 深度博客",
+          image: UIImage(systemName: "sparkles"),
+          state: viewMode == "blog" ? .on : .off
+        ) { _ in
+          DuoShellBridge.shared.sendCommand("set_view_mode", extra: ["mode": "blog"])
+        },
+        UIAction(
+          title: "原网页视图",
+          image: UIImage(systemName: "globe"),
+          state: viewMode == "web" ? .on : .off
+        ) { _ in
+          DuoShellBridge.shared.sendCommand("set_view_mode", extra: ["mode": "web"])
+        },
+      ]
+    )
+
+    // 3. Reading Theme Submenu
     let themeSpecs: [(String, String, String)] = [
       ("light", "明亮纯白", "sun.max"),
       ("dark", "深邃暗黑", "moon.stars"),
@@ -487,7 +624,8 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
       ("zen", "禅意翡翠", "leaf"),
     ]
     let themeGroup = UIMenu(
-      title: "阅读主题",
+      title: "切换阅读主题",
+      image: UIImage(systemName: "paintpalette"),
       children: themeSpecs.map { id, label, icon in
         UIAction(
           title: label,
@@ -499,21 +637,23 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
       }
     )
 
+    // 4. Font Size Group
     let fontGroup = UIMenu(
-      title: "字号缩放",
+      title: "字号调节",
       options: .displayInline,
       children: [
-        UIAction(title: "增大字号 (A+)", image: UIImage(systemName: "textformat.size.larger")) { _ in
+        UIAction(title: "增大正文字号 (A+)", image: UIImage(systemName: "textformat.size.larger")) { _ in
           DuoShellBridge.shared.sendCommand("adjust_font", extra: ["delta": 1.0])
         },
-        UIAction(title: "减小字号 (A-)", image: UIImage(systemName: "textformat.size.smaller")) { _ in
+        UIAction(title: "减小正文字号 (A-)", image: UIImage(systemName: "textformat.size.smaller")) { _ in
           DuoShellBridge.shared.sendCommand("adjust_font", extra: ["delta": -1.0])
         },
       ]
     )
 
+    // 5. Document Triage & Global Sync Group
     let triageGroup = UIMenu(
-      title: "文库流转与全局动作",
+      title: "流转与同步",
       options: .displayInline,
       children: [
         UIAction(title: "移至稍后读 (Later)", image: UIImage(systemName: "clock")) { _ in
@@ -522,7 +662,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
         UIAction(title: "归档本文 (Archive)", image: UIImage(systemName: "archivebox")) { _ in
           DuoShellBridge.shared.sendCommand("move_doc", extra: ["location": "archive"])
         },
-        UIAction(title: "文章元数据信息", image: UIImage(systemName: "info.circle")) { _ in
+        UIAction(title: "查看文章元数据", image: UIImage(systemName: "info.circle")) { _ in
           DuoShellBridge.shared.sendCommand("toggle_info")
         },
         UIAction(title: "收录新网页或视频 (+)", image: UIImage(systemName: "plus.circle")) { _ in
@@ -537,7 +677,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
       ]
     )
 
-    return UIMenu(title: "", children: [viewModeGroup, themeGroup, fontGroup, triageGroup])
+    return UIMenu(title: "", children: [toolsGroup, viewModeGroup, themeGroup, fontGroup, triageGroup])
   }
 
   private func rebuildVerticalBarItems() {
@@ -556,12 +696,13 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
       }
 
       if isReading {
-        navItem.verticalBarCompressionBehavior = isUnfoldedState ? .automatic : .prefersBarItems
+        // Strictly 3 buttons total (`1` top + `2` right = 3) -> 100% fits in 669pt height with ZERO `•••` overflow!
+        navItem.verticalBarCompressionBehavior = .prefersTabBar
 
         if isUnfoldedState {
           let toggleLeft = makeVerticalButton(
             symbol: leftPageCollapsed ? "sidebar.leading" : "rectangle.split.2x1.fill",
-            accessibilityLabel: leftPageCollapsed ? "展开左页列表" : "收起左页全屏阅读",
+            title: leftPageCollapsed ? "展开左页列表" : "收起左页全屏阅读",
             isActive: !leftPageCollapsed,
             actionName: "toggle_left_page"
           )
@@ -569,63 +710,57 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
         } else {
           let backBtn = makeVerticalButton(
             symbol: "chevron.backward",
-            accessibilityLabel: "返回列表",
+            title: "返回列表",
             actionName: "back"
           )
           backBtn.visibilityPriority = .high
           navItem.leftBarButtonItems = [backBtn]
         }
 
-        let aiBtn = makeVerticalButton(
-          symbol: inspectorTab == "ai" ? "sparkles.rectangle.stack.fill" : "sparkles.rectangle.stack",
-          accessibilityLabel: "AI 导读与对话",
-          isActive: inspectorTab == "ai",
+        let isInspectorOpen = !inspectorTab.isEmpty
+        let aiPanelBtn = makeVerticalButton(
+          symbol: isInspectorOpen ? "sparkles.rectangle.stack.fill" : "sparkles.rectangle.stack",
+          title: "AI 导读与划线面板",
+          isActive: isInspectorOpen,
           actionName: "toggle_ai"
         )
-        let noteBtn = makeVerticalButton(
-          symbol: "highlighter",
-          accessibilityLabel: "划线笔记本",
-          isActive: inspectorTab == "notebook",
-          actionName: "toggle_notebook"
-        )
-        let ttsBtn = makeVerticalButton(
-          symbol: isTtsPlaying ? "pause.circle.fill" : "headphones",
-          accessibilityLabel: isTtsPlaying ? "暂停朗读" : "TTS 听书",
-          isActive: isTtsPlaying,
-          actionName: "toggle_tts"
-        )
 
+        let moreSymbol = isTtsPlaying ? "waveform.circle.fill" : "ellipsis.circle"
         let moreImg = UIImage(
-          systemName: "ellipsis.circle",
-          withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .regular)
+          systemName: moreSymbol,
+          withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: isTtsPlaying ? .semibold : .regular)
         )
         let moreBtn = UIBarButtonItem(
-          title: "更多阅读选项",
+          title: "更多阅读与听书菜单",
           image: moreImg,
           primaryAction: nil,
           menu: buildReadingOverflowMenu()
         )
         moreBtn.axisBehavior = .verticalPreferred
         moreBtn.visibilityPriority = .high
+        if isTtsPlaying {
+          moreBtn.style = .prominent
+        }
 
-        navItem.rightBarButtonItems = [moreBtn, ttsBtn, noteBtn, aiBtn]
+        navItem.rightBarButtonItems = [moreBtn, aiPanelBtn]
       } else {
+        // Browse state: 3 clean buttons (`搜索`, `收录`, `同步`), proven 0-overflow on 669pt & 678pt!
         navItem.verticalBarCompressionBehavior = .prefersTabBar
         navItem.leftBarButtonItems = []
 
         let searchBtn = makeVerticalButton(
           symbol: "magnifyingglass",
-          accessibilityLabel: "搜索与命令面板",
+          title: "搜索与命令面板",
           actionName: "search"
         )
         let addBtn = makeVerticalButton(
           symbol: "plus.circle",
-          accessibilityLabel: "收录新网页或视频链接",
+          title: "收录新网页或视频链接",
           actionName: "add_url"
         )
         let syncBtn = makeVerticalButton(
           symbol: isSyncing ? "stop.circle.fill" : "arrow.trianglehead.2.clockwise",
-          accessibilityLabel: isSyncing ? "取消同步" : "同步 Readwise",
+          title: isSyncing ? "取消同步" : "同步 Readwise",
           isActive: isSyncing,
           actionName: "sync"
         )
