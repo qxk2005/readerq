@@ -98,10 +98,12 @@ class _CardVisualSpec {
 /// - Built-in Zen Meditation Timer Bar, Inline Zen Sanctuary Reader, & 5-Star Rating (`rate_zen_card` + `sync_oss_cloud`)
 class ZenReadView extends ConsumerStatefulWidget {
   final void Function(DocumentMeta doc)? onOpenDocument;
+  final bool preferMainWorkspaceOnOpen;
 
   const ZenReadView({
     super.key,
     this.onOpenDocument,
+    this.preferMainWorkspaceOnOpen = false,
   });
 
   @override
@@ -1216,7 +1218,11 @@ class _ZenReadViewState extends ConsumerState<ZenReadView>
                         : LucideIcons.flame,
                     size: 14,
                   ),
-                  onPressed: () => _startMeditationForCard(card),
+                  onPressed: () => _startMeditationForCard(
+                    card,
+                    openInlineReader: !widget.preferMainWorkspaceOnOpen ||
+                        widget.onOpenDocument == null,
+                  ),
                   child: Text(card.isCompleted ? '再次禅读' : '沉浸精读'),
                 ),
               ),

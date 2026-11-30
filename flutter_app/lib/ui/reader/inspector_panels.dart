@@ -33,11 +33,13 @@ class _ChatTurn {
 class InspectorPanels extends ConsumerStatefulWidget {
   final String initialTab;
   final bool isSheet;
+  final VoidCallback? onClose;
 
   const InspectorPanels({
     super.key,
     this.initialTab = 'notebook',
     this.isSheet = false,
+    this.onClose,
   });
 
   @override
@@ -619,7 +621,44 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
                       ),
                     ),
                   ),
-                  if (widget.isSheet) ...[
+                  if (widget.onClose != null) ...[
+                    const SizedBox(width: 8),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: widget.onClose,
+                      child: Container(
+                        height: 34,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        decoration: BoxDecoration(
+                          color: palette.accentSoft,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: palette.accent.withValues(alpha: 0.35),
+                          ),
+                        ),
+                        alignment: Alignment.center,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              LucideIcons.bookOpen,
+                              size: 13.5,
+                              color: palette.accent,
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              '返回正文',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: palette.accent,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ] else if (widget.isSheet) ...[
                     const SizedBox(width: 8),
                     ShadButton.ghost(
                       width: 32,
@@ -1100,6 +1139,7 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
                             if (widget.isSheet) {
                               Navigator.of(context).maybePop();
                             }
+                            widget.onClose?.call();
                           },
                           onEdit: () => _openHighlightEditDialog(hl, palette),
                           onDelete: () => _deleteHighlightItem(hl),

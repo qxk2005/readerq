@@ -9,7 +9,8 @@ import '../../theme/reader_theme.dart';
 
 /// Refined editorial home gallery view with adaptive 1–4 column `SliverGrid`,
 /// library metrics, Inbox Priority toggle, category tabs, and top tags bar.
-class HomeFeedView extends ConsumerWidget {
+/// Preserves scroll position and selected-card focus across foldable full-width <-> 2-page split transitions.
+class HomeFeedView extends ConsumerStatefulWidget {
   final void Function(DocumentMeta doc)? onOpenDocument;
   final bool compactTopPadding;
 
@@ -19,6 +20,14 @@ class HomeFeedView extends ConsumerWidget {
     this.compactTopPadding = false,
   });
 
+  @override
+  ConsumerState<HomeFeedView> createState() => _HomeFeedViewState();
+}
+
+class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
+  final ScrollController _scrollController = ScrollController();
+  int? _lastColumnCount;
+
   static const List<({String? category, String label, IconData icon})>
       _categoryTabs = [
     (category: null, label: '全部', icon: LucideIcons.layoutList),
@@ -26,6 +35,12 @@ class HomeFeedView extends ConsumerWidget {
     (category: 'video', label: '视频', icon: LucideIcons.video),
     (category: 'book', label: '书籍与摘录', icon: LucideIcons.bookOpen),
   ];
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
 
   String _greetingByHour() {
     final hour = DateTime.now().hour;
@@ -42,8 +57,46 @@ class HomeFeedView extends ConsumerWidget {
     return 4;
   }
 
+  void _reconcileGridColumnTransition({
+    required int newCols,
+    required List<DocumentMeta> items,
+    required String? selectedId,
+  }) {
+    final prevCols = _lastColumnCount;
+    if (prevCols == newCols) return;
+    _lastColumnCount = newCols;
+    if (prevCols == null) return;
+
+    const headerApprox = 228.0;
+    const rowStride = 328.0; // mainAxisExtent (312) + mainAxisSpacing (16)
+
+    final oldOffset = _scrollController.hasClients ? _scrollController.offset : 0.0;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollController.hasClients) return;
+      final pos = _scrollController.position;
+      if (selectedId != null) {
+        final idx = items.indexWhere((d) => d.id == selectedId);
+        if (idx >= 0) {
+          final rowIdx = idx ~/ newCols;
+          final target = (headerApprox +
+                  rowIdx * rowStride -
+                  pos.viewportDimension * 0.22)
+              .clamp(0.0, pos.maxScrollExtent);
+          _scrollController.jumpTo(target);
+          return;
+        }
+      }
+      if (oldOffset > headerApprox) {
+        final gridOffset = oldOffset - headerApprox;
+        final scaled = (headerApprox + gridOffset * (prevCols / newCols))
+            .clamp(0.0, pos.maxScrollExtent);
+        _scrollController.jumpTo(scaled);
+      }
+    });
+  }
+
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final palette = ref.watch(paletteProvider);
     final filter = ref.watch(workspaceFilterProvider);
     final statsAsync = ref.watch(libraryStatsProvider);
@@ -59,6 +112,11 @@ class HomeFeedView extends ConsumerWidget {
           final width = constraints.maxWidth;
           final columnCount = _resolveColumns(width);
           final horizontalPad = width < 640 ? 16.0 : 28.0;
+          _reconcileGridColumnTransition(
+            newCols: columnCount,
+            items: listState.items,
+            selectedId: selectedId,
+          );
 
           return NotificationListener<ScrollNotification>(
             onNotification: (notification) {
@@ -70,13 +128,15 @@ class HomeFeedView extends ConsumerWidget {
               return false;
             },
             child: CustomScrollView(
+              key: const PageStorageKey<String>('readerq_home_feed_scroll'),
+              controller: _scrollController,
               slivers: [
                 // 1. Editorial Header, Metrics, Inbox Priority Toggle & Category Tabs
                 SliverToBoxAdapter(
                   child: Padding(
                     padding: EdgeInsets.fromLTRB(
                       horizontalPad,
-                      compactTopPadding ? 10 : (width < 640 ? 18 : 26),
+                      widget.compactTopPadding ? 10 : (width < 640 ? 18 : 26),
                       horizontalPad,
                       12,
                     ),
@@ -366,7 +426,7 @@ class HomeFeedView extends ConsumerWidget {
                               ref
                                   .read(activeDocumentProvider.notifier)
                                   .selectDocument(doc.id);
-                              onOpenDocument?.call(doc);
+                              widget.onOpenDocument?.call(doc);
                             },
                             onArchive: () {
                               ref

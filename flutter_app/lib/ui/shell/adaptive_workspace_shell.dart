@@ -42,8 +42,13 @@ class _AdaptiveWorkspaceShellState
   double _rightPaneWidth = 350.0;
   double _duoSplitDelta = 0.0;
 
-  /// Preserves live scroll position, AST state & streaming AI blog across iPhone duo fold/unfold!
+  /// Preserves live scroll position, AST state, Zen deck & Review session across iPhone duo fold/unfold & 2-page transitions!
   final GlobalKey _sharedDuoReaderKey = GlobalKey();
+  final GlobalKey _sharedDuoHomeKey = GlobalKey();
+  final GlobalKey _sharedDuoLibraryKey = GlobalKey();
+  final GlobalKey _sharedDuoZenKey = GlobalKey();
+  final GlobalKey _sharedDuoReviewKey = GlobalKey();
+  String _duoReadingOriginTab = 'home';
   StreamSubscription<DuoNativeCommand>? _duoCommandSub;
   String? _autoPreloadedFilterKey;
 
@@ -70,25 +75,28 @@ class _AdaptiveWorkspaceShellState
     switch (cmd.action) {
       case 'select_tab':
         final tab = (cmd.payload['tab'] ?? 'home').toString();
+        final prevTab = ref.read(workspaceFilterProvider).navTab;
+        _duoReadingOriginTab = (tab == 'settings') ? 'library' : tab;
         ref
             .read(workspaceFilterProvider.notifier)
             .update((s) => s.copyWith(navTab: tab));
+        ref.read(rightInspectorTabProvider.notifier).state = null;
+        ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
+
         if (!duoState.isUnfolded) {
           // On outer cover screen, tapping a main tab jumps straight to that tab's root view.
           ref.read(activeDocumentProvider.notifier).selectDocument(null);
-          ref.read(rightInspectorTabProvider.notifier).state = null;
         } else if (tab == 'home' ||
             tab == 'zen' ||
             tab == 'review' ||
             tab == 'settings') {
-          // On unfolded inner screen, Home (Discovery Gallery), Zen, Review & Settings open full-width across the inner screen.
+          // Tapping any main tab leaves current article and switches the entire inner screen to that tab.
           ref.read(activeDocumentProvider.notifier).selectDocument(null);
-          ref.read(rightInspectorTabProvider.notifier).state = null;
-          ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
         } else {
-          // Switching to Library on unfolded inner screen: ensure two-page book split (Left List + Right Reader) is visible.
-          ref.read(rightInspectorTabProvider.notifier).state = null;
-          ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
+          // Switching to Library (`library`): if coming from another tab, clear old article first so left/right stay consistent.
+          if (prevTab != 'library') {
+            ref.read(activeDocumentProvider.notifier).selectDocument(null);
+          }
           _autoPreloadedFilterKey = null;
         }
         break;
@@ -132,6 +140,7 @@ class _AdaptiveWorkspaceShellState
       case 'set_view_mode':
         final mode = (cmd.payload['mode'] ?? 'reader').toString();
         ref.read(duoReaderViewModeProvider.notifier).state = mode;
+        ref.read(rightInspectorTabProvider.notifier).state = null;
         break;
 
       case 'toggle_picker_mode':
@@ -211,13 +220,12 @@ class _AdaptiveWorkspaceShellState
     bool closeAnyIfOpen = false,
   }) {
     if (isUnfolded) {
+      // Presented inside the RIGHT reading half-screen so the LEFT origin list NEVER changes!
       final cur = ref.read(rightInspectorTabProvider);
-      final isCollapsed = ref.read(duoLeftPageCollapsedProvider);
-      if (!isCollapsed && (cur == tab || (closeAnyIfOpen && cur != null))) {
+      if (cur == tab || (closeAnyIfOpen && cur != null)) {
         ref.read(rightInspectorTabProvider.notifier).state = null;
       } else {
         ref.read(rightInspectorTabProvider.notifier).state = tab;
-        ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
       }
       return;
     }
@@ -406,6 +414,23 @@ class _AdaptiveWorkspaceShellState
     final duoPickerMode = ref.watch(duoReaderPickerModeProvider);
     final duoLeftCollapsed = ref.watch(duoLeftPageCollapsedProvider);
 
+    ref.listen<String?>(
+      activeDocumentProvider.select((s) => s.selectedId),
+      (prev, next) {
+        if (prev == null && next != null) {
+          final curNav = ref.read(workspaceFilterProvider).navTab;
+          _duoReadingOriginTab =
+              (curNav == 'settings' || curNav == 'highlights')
+                  ? 'library'
+                  : curNav;
+        } else if (next == null && duoState.isVerticalBarActive) {
+          if (ref.read(rightInspectorTabProvider) != null) {
+            ref.read(rightInspectorTabProvider.notifier).state = null;
+          }
+        }
+      },
+    );
+
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: palette.toSystemOverlayStyle(),
       child: CallbackShortcuts(
@@ -567,12 +592,7 @@ class _AdaptiveWorkspaceShellState
         isScreenWideUnfolded: isDuoUnfolded,
       );
 
-      final isInReadingContext = activeDoc.selectedId != null &&
-          (isDuoUnfolded
-              ? (filter.navTab == 'home' ||
-                  filter.navTab == 'library' ||
-                  activeDoc.doc != null)
-              : true);
+      final isInReadingContext = activeDoc.selectedId != null;
 
       WidgetsBinding.instance.addPostFrameCallback((_) {
         IosDuoShellService.instance.syncWorkspaceState(
@@ -735,23 +755,38 @@ class _AdaptiveWorkspaceShellState
             )
           : switch (filter.navTab) {
               'home' => HomeFeedView(
+                  key: _sharedDuoHomeKey,
                   compactTopPadding: true,
-                  onOpenDocument: (d) => ref
-                      .read(activeDocumentProvider.notifier)
-                      .selectDocument(d.id),
+                  onOpenDocument: (d) {
+                    _duoReadingOriginTab = 'home';
+                    ref
+                        .read(activeDocumentProvider.notifier)
+                        .selectDocument(d.id);
+                  },
                 ),
               'library' => DocumentListPane(
-                  onDocumentSelected: (d) => ref
-                      .read(activeDocumentProvider.notifier)
-                      .selectDocument(d.id),
+                  key: _sharedDuoLibraryKey,
+                  onDocumentSelected: (d) {
+                    _duoReadingOriginTab = 'library';
+                    ref
+                        .read(activeDocumentProvider.notifier)
+                        .selectDocument(d.id);
+                  },
                 ),
               'zen' => ZenReadView(
-                  onOpenDocument: (d) => ref
-                      .read(activeDocumentProvider.notifier)
-                      .selectDocument(d.id),
+                  key: _sharedDuoZenKey,
+                  preferMainWorkspaceOnOpen: true,
+                  onOpenDocument: (d) {
+                    _duoReadingOriginTab = 'zen';
+                    ref
+                        .read(activeDocumentProvider.notifier)
+                        .selectDocument(d.id);
+                  },
                 ),
               'review' => DailyReviewView(
+                  key: _sharedDuoReviewKey,
                   onJumpToDocument: (docId, offset) {
+                    _duoReadingOriginTab = 'review';
                     ref
                         .read(activeDocumentProvider.notifier)
                         .selectDocument(docId, jumpToOffset: offset);
@@ -760,9 +795,13 @@ class _AdaptiveWorkspaceShellState
               'highlights' => const InspectorPanels(initialTab: 'notebook'),
               'settings' => const SettingsView(),
               _ => DocumentListPane(
-                  onDocumentSelected: (d) => ref
-                      .read(activeDocumentProvider.notifier)
-                      .selectDocument(d.id),
+                  key: _sharedDuoLibraryKey,
+                  onDocumentSelected: (d) {
+                    _duoReadingOriginTab = 'library';
+                    ref
+                        .read(activeDocumentProvider.notifier)
+                        .selectDocument(d.id);
+                  },
                 ),
             },
     );
@@ -771,7 +810,8 @@ class _AdaptiveWorkspaceShellState
   /// iPhone duo Unfolded Inner Screen (`951x669 pt` Book Form Factor):
   /// - Zero duplicate left rail or bottom bar — right-hand (or left-hand) Liquid Glass vertical bar owns navigation.
   /// - Exact physical center crease alignment (`size.width * 0.5`):
-  ///   Left Page = List or AI/Notebook Inspector; Right Page (adjacent to right vertical bar) = Full-Height Reader!
+  ///   Left Page = Locked Origin List (`发现`/`文库`/`禅读 5 张星卡`/`每日回顾`);
+  ///   Right Page (adjacent to right vertical bar) = Full-Height Reader + In-Pane AI/Notebook/Metadata!
   /// - Mirrors automatically if rotated 180° left-handed (`duoState.isLeading`).
   Widget _buildIosDuoUnfoldedBookWorkspace({
     required MediaQueryData mq,
@@ -795,47 +835,65 @@ class _AdaptiveWorkspaceShellState
         bottom: false,
         child: switch (filter.navTab) {
           'home' => HomeFeedView(
+              key: _sharedDuoHomeKey,
               compactTopPadding: true,
-              onOpenDocument: (d) => ref
-                  .read(activeDocumentProvider.notifier)
-                  .selectDocument(d.id),
+              onOpenDocument: (d) {
+                _duoReadingOriginTab = 'home';
+                ref.read(activeDocumentProvider.notifier).selectDocument(d.id);
+              },
             ),
           'zen' => ZenReadView(
-              onOpenDocument: (d) => ref
-                  .read(activeDocumentProvider.notifier)
-                  .selectDocument(d.id),
+              key: _sharedDuoZenKey,
+              preferMainWorkspaceOnOpen: true,
+              onOpenDocument: (d) {
+                _duoReadingOriginTab = 'zen';
+                ref.read(activeDocumentProvider.notifier).selectDocument(d.id);
+              },
             ),
           'review' => DailyReviewView(
-              onJumpToDocument: (docId, offset) => ref
-                  .read(activeDocumentProvider.notifier)
-                  .selectDocument(docId, jumpToOffset: offset),
+              key: _sharedDuoReviewKey,
+              onJumpToDocument: (docId, offset) {
+                _duoReadingOriginTab = 'review';
+                ref
+                    .read(activeDocumentProvider.notifier)
+                    .selectDocument(docId, jumpToOffset: offset);
+              },
             ),
           _ => const SettingsView(),
         },
       );
     }
 
-    final readerPage = NativeReadingPane(
-      key: _sharedDuoReaderKey,
-      hideTopToolbar: true,
-      isFoldableTabletop: isTabletop,
+    final rightBookPage = _DuoBookRightReadingStage(
+      inspectorTab: rightTab,
+      onCloseInspector: () =>
+          ref.read(rightInspectorTabProvider.notifier).state = null,
+      readerPage: NativeReadingPane(
+        key: _sharedDuoReaderKey,
+        hideTopToolbar: true,
+        isFoldableTabletop: isTabletop,
+      ),
     );
 
     if (leftPageCollapsed) {
       return SafeArea(
         bottom: false,
-        child: readerPage,
+        child: rightBookPage,
       );
     }
 
-    final companionPage = _DuoBookCompanionPage(
-      palette: palette,
-      filter: filter,
-      inspectorTab: rightTab,
-      onCloseInspector: () =>
-          ref.read(rightInspectorTabProvider.notifier).state = null,
-      onSwitchInspectorTab: (tab) =>
-          ref.read(rightInspectorTabProvider.notifier).state = tab,
+    final originTab = (activeDoc.selectedId != null)
+        ? _duoReadingOriginTab
+        : ((filter.navTab == 'settings' || filter.navTab == 'highlights')
+            ? 'library'
+            : filter.navTab);
+
+    final companionPage = _DuoBookOriginListPage(
+      originTab: originTab,
+      homeKey: _sharedDuoHomeKey,
+      libraryKey: _sharedDuoLibraryKey,
+      zenKey: _sharedDuoZenKey,
+      reviewKey: _sharedDuoReviewKey,
     );
 
     final gutterWidth =
@@ -872,7 +930,7 @@ class _AdaptiveWorkspaceShellState
                 .clamp(minCompanion, maxCompanion);
             return Row(
               children: [
-                Expanded(child: readerPage),
+                Expanded(child: rightBookPage),
                 foldCreaseGutter,
                 SizedBox(
                   width: rightCompanionWidth,
@@ -895,7 +953,7 @@ class _AdaptiveWorkspaceShellState
                 child: companionPage,
               ),
               foldCreaseGutter,
-              Expanded(child: readerPage),
+              Expanded(child: rightBookPage),
             ],
           );
         },
@@ -1203,177 +1261,87 @@ class _AdaptiveWorkspaceShellState
   }
 }
 
-/// Left companion page on unfolded iPhone duo (`951x669`):
-/// Seamlessly switches between the Article List (`Home`/`Library`) and `AI / 划线笔记 / 元数据` Inspector without crowding into 3 narrow columns!
-class _DuoBookCompanionPage extends ConsumerWidget {
-  final ReaderPalette palette;
-  final WorkspaceFilter filter;
-  final String? inspectorTab;
-  final VoidCallback onCloseInspector;
-  final ValueChanged<String> onSwitchInspectorTab;
+/// Left origin list page on unfolded iPhone duo (`951x669`):
+/// Strictly preserves the exact list/view & scroll position the user entered reading from (`发现` / `文库` / `禅读` / `回顾`)!
+class _DuoBookOriginListPage extends ConsumerWidget {
+  final String originTab;
+  final GlobalKey homeKey;
+  final GlobalKey libraryKey;
+  final GlobalKey zenKey;
+  final GlobalKey reviewKey;
 
-  const _DuoBookCompanionPage({
-    required this.palette,
-    required this.filter,
-    required this.inspectorTab,
-    required this.onCloseInspector,
-    required this.onSwitchInspectorTab,
+  const _DuoBookOriginListPage({
+    required this.originTab,
+    required this.homeKey,
+    required this.libraryKey,
+    required this.zenKey,
+    required this.reviewKey,
   });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    if (inspectorTab != null) {
-      return ColoredBox(
-        color: palette.background,
-        child: Column(
-          children: [
-            Container(
-              height: 40,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              decoration: BoxDecoration(
-                color: palette.surface,
-                border: Border(bottom: BorderSide(color: palette.border)),
-              ),
-              child: Row(
-                children: [
-                  InkWell(
-                    borderRadius: BorderRadius.circular(8),
-                    onTap: onCloseInspector,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 5),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(LucideIcons.arrowLeft,
-                              size: 14, color: palette.accent),
-                          const SizedBox(width: 5),
-                          Text(
-                            '返回列表',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                              color: palette.accent,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const Spacer(),
-                  for (final (id, label, icon) in const [
-                    ('ai', 'AI 导读', LucideIcons.sparkles),
-                    ('notebook', '划线笔记', LucideIcons.highlighter),
-                    ('info', '元数据', LucideIcons.info),
-                  ])
-                    Padding(
-                      padding: const EdgeInsets.only(left: 4),
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(7),
-                        onTap: () => onSwitchInspectorTab(id),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 4),
-                          decoration: BoxDecoration(
-                            color: inspectorTab == id
-                                ? palette.accentSoft
-                                : Colors.transparent,
-                            borderRadius: BorderRadius.circular(7),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                icon,
-                                size: 13,
-                                color: inspectorTab == id
-                                    ? palette.accent
-                                    : palette.textMuted,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                label,
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: inspectorTab == id
-                                      ? FontWeight.w700
-                                      : FontWeight.w500,
-                                  color: inspectorTab == id
-                                      ? palette.accent
-                                      : palette.textSecondary,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-            Expanded(
-              child: InspectorPanels(
-                key: ValueKey('duo_left_inspector_$inspectorTab'),
-                initialTab: inspectorTab!,
-              ),
-            ),
-          ],
+    return switch (originTab) {
+      'home' => HomeFeedView(
+          key: homeKey,
+          compactTopPadding: true,
+          onOpenDocument: (d) =>
+              ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
         ),
-      );
-    }
+      'zen' => ZenReadView(
+          key: zenKey,
+          preferMainWorkspaceOnOpen: true,
+          onOpenDocument: (d) =>
+              ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
+        ),
+      'review' => DailyReviewView(
+          key: reviewKey,
+          onJumpToDocument: (docId, offset) => ref
+              .read(activeDocumentProvider.notifier)
+              .selectDocument(docId, jumpToOffset: offset),
+        ),
+      _ => DocumentListPane(
+          key: libraryKey,
+          onDocumentSelected: (d) =>
+              ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
+        ),
+    };
+  }
+}
 
-    final listPane = DocumentListPane(
-      onDocumentSelected: (d) =>
-          ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
+/// Right reading half-screen on unfolded iPhone duo (`951x669`):
+/// Hosts `NativeReadingPane` permanently alive underneath (`Offstage`) and switches smoothly to
+/// `AI 导师 / 划线笔记 / 文章信息` inside the right page so the left origin list NEVER mutates!
+class _DuoBookRightReadingStage extends StatelessWidget {
+  final Widget readerPage;
+  final String? inspectorTab;
+  final VoidCallback onCloseInspector;
+
+  const _DuoBookRightReadingStage({
+    required this.readerPage,
+    required this.inspectorTab,
+    required this.onCloseInspector,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final showInspector = inspectorTab != null;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Offstage(
+          offstage: showInspector,
+          child: readerPage,
+        ),
+        if (showInspector)
+          Positioned.fill(
+            child: InspectorPanels(
+              key: const ValueKey('duo_right_inpane_inspector'),
+              initialTab: inspectorTab!,
+              onClose: onCloseInspector,
+            ),
+          ),
+      ],
     );
-
-    if (filter.navTab == 'home') {
-      return ColoredBox(
-        color: palette.background,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Container(
-              height: 38,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              decoration: BoxDecoration(
-                color: palette.surface,
-                border: Border(bottom: BorderSide(color: palette.border)),
-              ),
-              alignment: Alignment.centerLeft,
-              child: InkWell(
-                borderRadius: BorderRadius.circular(8),
-                onTap: () =>
-                    ref.read(activeDocumentProvider.notifier).selectDocument(null),
-                child: Padding(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(LucideIcons.compass,
-                          size: 14, color: palette.accent),
-                      const SizedBox(width: 6),
-                      Text(
-                        '返回发现画廊',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          color: palette.accent,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            Expanded(child: listPane),
-          ],
-        ),
-      );
-    }
-
-    return listPane;
   }
 }
 

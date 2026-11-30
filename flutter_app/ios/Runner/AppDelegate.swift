@@ -674,6 +674,12 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
         ) { _ in
           DuoShellBridge.shared.sendCommand("sync")
         },
+        UIAction(
+          title: "关闭当前文章",
+          image: UIImage(systemName: "xmark.circle")
+        ) { _ in
+          DuoShellBridge.shared.sendCommand("back")
+        },
       ]
     )
 
