@@ -1,0 +1,213 @@
+import 'dart:async';
+import 'dart:io';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+/// Live hardware & UIKit `UIVerticalBarEdge` state for iPhone duo (`iPhone19,4`, iOS 27.1+).
+@immutable
+class DuoShellState {
+  /// True when iOS 27+ places the system bar vertically on the trailing/leading edge (`iPhone duo`).
+  final bool isVerticalBarActive;
+
+  /// `'trailing'` (right-hand default) | `'leading'` (180° left-hand) | `'none'`
+  final String verticalBarEdge;
+
+  /// True when unfolded onto the wide book inner display (`LCD-1`, ~951x669 pt).
+  final bool isUnfolded;
+
+  final double sceneWidth;
+  final double sceneHeight;
+
+  const DuoShellState({
+    this.isVerticalBarActive = false,
+    this.verticalBarEdge = 'none',
+    this.isUnfolded = false,
+    this.sceneWidth = 0,
+    this.sceneHeight = 0,
+  });
+
+  bool get isTrailing => verticalBarEdge == 'trailing';
+  bool get isLeading => verticalBarEdge == 'leading';
+
+  DuoShellState copyWith({
+    bool? isVerticalBarActive,
+    String? verticalBarEdge,
+    bool? isUnfolded,
+    double? sceneWidth,
+    double? sceneHeight,
+  }) {
+    return DuoShellState(
+      isVerticalBarActive: isVerticalBarActive ?? this.isVerticalBarActive,
+      verticalBarEdge: verticalBarEdge ?? this.verticalBarEdge,
+      isUnfolded: isUnfolded ?? this.isUnfolded,
+      sceneWidth: sceneWidth ?? this.sceneWidth,
+      sceneHeight: sceneHeight ?? this.sceneHeight,
+    );
+  }
+
+  factory DuoShellState.fromMap(Map<dynamic, dynamic> map) {
+    final edge = (map['verticalBarEdge'] ?? 'none').toString();
+    final active = map['isVerticalBarActive'] == true && edge != 'none';
+    final w = (map['width'] as num?)?.toDouble() ?? 0.0;
+    final h = (map['height'] as num?)?.toDouble() ?? 0.0;
+    final unfolded = map['isUnfolded'] == true || (active && w >= 620.0);
+    return DuoShellState(
+      isVerticalBarActive: active,
+      verticalBarEdge: edge,
+      isUnfolded: unfolded,
+      sceneWidth: w,
+      sceneHeight: h,
+    );
+  }
+}
+
+/// Action events emitted by the native iOS 27 Liquid Glass Right Vertical Bar.
+@immutable
+class DuoNativeCommand {
+  final String action;
+  final Map<String, dynamic> payload;
+
+  const DuoNativeCommand(this.action, [this.payload = const {}]);
+}
+
+/// Bidirectional bridge between Flutter Riverpod workspace state and
+/// iOS 27 `UITabBarController` + `UINavigationItem` Vertical Bar on iPhone duo.
+class IosDuoShellService {
+  IosDuoShellService._();
+  static final IosDuoShellService instance = IosDuoShellService._();
+
+  static const MethodChannel _channel =
+      MethodChannel('ai.qiuyang.readerq/duo_shell');
+
+  final ValueNotifier<DuoShellState> stateNotifier =
+      ValueNotifier<DuoShellState>(const DuoShellState());
+
+  final StreamController<DuoNativeCommand> _commandController =
+      StreamController<DuoNativeCommand>.broadcast();
+
+  Stream<DuoNativeCommand> get commands => _commandController.stream;
+
+  bool _initialized = false;
+  bool _lastMinimized = false;
+  String _lastSyncedSignature = '';
+
+  bool get isSupportedPlatform => !kIsWeb && Platform.isIOS;
+
+  Future<void> initialize() async {
+    if (_initialized || !isSupportedPlatform) return;
+    _initialized = true;
+
+    _channel.setMethodCallHandler(_handleNativeCall);
+
+    try {
+      final raw =
+          await _channel.invokeMapMethod<dynamic, dynamic>('getInitialState');
+      if (raw != null) {
+        stateNotifier.value = DuoShellState.fromMap(raw);
+      }
+    } catch (_) {
+      // Running in widget tests or non-duo iOS versions without channel host.
+    }
+  }
+
+  Future<dynamic> _handleNativeCall(MethodCall call) async {
+    switch (call.method) {
+      case 'onShellMetricsChanged':
+        if (call.arguments is Map) {
+          stateNotifier.value =
+              DuoShellState.fromMap(call.arguments as Map<dynamic, dynamic>);
+        }
+        return null;
+      case 'onNativeCommand':
+        if (call.arguments is Map) {
+          final map = Map<String, dynamic>.from(call.arguments as Map);
+          final action = (map['action'] ?? '').toString();
+          if (action.isNotEmpty) {
+            _commandController.add(DuoNativeCommand(action, map));
+          }
+        }
+        return null;
+      default:
+        return null;
+    }
+  }
+
+  /// Sync current workspace & reading state to native iOS 27 Right Vertical Bar.
+  Future<void> syncWorkspaceState({
+    required String navTab,
+    required bool isReading,
+    required bool isUnfolded,
+    required String viewMode,
+    required bool hasBlog,
+    required bool isVideo,
+    required String? inspectorTab,
+    required bool leftPageCollapsed,
+    required bool isTtsPlaying,
+    required bool isSyncing,
+    required bool isPickerMode,
+    required String themeId,
+    required bool isDark,
+    required int accentColorValue,
+    required int backgroundColorValue,
+  }) async {
+    if (!isSupportedPlatform || !stateNotifier.value.isVerticalBarActive) {
+      return;
+    }
+    final payload = <String, dynamic>{
+      'navTab': navTab,
+      'isReading': isReading,
+      'isUnfolded': isUnfolded,
+      'viewMode': viewMode,
+      'hasBlog': hasBlog,
+      'isVideo': isVideo,
+      'inspectorTab': inspectorTab ?? '',
+      'leftPageCollapsed': leftPageCollapsed,
+      'isTtsPlaying': isTtsPlaying,
+      'isSyncing': isSyncing,
+      'isPickerMode': isPickerMode,
+      'themeId': themeId,
+      'isDark': isDark,
+      'accentColor': accentColorValue,
+      'backgroundColor': backgroundColorValue,
+    };
+    final sig = payload.values.join('|');
+    if (sig == _lastSyncedSignature) return;
+    _lastSyncedSignature = sig;
+
+    if (!isReading || isUnfolded) {
+      _lastMinimized = false;
+    }
+
+    try {
+      await _channel.invokeMethod<void>('syncWorkspaceState', payload);
+    } catch (_) {}
+  }
+
+  /// Trigger iOS 27 native Liquid Glass vertical tab bar minimize/restore on outer-screen scroll.
+  Future<void> setTabBarMinimized(bool minimized) async {
+    if (!isSupportedPlatform || !stateNotifier.value.isVerticalBarActive) {
+      return;
+    }
+    if (stateNotifier.value.isUnfolded && minimized) {
+      return; // Keep vertical bar always expanded on wide 951x669 inner screen.
+    }
+    if (_lastMinimized == minimized) return;
+    _lastMinimized = minimized;
+    try {
+      await _channel.invokeMethod<void>(
+        'setTabBarMinimized',
+        {'minimized': minimized},
+      );
+    } catch (_) {}
+  }
+}
+
+final duoShellStateProvider = Provider<DuoShellState>((ref) {
+  final svc = IosDuoShellService.instance;
+  svc.initialize();
+  void listener() => ref.invalidateSelf();
+  svc.stateNotifier.addListener(listener);
+  ref.onDispose(() => svc.stateNotifier.removeListener(listener));
+  return svc.stateNotifier.value;
+});

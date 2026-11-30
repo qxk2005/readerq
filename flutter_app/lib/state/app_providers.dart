@@ -156,6 +156,11 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
     final next = state.docListMode == 'full' ? 'slim' : 'full';
     await updateMap({'doc_list_mode': next});
   }
+
+  Future<void> adjustFontSize(double delta) async {
+    final next = (state.fontSize + delta).clamp(13.0, 28.0);
+    await updateMap({'font_size': next.toStringAsFixed(0)});
+  }
 }
 
 final settingsProvider =
@@ -177,6 +182,13 @@ final leftSidebarCollapsedProvider = StateProvider<bool>((ref) => false);
 
 /// `'info'` | `'notebook'` | `'ai'` | `null`
 final rightInspectorTabProvider = StateProvider<String?>((ref) => null);
+
+/// iPhone duo (`iPhone19,4`) specialized continuity & vertical-bar shared state
+final lastReadDocumentIdProvider = StateProvider<String?>((ref) => null);
+final duoLeftPageCollapsedProvider = StateProvider<bool>((ref) => false);
+final duoReaderViewModeProvider = StateProvider<String>((ref) => 'reader');
+final duoReaderPickerModeProvider = StateProvider<bool>((ref) => false);
+final duoSearchFocusTickProvider = StateProvider<int>((ref) => 0);
 
 final libraryRefreshTickProvider = StateProvider<int>((ref) => 0);
 
@@ -428,6 +440,12 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
       state = const ActiveDocumentState();
       return;
     }
+
+    if (state.selectedId != docId) {
+      _ref.read(duoReaderViewModeProvider.notifier).state = 'reader';
+      _ref.read(duoReaderPickerModeProvider.notifier).state = false;
+    }
+    _ref.read(lastReadDocumentIdProvider.notifier).state = docId;
 
     state = ActiveDocumentState(
       selectedId: docId,

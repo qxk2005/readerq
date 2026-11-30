@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:readerq/main.dart';
 import 'package:readerq/models/reader_models.dart';
+import 'package:readerq/services/ios_duo_shell_service.dart';
 import 'package:readerq/state/app_providers.dart';
 import 'package:readerq/theme/reader_theme.dart';
 import 'package:readerq/ui/common/native_latex_math.dart';
@@ -35,7 +36,10 @@ void main() {
   testWidgets(
       'AdaptiveWorkspaceShell & NativeLatexMath render across Phone, Foldable Hinge, and Desktop/iPad',
       (WidgetTester tester) async {
-    List< Override > buildTestOverrides() => [
+    List<Override> buildTestOverrides({
+      DuoShellState duoShell = const DuoShellState(),
+    }) =>
+        [
           coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
           libraryStatsProvider.overrideWith((ref) async => const LibraryStats(
                 totalDocuments: 108420,
@@ -51,6 +55,7 @@ void main() {
                   totalCount: 1400,
                 ),
               ]),
+          duoShellStateProvider.overrideWithValue(duoShell),
         ];
 
     // 1. Compact Phone (iPhone / OPPO ColorOS 390x844) -> 5-tab capsule bottom bar
@@ -114,5 +119,60 @@ void main() {
     await tester.pump(const Duration(milliseconds: 200));
     expect(find.text('Q'), findsOneWidget);
     expect(find.text('∑'), findsOneWidget);
+
+    // 4. iPhone duo Outer Cover Screen (466x678, trailing Liquid Glass Vertical Bar):
+    //    Suppresses bottom capsule bar & left rail so right system vertical bar owns 100% of navigation!
+    await tester.pumpWidget(
+      ProviderScope(
+        key: const ValueKey('duo_outer'),
+        overrides: buildTestOverrides(
+          duoShell: const DuoShellState(
+            isVerticalBarActive: true,
+            verticalBarEdge: 'trailing',
+            isUnfolded: false,
+            sceneWidth: 466,
+            sceneHeight: 678,
+          ),
+        ),
+        child: const MediaQuery(
+          data: MediaQueryData(
+            size: Size(466, 678),
+            padding: EdgeInsets.only(right: 74, bottom: 16),
+          ),
+          child: ReaderQApp(),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('Q'), findsNothing);
+    expect(find.text('禅读'), findsNothing);
+
+    // 5. iPhone duo Unfolded Inner Book Screen (951x669, trailing Liquid Glass Vertical Bar):
+    //    Book two-page split without duplicate left rail!
+    await tester.pumpWidget(
+      ProviderScope(
+        key: const ValueKey('duo_inner'),
+        overrides: buildTestOverrides(
+          duoShell: const DuoShellState(
+            isVerticalBarActive: true,
+            verticalBarEdge: 'trailing',
+            isUnfolded: true,
+            sceneWidth: 951,
+            sceneHeight: 669,
+          ),
+        ),
+        child: const MediaQuery(
+          data: MediaQueryData(
+            size: Size(951, 669),
+            padding: EdgeInsets.only(right: 74, bottom: 12),
+          ),
+          child: ReaderQApp(),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('Q'), findsNothing);
   });
 }

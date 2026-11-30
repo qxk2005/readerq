@@ -17,6 +17,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../models/reader_models.dart';
+import '../../services/ios_duo_shell_service.dart';
 import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
@@ -31,11 +32,13 @@ import 'inspector_panels.dart';
 class NativeReadingPane extends ConsumerStatefulWidget {
   final VoidCallback? onBack;
   final bool isFoldableTabletop;
+  final bool hideTopToolbar;
 
   const NativeReadingPane({
     super.key,
     this.onBack,
     this.isFoldableTabletop = false,
+    this.hideTopToolbar = false,
   });
 
   @override
@@ -56,6 +59,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
 
   int _lastProgressSyncEpochMs = 0;
   double _highestSyncedProgress = 0.0;
+  double _lastScrollPixels = 0.0;
   int? _flashingBlockIndex;
   Timer? _flashClearTimer;
 
@@ -80,12 +84,14 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   void initState() {
     super.initState();
     _readerScrollController.addListener(_onReaderScrolled);
+    _blogScrollController.addListener(_onBlogScrolled);
   }
 
   @override
   void dispose() {
     _flashClearTimer?.cancel();
     _readerScrollController.removeListener(_onReaderScrolled);
+    _blogScrollController.removeListener(_onBlogScrolled);
     _readerScrollController.dispose();
     _readerListController.dispose();
     _blogScrollController.dispose();
@@ -95,10 +101,29 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     super.dispose();
   }
 
+  void _reportScrollMinimization(ScrollPosition pos) {
+    final pixels = pos.pixels;
+    final delta = pixels - _lastScrollPixels;
+    _lastScrollPixels = pixels;
+    if (!widget.hideTopToolbar) return;
+
+    if (pixels <= 28.0 || delta < -14.0) {
+      IosDuoShellService.instance.setTabBarMinimized(false);
+    } else if (delta > 16.0 && pixels > 64.0) {
+      IosDuoShellService.instance.setTabBarMinimized(true);
+    }
+  }
+
+  void _onBlogScrolled() {
+    if (!_blogScrollController.hasClients) return;
+    _reportScrollMinimization(_blogScrollController.position);
+  }
+
   /// High-frequency 120Hz scroll listener: updates ONLY `_readingProgressNotifier`
   /// and throttles Rust SQLite persistence to at most once every 800ms!
   void _onReaderScrolled() {
     if (!_readerScrollController.hasClients) return;
+    _reportScrollMinimization(_readerScrollController.position);
     final doc = ref.read(activeDocumentProvider).doc;
     if (doc == null || _viewMode != 'reader' || doc.meta.isVideo) return;
 
@@ -126,6 +151,25 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     }
   }
 
+  void _setViewMode(String mode) {
+    if (_viewMode != mode) {
+      setState(() => _viewMode = mode);
+    }
+    if (ref.read(duoReaderViewModeProvider) != mode) {
+      ref.read(duoReaderViewModeProvider.notifier).state = mode;
+    }
+  }
+
+  void _setPickerMode(bool enabled) {
+    setState(() {
+      _isPickerMode = enabled;
+      _pickerStartBlockIdx = null;
+    });
+    if (ref.read(duoReaderPickerModeProvider) != enabled) {
+      ref.read(duoReaderPickerModeProvider.notifier).state = enabled;
+    }
+  }
+
   void _syncDocTransition(DocumentFull? doc) {
     final nextId = doc?.meta.id;
     if (nextId == _currentDocId) return;
@@ -134,6 +178,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     _pickerStartBlockIdx = null;
     _activeSelectionText = '';
     _flashingBlockIndex = null;
+    _lastScrollPixels = 0.0;
     final initProg = (doc?.meta.readingProgress ?? 0.0).clamp(0.0, 1.0);
     _highestSyncedProgress = initProg;
     _readingProgressNotifier.value = initProg;
@@ -199,31 +244,51 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   }
 
   void _openOrToggleInspector(BuildContext context, {String tab = 'notebook'}) {
+    final duoState = ref.read(duoShellStateProvider);
+    if (duoState.isVerticalBarActive && duoState.isUnfolded) {
+      final cur = ref.read(rightInspectorTabProvider);
+      if (cur == tab && !ref.read(duoLeftPageCollapsedProvider)) {
+        ref.read(rightInspectorTabProvider.notifier).state = null;
+      } else {
+        ref.read(rightInspectorTabProvider.notifier).state = tab;
+        ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
+      }
+      return;
+    }
+
     final width = MediaQuery.sizeOf(context).width;
     final hasHinge = _hasVerticalFoldHinge(context);
 
-    if (width >= 980 && !hasHinge) {
+    if (width >= 980 && !hasHinge && !duoState.isVerticalBarActive) {
       final cur = ref.read(rightInspectorTabProvider);
       ref.read(rightInspectorTabProvider.notifier).state =
           (cur == tab) ? null : tab;
       return;
     }
 
-    final side = width < 640 ? ShadSheetSide.bottom : ShadSheetSide.right;
+    final side = (width < 640 || duoState.isVerticalBarActive)
+        ? ShadSheetSide.bottom
+        : ShadSheetSide.right;
     showShadSheet<void>(
       context: context,
       side: side,
       builder: (sheetCtx) {
-        final mqSize = MediaQuery.sizeOf(sheetCtx);
+        final mq = MediaQuery.of(sheetCtx);
         return Material(
           color: Colors.transparent,
-          child: SizedBox(
-            width: side == ShadSheetSide.right ? 380 : mqSize.width,
-            height:
-                side == ShadSheetSide.bottom ? mqSize.height * 0.84 : mqSize.height,
-            child: InspectorPanels(
-              initialTab: tab,
-              isSheet: true,
+          child: Padding(
+            padding: side == ShadSheetSide.bottom
+                ? EdgeInsets.only(left: mq.padding.left, right: mq.padding.right)
+                : EdgeInsets.zero,
+            child: SizedBox(
+              width: side == ShadSheetSide.right ? 380 : mq.size.width,
+              height: side == ShadSheetSide.bottom
+                  ? mq.size.height * 0.86
+                  : mq.size.height,
+              child: InspectorPanels(
+                initialTab: tab,
+                isSheet: true,
+              ),
             ),
           ),
         );
@@ -237,9 +302,16 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     final prompt = '请结合本文上下文，用通俗清晰的语言深入解析以下片段：\n\n「$trimmed」';
     ref.read(pendingGhostReaderPromptProvider.notifier).state = prompt;
 
+    final duoState = ref.read(duoShellStateProvider);
+    if (duoState.isVerticalBarActive && duoState.isUnfolded) {
+      ref.read(rightInspectorTabProvider.notifier).state = 'ai';
+      ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
+      return;
+    }
+
     final width = MediaQuery.sizeOf(context).width;
     final hasHinge = _hasVerticalFoldHinge(context);
-    if (width >= 980 && !hasHinge) {
+    if (width >= 980 && !hasHinge && !duoState.isVerticalBarActive) {
       ref.read(rightInspectorTabProvider.notifier).state = 'ai';
     } else {
       _openOrToggleInspector(context, tab: 'ai');
@@ -635,6 +707,20 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     final doc = activeState.doc;
     _syncDocTransition(doc);
 
+    ref.listen<String>(duoReaderViewModeProvider, (_, nextMode) {
+      if (mounted && _viewMode != nextMode) {
+        setState(() => _viewMode = nextMode);
+      }
+    });
+    ref.listen<bool>(duoReaderPickerModeProvider, (_, nextPicker) {
+      if (mounted && _isPickerMode != nextPicker) {
+        setState(() {
+          _isPickerMode = nextPicker;
+          _pickerStartBlockIdx = null;
+        });
+      }
+    });
+
     if (doc != null && activeState.pendingJumpHighlightCharOffset != null) {
       _handlePendingJumpOffset(doc, activeState.pendingJumpHighlightCharOffset);
     }
@@ -726,15 +812,16 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // 2. Sticky Top Toolbar
-          _buildStickyToolbar(
-            context: context,
-            doc: doc,
-            palette: palette,
-            settings: settings,
-            ttsCtrl: ttsCtrl,
-            rightTab: rightTab,
-          ),
+          // 2. Sticky Top Toolbar (hidden on iPhone duo full-height mode where Right Vertical Bar owns controls!)
+          if (!widget.hideTopToolbar)
+            _buildStickyToolbar(
+              context: context,
+              doc: doc,
+              palette: palette,
+              settings: settings,
+              ttsCtrl: ttsCtrl,
+              rightTab: rightTab,
+            ),
 
           // 3. Zero-Rebuild 120Hz Reading Progress Hairline
           if (_viewMode == 'reader' && !doc.meta.isVideo)
@@ -810,6 +897,95 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildInlineScrollableModeStrip(
+    DocumentFull doc,
+    ReaderPalette palette,
+  ) {
+    return Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Container(
+          height: 32,
+          padding: const EdgeInsets.all(2.5),
+          decoration: BoxDecoration(
+            color: palette.surfaceElevated,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: palette.border),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _ModeSegmentChip(
+                label: '原文精读',
+                icon:
+                    doc.meta.isVideo ? LucideIcons.video : LucideIcons.bookOpen,
+                isSelected: _viewMode == 'reader',
+                palette: palette,
+                onTap: () => _setViewMode('reader'),
+              ),
+              _ModeSegmentChip(
+                label: 'AI 深度博客',
+                icon: LucideIcons.sparkles,
+                isSelected: _viewMode == 'blog',
+                badgeDot: doc.meta.hasBlog,
+                palette: palette,
+                onTap: () => _setViewMode('blog'),
+              ),
+              _ModeSegmentChip(
+                label: '原网页',
+                icon: LucideIcons.globe,
+                isSelected: _viewMode == 'web',
+                palette: palette,
+                onTap: () => _setViewMode('web'),
+              ),
+            ],
+          ),
+        ),
+        if (!doc.meta.isVideo && _viewMode == 'reader')
+          InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: () => _setPickerMode(!_isPickerMode),
+            child: Container(
+              height: 32,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              decoration: BoxDecoration(
+                color: _isPickerMode ? palette.accentSoft : palette.surface,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: _isPickerMode ? palette.accent : palette.border,
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    LucideIcons.highlighter,
+                    size: 13.5,
+                    color:
+                        _isPickerMode ? palette.accent : palette.textSecondary,
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    _isPickerMode ? '退出点选划线' : '点选划线',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight:
+                          _isPickerMode ? FontWeight.w700 : FontWeight.w500,
+                      color: _isPickerMode
+                          ? palette.accent
+                          : palette.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+      ],
     );
   }
 
@@ -1245,18 +1421,26 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
           listController: _readerListController,
           itemCount: 1 + doc.blocks.length + 1,
           itemBuilder: (context, sliverIdx) {
-            // Item 0: Editorial Article Header
+            // Item 0: Editorial Article Header (with natural scrolling view-mode pills on iPhone duo!)
             if (sliverIdx == 0) {
               return Center(
                 child: ConstrainedBox(
                   constraints: BoxConstraints(maxWidth: settings.contentWidth),
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(24, 30, 24, 18),
+                    padding: EdgeInsets.fromLTRB(
+                      24,
+                      widget.hideTopToolbar ? 14 : 30,
+                      24,
+                      18,
+                    ),
                     child: _ArticleEditorialHeader(
                       doc: doc,
                       isLoadingNetworkBody: activeState.isLoadingBody,
                       palette: palette,
                       settings: settings,
+                      inlineHeaderStrip: widget.hideTopToolbar
+                          ? _buildInlineScrollableModeStrip(doc, palette)
+                          : null,
                     ),
                   ),
                 ),
@@ -1465,6 +1649,10 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  if (widget.hideTopToolbar) ...[
+                    _buildInlineScrollableModeStrip(doc, palette),
+                    const SizedBox(height: 18),
+                  ],
                   Container(
                     width: 56,
                     height: 56,
@@ -1622,10 +1810,17 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                           borderRadius: BorderRadius.circular(11),
                           border: Border.all(color: palette.border),
                         ),
-                        child: Wrap(
-                          spacing: 10,
-                          runSpacing: 8,
-                          alignment: WrapAlignment.spaceBetween,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (widget.hideTopToolbar) ...[
+                              _buildInlineScrollableModeStrip(doc, palette),
+                              const SizedBox(height: 12),
+                            ],
+                            Wrap(
+                              spacing: 10,
+                              runSpacing: 8,
+                              alignment: WrapAlignment.spaceBetween,
                           crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
                             Row(
@@ -1686,6 +1881,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                                 ),
                               ],
                             ),
+                          ],
+                        ),
                           ],
                         ),
                       ),
@@ -3102,12 +3299,14 @@ class _ArticleEditorialHeader extends StatelessWidget {
   final bool isLoadingNetworkBody;
   final ReaderPalette palette;
   final AppSettings settings;
+  final Widget? inlineHeaderStrip;
 
   const _ArticleEditorialHeader({
     required this.doc,
     required this.isLoadingNetworkBody,
     required this.palette,
     required this.settings,
+    this.inlineHeaderStrip,
   });
 
   @override
@@ -3127,6 +3326,10 @@ class _ArticleEditorialHeader extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (inlineHeaderStrip != null) ...[
+          inlineHeaderStrip!,
+          const SizedBox(height: 14),
+        ],
         Text(
           meta.title,
           style: TextStyle(
@@ -3464,20 +3667,25 @@ class _ShortcutHintRow extends StatelessWidget {
   Widget build(BuildContext context) {
     return Row(
       children: [
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-          decoration: BoxDecoration(
-            color: palette.surfaceElevated,
-            borderRadius: BorderRadius.circular(5),
-            border: Border.all(color: palette.border),
-          ),
-          child: Text(
-            keys,
-            style: TextStyle(
-              fontSize: 11,
-              fontFamily: 'monospace',
-              fontWeight: FontWeight.w700,
-              color: palette.textPrimary,
+        Flexible(
+          flex: 0,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+            decoration: BoxDecoration(
+              color: palette.surfaceElevated,
+              borderRadius: BorderRadius.circular(5),
+              border: Border.all(color: palette.border),
+            ),
+            child: Text(
+              keys,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11,
+                fontFamily: 'monospace',
+                fontWeight: FontWeight.w700,
+                color: palette.textPrimary,
+              ),
             ),
           ),
         ),

@@ -159,6 +159,12 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
       },
     );
 
+    ref.listen<int>(duoSearchFocusTickProvider, (_, __) {
+      if (mounted) {
+        _searchFocusNode.requestFocus();
+      }
+    });
+
     final isSlim = docListMode == 'slim';
 
     return ColoredBox(

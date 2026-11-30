@@ -11,10 +11,12 @@ import '../../theme/reader_theme.dart';
 /// library metrics, Inbox Priority toggle, category tabs, and top tags bar.
 class HomeFeedView extends ConsumerWidget {
   final void Function(DocumentMeta doc)? onOpenDocument;
+  final bool compactTopPadding;
 
   const HomeFeedView({
     super.key,
     this.onOpenDocument,
+    this.compactTopPadding = false,
   });
 
   static const List<({String? category, String label, IconData icon})>
@@ -74,7 +76,7 @@ class HomeFeedView extends ConsumerWidget {
                   child: Padding(
                     padding: EdgeInsets.fromLTRB(
                       horizontalPad,
-                      width < 640 ? 18 : 26,
+                      compactTopPadding ? 10 : (width < 640 ? 18 : 26),
                       horizontalPad,
                       12,
                     ),

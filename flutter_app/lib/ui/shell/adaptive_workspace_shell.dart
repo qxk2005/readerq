@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 import 'package:flutter/foundation.dart';
@@ -6,6 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
+import '../../models/reader_models.dart';
+import '../../services/ios_duo_shell_service.dart';
 import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
@@ -16,6 +19,14 @@ import '../reader/native_reading_pane.dart';
 import '../review/daily_review_view.dart';
 import '../settings/settings_view.dart';
 import '../zen/zen_read_view.dart';
+
+int _colorToArgb32(Color c) {
+  final a = (c.a * 255.0).round() & 0xff;
+  final r = (c.r * 255.0).round() & 0xff;
+  final g = (c.g * 255.0).round() & 0xff;
+  final b = (c.b * 255.0).round() & 0xff;
+  return (a << 24) | (r << 16) | (g << 8) | b;
+}
 
 class AdaptiveWorkspaceShell extends ConsumerStatefulWidget {
   const AdaptiveWorkspaceShell({super.key});
@@ -29,8 +40,194 @@ class _AdaptiveWorkspaceShellState
     extends ConsumerState<AdaptiveWorkspaceShell> {
   double _docListWidth = 340.0;
   double _rightPaneWidth = 350.0;
+  double _duoSplitDelta = 0.0;
+
+  /// Preserves live scroll position, AST state & streaming AI blog across iPhone duo fold/unfold!
+  final GlobalKey _sharedDuoReaderKey = GlobalKey();
+  StreamSubscription<DuoNativeCommand>? _duoCommandSub;
+  String? _autoPreloadedFilterKey;
 
   bool get _isMacOS => !kIsWeb && Platform.isMacOS;
+
+  @override
+  void initState() {
+    super.initState();
+    IosDuoShellService.instance.initialize();
+    _duoCommandSub =
+        IosDuoShellService.instance.commands.listen(_handleDuoNativeCommand);
+  }
+
+  @override
+  void dispose() {
+    _duoCommandSub?.cancel();
+    super.dispose();
+  }
+
+  void _handleDuoNativeCommand(DuoNativeCommand cmd) {
+    if (!mounted) return;
+    final duoState = ref.read(duoShellStateProvider);
+
+    switch (cmd.action) {
+      case 'select_tab':
+        final tab = (cmd.payload['tab'] ?? 'home').toString();
+        ref
+            .read(workspaceFilterProvider.notifier)
+            .update((s) => s.copyWith(navTab: tab));
+        if (!duoState.isUnfolded) {
+          // On outer cover screen, tapping a main tab jumps straight to that tab's root view.
+          ref.read(activeDocumentProvider.notifier).selectDocument(null);
+        } else if (tab == 'zen' || tab == 'review' || tab == 'settings') {
+          ref.read(activeDocumentProvider.notifier).selectDocument(null);
+        } else {
+          // Switching to Home/Library on unfolded inner screen: ensure left list page is visible.
+          ref.read(rightInspectorTabProvider.notifier).state = null;
+          ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
+          _autoPreloadedFilterKey = null;
+        }
+        break;
+
+      case 'back':
+        ref.read(activeDocumentProvider.notifier).selectDocument(null);
+        break;
+
+      case 'toggle_left_page':
+        ref.read(duoLeftPageCollapsedProvider.notifier).update((v) => !v);
+        break;
+
+      case 'toggle_ai':
+        _openOrToggleDuoInspector('ai', isUnfolded: duoState.isUnfolded);
+        break;
+
+      case 'toggle_notebook':
+        _openOrToggleDuoInspector('notebook', isUnfolded: duoState.isUnfolded);
+        break;
+
+      case 'toggle_info':
+        _openOrToggleDuoInspector('info', isUnfolded: duoState.isUnfolded);
+        break;
+
+      case 'toggle_tts':
+        final doc = ref.read(activeDocumentProvider).doc;
+        if (doc == null) return;
+        final tts = ref.read(ttsControllerProvider);
+        if (tts.value.isActive && tts.value.documentId == doc.meta.id) {
+          tts.togglePauseResume();
+        } else {
+          final speed = ref.read(settingsProvider).ttsSpeed;
+          tts.startDocument(doc, speed: speed);
+        }
+        break;
+
+      case 'set_view_mode':
+        final mode = (cmd.payload['mode'] ?? 'reader').toString();
+        ref.read(duoReaderViewModeProvider.notifier).state = mode;
+        break;
+
+      case 'toggle_picker_mode':
+        ref.read(duoReaderPickerModeProvider.notifier).update((v) => !v);
+        break;
+
+      case 'set_theme':
+        final theme = (cmd.payload['theme'] ?? 'light').toString();
+        ref.read(settingsProvider.notifier).setTheme(theme);
+        break;
+
+      case 'adjust_font':
+        final delta = (cmd.payload['delta'] as num?)?.toDouble() ?? 0.0;
+        if (delta != 0) {
+          ref.read(settingsProvider.notifier).adjustFontSize(delta);
+        }
+        break;
+
+      case 'move_doc':
+        final loc = (cmd.payload['location'] ?? 'archive').toString();
+        final docId = ref.read(activeDocumentProvider).selectedId;
+        if (docId != null && docId.isNotEmpty) {
+          ref
+              .read(documentListProvider.notifier)
+              .moveDocumentsOptimistic([docId], loc);
+          final label = loc == 'later' ? '稍后读' : '归档';
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('已移至$label'),
+              duration: const Duration(milliseconds: 1400),
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+        }
+        break;
+
+      case 'add_url':
+        _showSaveUrlDialog();
+        break;
+
+      case 'search':
+        final navTab = ref.read(workspaceFilterProvider).navTab;
+        if (navTab == 'library' ||
+            (duoState.isUnfolded &&
+                (navTab == 'home' || navTab == 'library') &&
+                !ref.read(duoLeftPageCollapsedProvider))) {
+          if (navTab != 'library') {
+            ref
+                .read(workspaceFilterProvider.notifier)
+                .update((s) => s.copyWith(navTab: 'library'));
+          }
+          ref.read(rightInspectorTabProvider.notifier).state = null;
+          ref.read(duoSearchFocusTickProvider.notifier).state++;
+        } else {
+          _showCommandPalette();
+        }
+        break;
+
+      case 'sync':
+        final sync = ref.read(syncControllerProvider);
+        if (sync.isSyncing) {
+          ref.read(syncControllerProvider.notifier).cancelSync();
+        } else {
+          ref.read(syncControllerProvider.notifier).startSync();
+        }
+        break;
+    }
+  }
+
+  void _openOrToggleDuoInspector(String tab, {required bool isUnfolded}) {
+    if (isUnfolded) {
+      final cur = ref.read(rightInspectorTabProvider);
+      if (cur == tab && !ref.read(duoLeftPageCollapsedProvider)) {
+        ref.read(rightInspectorTabProvider.notifier).state = null;
+      } else {
+        ref.read(rightInspectorTabProvider.notifier).state = tab;
+        ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
+      }
+      return;
+    }
+
+    // Outer cover screen (`466x678`): crisp bottom sheet avoiding right vertical bar
+    showShadSheet<void>(
+      context: context,
+      side: ShadSheetSide.bottom,
+      builder: (sheetCtx) {
+        final mq = MediaQuery.of(sheetCtx);
+        return Material(
+          color: Colors.transparent,
+          child: Padding(
+            padding: EdgeInsets.only(
+              left: mq.padding.left,
+              right: mq.padding.right,
+            ),
+            child: SizedBox(
+              width: mq.size.width,
+              height: mq.size.height * 0.86,
+              child: InspectorPanels(
+                initialTab: tab,
+                isSheet: true,
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
 
   /// Detect vertical hinge/fold (Surface Duo / OPPO Find N / Galaxy Fold / Foldable iPhone)
   DisplayFeature? _findVerticalHinge(List<DisplayFeature> features, Size size) {
@@ -176,6 +373,7 @@ class _AdaptiveWorkspaceShellState
   @override
   Widget build(BuildContext context) {
     final palette = ref.watch(paletteProvider);
+    final settings = ref.watch(settingsProvider);
     final bootstrap = ref.watch(coreBootstrapProvider);
     final filter = ref.watch(workspaceFilterProvider);
     final activeDoc = ref.watch(activeDocumentProvider);
@@ -183,6 +381,10 @@ class _AdaptiveWorkspaceShellState
     final sidebarCollapsed = ref.watch(leftSidebarCollapsedProvider);
     final rightTab = ref.watch(rightInspectorTabProvider);
     final ttsCtrl = ref.watch(ttsControllerProvider);
+    final duoState = ref.watch(duoShellStateProvider);
+    final duoViewMode = ref.watch(duoReaderViewModeProvider);
+    final duoPickerMode = ref.watch(duoReaderPickerModeProvider);
+    final duoLeftCollapsed = ref.watch(duoLeftPageCollapsedProvider);
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: palette.toSystemOverlayStyle(),
@@ -254,12 +456,17 @@ class _AdaptiveWorkspaceShellState
             data: (_) => _buildAdaptiveBody(
               context: context,
               palette: palette,
+              settings: settings,
               filter: filter,
               activeDoc: activeDoc,
               syncState: syncState,
               sidebarCollapsed: sidebarCollapsed,
               rightTab: rightTab,
               ttsCtrl: ttsCtrl,
+              duoState: duoState,
+              duoViewMode: duoViewMode,
+              duoPickerMode: duoPickerMode,
+              duoLeftCollapsed: duoLeftCollapsed,
             ),
           ),
         ),
@@ -267,24 +474,109 @@ class _AdaptiveWorkspaceShellState
     );
   }
 
+  void _ensureDuoUnfoldContinuity({
+    required DuoShellState duoState,
+    required WorkspaceFilter filter,
+    required ActiveDocumentState activeDoc,
+    required bool isScreenWideUnfolded,
+  }) {
+    if (!duoState.isVerticalBarActive || !isScreenWideUnfolded) {
+      _autoPreloadedFilterKey = null;
+      return;
+    }
+    final isListBackedTab =
+        filter.navTab == 'home' || filter.navTab == 'library';
+    if (!isListBackedTab || activeDoc.selectedId != null) {
+      return;
+    }
+
+    final listItems = ref.read(documentListProvider).items;
+    if (listItems.isEmpty) return;
+
+    final filterKey =
+        '${filter.navTab}|${filter.location}|${filter.category}|${filter.tag}|${filter.search}';
+    if (_autoPreloadedFilterKey == filterKey) return;
+    _autoPreloadedFilterKey = filterKey;
+
+    final lastId = ref.read(lastReadDocumentIdProvider);
+    final targetId = (lastId != null && listItems.any((d) => d.id == lastId))
+        ? lastId
+        : listItems.first.id;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (ref.read(activeDocumentProvider).selectedId == null) {
+        ref.read(activeDocumentProvider.notifier).selectDocument(targetId);
+      }
+    });
+  }
+
   Widget _buildAdaptiveBody({
     required BuildContext context,
     required ReaderPalette palette,
+    required AppSettings settings,
     required WorkspaceFilter filter,
     required ActiveDocumentState activeDoc,
     required SyncProgressState syncState,
     required bool sidebarCollapsed,
     required String? rightTab,
     required TtsAudiobookController ttsCtrl,
+    required DuoShellState duoState,
+    required String duoViewMode,
+    required bool duoPickerMode,
+    required bool duoLeftCollapsed,
   }) {
     final mq = MediaQuery.of(context);
     final size = mq.size;
     final features = mq.displayFeatures;
     final verticalHinge = _findVerticalHinge(features, size);
     final isTabletop = _isTabletopPosture(features, size);
-    final isCompactPhone = size.width < 600 && verticalHinge == null;
 
-    // Preserve exact origin tab on back navigation (fixes old Android Back -> desktop exit bug!)
+    final isIosDuoMode = duoState.isVerticalBarActive;
+    final isDuoUnfolded =
+        isIosDuoMode && (duoState.isUnfolded || size.width >= 620);
+
+    if (isIosDuoMode) {
+      // Keep watch on documentListProvider so unfolding onto inner screen auto-populates right page as soon as list loads
+      ref.watch(documentListProvider.select((s) => s.items.length));
+      _ensureDuoUnfoldContinuity(
+        duoState: duoState,
+        filter: filter,
+        activeDoc: activeDoc,
+        isScreenWideUnfolded: isDuoUnfolded,
+      );
+
+      final isInReadingContext = activeDoc.selectedId != null &&
+          (isDuoUnfolded
+              ? (filter.navTab == 'home' ||
+                  filter.navTab == 'library' ||
+                  activeDoc.doc != null)
+              : true);
+
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        IosDuoShellService.instance.syncWorkspaceState(
+          navTab: filter.navTab,
+          isReading: isInReadingContext,
+          isUnfolded: isDuoUnfolded,
+          viewMode: duoViewMode,
+          hasBlog: activeDoc.doc?.meta.hasBlog ?? false,
+          isVideo: activeDoc.doc?.meta.isVideo ?? false,
+          inspectorTab: rightTab,
+          leftPageCollapsed: duoLeftCollapsed,
+          isTtsPlaying: ttsCtrl.value.isPlaying,
+          isSyncing: syncState.isSyncing,
+          isPickerMode: duoPickerMode,
+          themeId: settings.theme,
+          isDark: palette.isDark,
+          accentColorValue: _colorToArgb32(palette.accent),
+          backgroundColorValue: _colorToArgb32(palette.background),
+        );
+      });
+    }
+
+    final isCompactPhone =
+        !isIosDuoMode && size.width < 600 && verticalHinge == null;
+
     return PopScope(
       canPop: activeDoc.selectedId == null,
       onPopInvokedWithResult: (didPop, _) {
@@ -294,6 +586,7 @@ class _AdaptiveWorkspaceShellState
       },
       child: Scaffold(
         backgroundColor: palette.background,
+        // Never show bottom bar on iPhone duo — right-hand Liquid Glass vertical bar owns navigation!
         bottomNavigationBar: isCompactPhone && activeDoc.selectedId == null
             ? _CompactCapsuleBottomBar(
                 palette: palette,
@@ -308,33 +601,57 @@ class _AdaptiveWorkspaceShellState
         body: Stack(
           children: [
             Positioned.fill(
-              child: isCompactPhone
-                  ? _buildCompactPhoneStack(
-                      palette, filter, activeDoc, isTabletop)
-                  : verticalHinge != null
-                      ? _buildFoldableHingeSplitLayout(
+              child: isIosDuoMode
+                  ? (isDuoUnfolded
+                      ? _buildIosDuoUnfoldedBookWorkspace(
+                          mq: mq,
                           palette: palette,
                           filter: filter,
                           activeDoc: activeDoc,
+                          rightTab: rightTab,
+                          leftPageCollapsed: duoLeftCollapsed,
+                          duoState: duoState,
                           hinge: verticalHinge,
                           isTabletop: isTabletop,
                         )
-                      : _buildDesktopAndTabletWorkspace(
+                      : _buildIosDuoOuterWorkspace(
                           palette: palette,
                           filter: filter,
                           activeDoc: activeDoc,
-                          sidebarCollapsed: sidebarCollapsed,
-                          rightTab: rightTab,
                           isTabletop: isTabletop,
-                          screenWidth: size.width,
-                        ),
+                        ))
+                  : isCompactPhone
+                      ? _buildCompactPhoneStack(
+                          palette, filter, activeDoc, isTabletop)
+                      : verticalHinge != null
+                          ? _buildFoldableHingeSplitLayout(
+                              palette: palette,
+                              filter: filter,
+                              activeDoc: activeDoc,
+                              hinge: verticalHinge,
+                              isTabletop: isTabletop,
+                            )
+                          : _buildDesktopAndTabletWorkspace(
+                              palette: palette,
+                              filter: filter,
+                              activeDoc: activeDoc,
+                              sidebarCollapsed: sidebarCollapsed,
+                              rightTab: rightTab,
+                              isTabletop: isTabletop,
+                              screenWidth: size.width,
+                            ),
             ),
 
-            // Top Sync Banner (non-intrusive floating pill)
+            // Top Sync Banner (respects iPhone duo leading/trailing Liquid Glass vertical bar inset!)
             if (syncState.isSyncing)
               Positioned(
                 top: mq.padding.top + (_isMacOS ? 34 : 10),
-                right: 16,
+                left: isIosDuoMode && duoState.isTrailing
+                    ? mq.padding.left + 14
+                    : null,
+                right: isIosDuoMode && duoState.isTrailing
+                    ? null
+                    : mq.padding.right + 16,
                 child: _SyncFloatingPill(
                   palette: palette,
                   syncState: syncState,
@@ -343,18 +660,18 @@ class _AdaptiveWorkspaceShellState
                 ),
               ),
 
-            // Global Floating TTS Audiobook Mini-Player
+            // Global Floating TTS Audiobook Mini-Player (inset cleanly from vertical bar!)
             Positioned(
-              left: 16,
-              right: 16,
-              bottom: mq.padding.bottom + 12,
+              left: mq.padding.left + 14,
+              right: mq.padding.right + 14,
+              bottom: mq.padding.bottom + 10,
               child: ValueListenableBuilder<TtsPlaybackState>(
                 valueListenable: ttsCtrl,
                 builder: (ctx, ttsState, _) {
                   if (!ttsState.isActive) return const SizedBox.shrink();
                   return Center(
                     child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 520),
+                      constraints: const BoxConstraints(maxWidth: 500),
                       child: _FloatingTtsMiniBar(
                         palette: palette,
                         state: ttsState,
@@ -371,7 +688,188 @@ class _AdaptiveWorkspaceShellState
     );
   }
 
-  /// 1. iPhone & OPPO ColorOS Slab Phone (`< 600dp`): Full SafeArea + Single-Pane Stack
+  /// iPhone duo Outer Cover Screen (`466x678 pt`):
+  /// Zero bottom bar, zero sticky top bar; right-hand Liquid Glass vertical bar handles all navigation!
+  Widget _buildIosDuoOuterWorkspace({
+    required ReaderPalette palette,
+    required WorkspaceFilter filter,
+    required ActiveDocumentState activeDoc,
+    required bool isTabletop,
+  }) {
+    return SafeArea(
+      bottom: false,
+      child: activeDoc.selectedId != null
+          ? NativeReadingPane(
+              key: _sharedDuoReaderKey,
+              hideTopToolbar: true,
+              isFoldableTabletop: isTabletop,
+              onBack: () =>
+                  ref.read(activeDocumentProvider.notifier).selectDocument(null),
+            )
+          : switch (filter.navTab) {
+              'home' => HomeFeedView(
+                  compactTopPadding: true,
+                  onOpenDocument: (d) => ref
+                      .read(activeDocumentProvider.notifier)
+                      .selectDocument(d.id),
+                ),
+              'library' => DocumentListPane(
+                  onDocumentSelected: (d) => ref
+                      .read(activeDocumentProvider.notifier)
+                      .selectDocument(d.id),
+                ),
+              'zen' => ZenReadView(
+                  onOpenDocument: (d) => ref
+                      .read(activeDocumentProvider.notifier)
+                      .selectDocument(d.id),
+                ),
+              'review' => DailyReviewView(
+                  onJumpToDocument: (docId, offset) {
+                    ref
+                        .read(activeDocumentProvider.notifier)
+                        .selectDocument(docId, jumpToOffset: offset);
+                  },
+                ),
+              'highlights' => const InspectorPanels(initialTab: 'notebook'),
+              'settings' => const SettingsView(),
+              _ => DocumentListPane(
+                  onDocumentSelected: (d) => ref
+                      .read(activeDocumentProvider.notifier)
+                      .selectDocument(d.id),
+                ),
+            },
+    );
+  }
+
+  /// iPhone duo Unfolded Inner Screen (`951x669 pt` Book Form Factor):
+  /// - Zero duplicate left rail or bottom bar — right-hand (or left-hand) Liquid Glass vertical bar owns navigation.
+  /// - Exact physical center crease alignment (`size.width * 0.5`):
+  ///   Left Page = List or AI/Notebook Inspector; Right Page (adjacent to right vertical bar) = Full-Height Reader!
+  /// - Mirrors automatically if rotated 180° left-handed (`duoState.isLeading`).
+  Widget _buildIosDuoUnfoldedBookWorkspace({
+    required MediaQueryData mq,
+    required ReaderPalette palette,
+    required WorkspaceFilter filter,
+    required ActiveDocumentState activeDoc,
+    required String? rightTab,
+    required bool leftPageCollapsed,
+    required DuoShellState duoState,
+    required DisplayFeature? hinge,
+    required bool isTabletop,
+  }) {
+    final isFullStageOnly = (filter.navTab == 'zen' ||
+            filter.navTab == 'review' ||
+            filter.navTab == 'settings') &&
+        activeDoc.selectedId == null;
+
+    if (isFullStageOnly) {
+      return SafeArea(
+        bottom: false,
+        child: switch (filter.navTab) {
+          'zen' => ZenReadView(
+              onOpenDocument: (d) => ref
+                  .read(activeDocumentProvider.notifier)
+                  .selectDocument(d.id),
+            ),
+          'review' => DailyReviewView(
+              onJumpToDocument: (docId, offset) => ref
+                  .read(activeDocumentProvider.notifier)
+                  .selectDocument(docId, jumpToOffset: offset),
+            ),
+          _ => const SettingsView(),
+        },
+      );
+    }
+
+    final readerPage = NativeReadingPane(
+      key: _sharedDuoReaderKey,
+      hideTopToolbar: true,
+      isFoldableTabletop: isTabletop,
+    );
+
+    if (leftPageCollapsed) {
+      return SafeArea(
+        bottom: false,
+        child: readerPage,
+      );
+    }
+
+    final companionPage = _DuoBookCompanionPage(
+      palette: palette,
+      filter: filter,
+      inspectorTab: rightTab,
+      onCloseInspector: () =>
+          ref.read(rightInspectorTabProvider.notifier).state = null,
+      onSwitchInspectorTab: (tab) =>
+          ref.read(rightInspectorTabProvider.notifier).state = tab,
+    );
+
+    final gutterWidth =
+        hinge != null ? hinge.bounds.width.clamp(10.0, 28.0) : 14.0;
+    final foldCreaseGutter = _PaneDragDivider(
+      palette: palette,
+      width: gutterWidth,
+      isFoldCrease: true,
+      onDragDelta: (dx) {
+        setState(() {
+          _duoSplitDelta = (_duoSplitDelta + dx).clamp(-140.0, 140.0);
+        });
+      },
+    );
+
+    return SafeArea(
+      bottom: false,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final availW = constraints.maxWidth;
+          final fullSceneW = availW + mq.padding.left + mq.padding.right;
+          final physicalFoldCenterX =
+              hinge?.bounds.center.dx ?? (fullSceneW * 0.5);
+          final minCompanion = (availW * 0.34).clamp(220.0, 280.0);
+          final maxCompanion = (availW * 0.58).clamp(minCompanion, 520.0);
+
+          // If user rotates 180° left-handed (`isLeading`), mirror so Reader stays next to the thumb's vertical bar!
+          if (duoState.isLeading) {
+            final rightCompanionWidth = (fullSceneW -
+                    physicalFoldCenterX -
+                    mq.padding.right -
+                    gutterWidth * 0.5 -
+                    _duoSplitDelta)
+                .clamp(minCompanion, maxCompanion);
+            return Row(
+              children: [
+                Expanded(child: readerPage),
+                foldCreaseGutter,
+                SizedBox(
+                  width: rightCompanionWidth,
+                  child: companionPage,
+                ),
+              ],
+            );
+          }
+
+          final naturalLeftPageWidth = (physicalFoldCenterX -
+                  mq.padding.left -
+                  gutterWidth * 0.5 +
+                  _duoSplitDelta)
+              .clamp(minCompanion, maxCompanion);
+
+          return Row(
+            children: [
+              SizedBox(
+                width: naturalLeftPageWidth,
+                child: companionPage,
+              ),
+              foldCreaseGutter,
+              Expanded(child: readerPage),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  /// 1. Regular iPhone & OPPO ColorOS Slab Phone (`< 600dp`): Full SafeArea + Single-Pane Stack
   Widget _buildCompactPhoneStack(
     ReaderPalette palette,
     WorkspaceFilter filter,
@@ -421,8 +919,7 @@ class _AdaptiveWorkspaceShellState
     );
   }
 
-  /// 2. Foldable Inner Screen & Dual-Screen Duo: Exact Physical Hinge Alignment!
-  /// Left screen (`0 .. hinge.bounds.left`) = Rail + List/Deck; Right screen (`hinge.bounds.right .. width`) = Reader!
+  /// 2. Android Foldable Inner Screen & Surface Duo: Exact Physical Hinge Alignment!
   Widget _buildFoldableHingeSplitLayout({
     required ReaderPalette palette,
     required WorkspaceFilter filter,
@@ -483,7 +980,6 @@ class _AdaptiveWorkspaceShellState
               ],
             ),
           ),
-          // Physical hinge / crease exclusion zone — zero UI elements straddle the fold!
           Container(
             width: hingeGap,
             color: palette.sidebarBg,
@@ -535,8 +1031,6 @@ class _AdaptiveWorkspaceShellState
             ),
             VerticalDivider(width: 1, thickness: 1, color: palette.border),
           ],
-
-          // Resizable Document List Column (shown in Library or when reading inside Home)
           if (!sidebarCollapsed && !isFullStageTab && screenWidth >= 760) ...[
             SizedBox(
               width: _docListWidth.clamp(250.0, screenWidth * 0.42),
@@ -556,8 +1050,6 @@ class _AdaptiveWorkspaceShellState
               },
             ),
           ],
-
-          // Center Primary Stage (with macOS traffic-light safe bar when left rail is collapsed!)
           Expanded(
             child: Column(
               children: [
@@ -656,8 +1148,6 @@ class _AdaptiveWorkspaceShellState
               ],
             ),
           ),
-
-          // Right Resizable Inspector Pane (`文章信息` / `划线笔记` / `GhostReader AI`)
           if (rightTab != null && screenWidth >= 980) ...[
             _PaneDragDivider(
               palette: palette,
@@ -679,6 +1169,140 @@ class _AdaptiveWorkspaceShellState
   }
 }
 
+/// Left companion page on unfolded iPhone duo (`951x669`):
+/// Seamlessly switches between the Article List (`Home`/`Library`) and `AI / 划线笔记 / 元数据` Inspector without crowding into 3 narrow columns!
+class _DuoBookCompanionPage extends ConsumerWidget {
+  final ReaderPalette palette;
+  final WorkspaceFilter filter;
+  final String? inspectorTab;
+  final VoidCallback onCloseInspector;
+  final ValueChanged<String> onSwitchInspectorTab;
+
+  const _DuoBookCompanionPage({
+    required this.palette,
+    required this.filter,
+    required this.inspectorTab,
+    required this.onCloseInspector,
+    required this.onSwitchInspectorTab,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    if (inspectorTab != null) {
+      return ColoredBox(
+        color: palette.background,
+        child: Column(
+          children: [
+            Container(
+              height: 40,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              decoration: BoxDecoration(
+                color: palette.surface,
+                border: Border(bottom: BorderSide(color: palette.border)),
+              ),
+              child: Row(
+                children: [
+                  InkWell(
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: onCloseInspector,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 5),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(LucideIcons.arrowLeft,
+                              size: 14, color: palette.accent),
+                          const SizedBox(width: 5),
+                          Text(
+                            '返回列表',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: palette.accent,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const Spacer(),
+                  for (final (id, label, icon) in const [
+                    ('ai', 'AI 导读', LucideIcons.sparkles),
+                    ('notebook', '划线笔记', LucideIcons.highlighter),
+                    ('info', '元数据', LucideIcons.info),
+                  ])
+                    Padding(
+                      padding: const EdgeInsets.only(left: 4),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(7),
+                        onTap: () => onSwitchInspectorTab(id),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: inspectorTab == id
+                                ? palette.accentSoft
+                                : Colors.transparent,
+                            borderRadius: BorderRadius.circular(7),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                icon,
+                                size: 13,
+                                color: inspectorTab == id
+                                    ? palette.accent
+                                    : palette.textMuted,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                label,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: inspectorTab == id
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                  color: inspectorTab == id
+                                      ? palette.accent
+                                      : palette.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: InspectorPanels(
+                key: ValueKey('duo_left_inspector_$inspectorTab'),
+                initialTab: inspectorTab!,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (filter.navTab == 'home') {
+      return HomeFeedView(
+        compactTopPadding: true,
+        onOpenDocument: (d) =>
+            ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
+      );
+    }
+
+    return DocumentListPane(
+      onDocumentSelected: (d) =>
+          ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
+    );
+  }
+}
+
 class RoundedCornerShapeBorder extends RoundedRectangleBorder {
   RoundedCornerShapeBorder(Color borderColor)
       : super(
@@ -690,10 +1314,14 @@ class RoundedCornerShapeBorder extends RoundedRectangleBorder {
 class _PaneDragDivider extends StatelessWidget {
   final ReaderPalette palette;
   final ValueChanged<double> onDragDelta;
+  final double width;
+  final bool isFoldCrease;
 
   const _PaneDragDivider({
     required this.palette,
     required this.onDragDelta,
+    this.width = 7.0,
+    this.isFoldCrease = false,
   });
 
   @override
@@ -704,7 +1332,10 @@ class _PaneDragDivider extends StatelessWidget {
         behavior: HitTestBehavior.translucent,
         onHorizontalDragUpdate: (d) => onDragDelta(d.delta.dx),
         child: Container(
-          width: 7,
+          width: width,
+          color: isFoldCrease
+              ? palette.sidebarBg.withValues(alpha: 0.65)
+              : Colors.transparent,
           alignment: Alignment.center,
           child: Container(
             width: 1,
@@ -860,7 +1491,7 @@ class _SideNavigationRail extends ConsumerWidget {
   }
 }
 
-/// 5-Tab Clean Capsule Bottom Bar for iPhone & OPPO ColorOS Slab Phone (replaces cramped 7-icon bar!)
+/// 5-Tab Clean Capsule Bottom Bar for Regular iPhone & OPPO ColorOS Slab Phone
 class _CompactCapsuleBottomBar extends StatelessWidget {
   final ReaderPalette palette;
   final String currentTab;
