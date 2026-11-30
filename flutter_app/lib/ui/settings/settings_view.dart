@@ -1789,6 +1789,10 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         _buildMasterpieceGalleryCard(palette, settings),
         const SizedBox(height: 16),
 
+        // Home Gallery Column Layout Configurator
+        _buildHomeGalleryColumnsCard(palette, settings),
+        const SizedBox(height: 16),
+
         // 4 Signature Theme Cards
         FrostedShadCard(
           palette: palette,
@@ -2434,6 +2438,119 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                 },
               ),
             ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHomeGalleryColumnsCard(
+    ReaderPalette palette,
+    AppSettings settings,
+  ) {
+    return FrostedShadCard(
+      palette: palette,
+      padding: const EdgeInsets.all(22),
+      title: Row(
+        children: [
+          Icon(LucideIcons.layoutGrid, size: 18, color: palette.accent),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '发现页画廊列数配置',
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w800,
+                color: palette.textPrimary,
+              ),
+            ),
+          ),
+        ],
+      ),
+      description: Text(
+        '分别为合上外屏（紧凑宽度）与展开大屏（宽幅画廊）独立指定「探索馆藏」卡片列数，也可直接在发现页右上角筛选抽屉内一键切换。',
+        style: TextStyle(
+          fontSize: 12.5,
+          height: 1.48,
+          color: palette.textSecondary,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.only(top: 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '合上外屏 / 伴读窄栏列数',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: palette.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                _buildPresetPill(
+                  palette: palette,
+                  label: '1 列宽幅卡片',
+                  active: settings.homeFoldedColumns == 1,
+                  onTap: () => ref.read(settingsProvider.notifier).updateMap({
+                    'home_folded_columns': '1',
+                  }),
+                ),
+                _buildPresetPill(
+                  palette: palette,
+                  label: '2 列灵动双栏（推荐）',
+                  active: settings.homeFoldedColumns == 2,
+                  onTap: () => ref.read(settingsProvider.notifier).updateMap({
+                    'home_folded_columns': '2',
+                  }),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Text(
+              '展开内屏 / 平板宽幅列数',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: palette.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                _buildPresetPill(
+                  palette: palette,
+                  label: '2 列宽松大卡',
+                  active: settings.homeUnfoldedColumns == 2,
+                  onTap: () => ref.read(settingsProvider.notifier).updateMap({
+                    'home_unfolded_columns': '2',
+                  }),
+                ),
+                _buildPresetPill(
+                  palette: palette,
+                  label: '3 列黄金画廊（推荐）',
+                  active: settings.homeUnfoldedColumns == 3,
+                  onTap: () => ref.read(settingsProvider.notifier).updateMap({
+                    'home_unfolded_columns': '3',
+                  }),
+                ),
+                _buildPresetPill(
+                  palette: palette,
+                  label: '4 列高密矩阵',
+                  active: settings.homeUnfoldedColumns == 4,
+                  onTap: () => ref.read(settingsProvider.notifier).updateMap({
+                    'home_unfolded_columns': '4',
+                  }),
+                ),
+              ],
+            ),
           ],
         ),
       ),

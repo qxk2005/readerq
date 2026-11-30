@@ -659,6 +659,8 @@ class AppSettings {
   final String wallpaperId;
   final String? wallpaperCustomPath;
   final double wallpaperGlassOpacity;
+  final int homeFoldedColumns;
+  final int homeUnfoldedColumns;
 
   const AppSettings({
     this.readwiseToken,
@@ -693,6 +695,8 @@ class AppSettings {
     this.wallpaperId = 'vermeer_pearl',
     this.wallpaperCustomPath,
     this.wallpaperGlassOpacity = 0.82,
+    this.homeFoldedColumns = 2,
+    this.homeUnfoldedColumns = 3,
   });
 
   bool get isWallpaperEnabled => wallpaperMode != 'off';
@@ -734,6 +738,10 @@ class AppSettings {
       wallpaperGlassOpacity:
           ((j['wallpaper_glass_opacity'] as num?)?.toDouble() ?? 0.82)
               .clamp(0.55, 0.96),
+      homeFoldedColumns:
+          ((j['home_folded_columns'] as num?)?.toInt() ?? 2).clamp(1, 2),
+      homeUnfoldedColumns:
+          ((j['home_unfolded_columns'] as num?)?.toInt() ?? 3).clamp(2, 4),
     );
   }
 }

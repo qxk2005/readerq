@@ -1519,6 +1519,16 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
             .and_then(|s| s.parse::<f64>().ok())
             .map(|v| v.clamp(0.55, 0.96))
             .unwrap_or(0.82),
+        home_folded_columns: map
+            .get("home_folded_columns")
+            .and_then(|s| s.parse::<i64>().ok())
+            .map(|v| v.clamp(1, 2))
+            .unwrap_or(2),
+        home_unfolded_columns: map
+            .get("home_unfolded_columns")
+            .and_then(|s| s.parse::<i64>().ok())
+            .map(|v| v.clamp(2, 4))
+            .unwrap_or(3),
     })
 }
 

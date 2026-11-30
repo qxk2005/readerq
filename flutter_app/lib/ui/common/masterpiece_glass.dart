@@ -495,25 +495,24 @@ class MasterpieceExhibitionHeader extends StatelessWidget {
       onTap: onEnterAppreciationMode,
       child: DecoratedBox(
         decoration: BoxDecoration(
-          // Frameless soft feather scrim ONLY behind the lower placard typography — zero box border!
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            stops: const [0.0, 0.48, 0.82, 1.0],
+          // Localized soft radial scrim behind bottom-left placard text — zero horizontal band edge!
+          gradient: RadialGradient(
+            center: const Alignment(-0.76, 0.56),
+            radius: 1.05,
+            stops: const [0.0, 0.56, 1.0],
             colors: [
+              Colors.black.withValues(alpha: 0.48),
+              Colors.black.withValues(alpha: 0.18),
               Colors.transparent,
-              Colors.transparent,
-              Colors.black.withValues(alpha: 0.34),
-              Colors.black.withValues(alpha: 0.08),
             ],
           ),
         ),
         child: Padding(
           padding: EdgeInsets.fromLTRB(
             horizontalPad + 2,
-            compact ? 172 : 136,
+            compact ? 168 : 118,
             horizontalPad + 2,
-            10,
+            8,
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,

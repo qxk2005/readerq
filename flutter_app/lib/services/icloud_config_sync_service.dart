@@ -63,6 +63,8 @@ class IcloudConfigSyncService {
     'wallpaper_mode',
     'wallpaper_id',
     'wallpaper_glass_opacity',
+    'home_folded_columns',
+    'home_unfolded_columns',
   };
 
   bool _initialized = false;
@@ -166,6 +168,8 @@ class IcloudConfigSyncService {
           s.wallpaperMode == 'custom' ? 'daily' : s.wallpaperMode,
       'wallpaper_id': s.wallpaperId,
       'wallpaper_glass_opacity': s.wallpaperGlassOpacity.toStringAsFixed(2),
+      'home_folded_columns': s.homeFoldedColumns.toString(),
+      'home_unfolded_columns': s.homeUnfoldedColumns.toString(),
     };
     void putIfNonEmpty(String k, String? v) {
       if (v != null && v.trim().isNotEmpty && !v.contains('•')) {

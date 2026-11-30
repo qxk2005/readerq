@@ -1,5 +1,6 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
@@ -8,9 +9,222 @@ import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
 
-/// Refined editorial home gallery view with adaptive 1–4 column `SliverGrid`,
-/// library metrics, Inbox Priority toggle, category tabs, and top tags bar.
-/// Preserves scroll position and selected-card focus across foldable full-width <-> 2-page split transitions.
+Map<String, String> _resolveCoverHeaders(String url) {
+  final lower = url.toLowerCase();
+  if (lower.contains('qpic.cn') || lower.contains('qq.com')) {
+    return const {'Referer': 'https://mp.weixin.qq.com/'};
+  }
+  if (lower.contains('zhimg.com') || lower.contains('zhihu.com')) {
+    return const {'Referer': 'https://www.zhihu.com/'};
+  }
+  if (lower.contains('hdslb.com') || lower.contains('bilibili.com')) {
+    return const {'Referer': 'https://www.bilibili.com/'};
+  }
+  return const {};
+}
+
+String _formatReadEstimate(DocumentMeta doc) {
+  if (doc.readingTime != null && doc.readingTime!.trim().isNotEmpty) {
+    return doc.readingTime!.trim();
+  }
+  if (doc.wordCount > 0) {
+    return '${(doc.wordCount / 260).ceil()} 分钟';
+  }
+  return '';
+}
+
+String _buildEditorialEyebrow(DocumentMeta doc) {
+  final parts = <String>[];
+  if (doc.hasBlog) {
+    parts.add('AI 深度解读');
+  } else if (doc.highlightsCount > 0) {
+    parts.add('精选 · ${doc.highlightsCount} 处划线');
+  } else if (doc.isVideo) {
+    parts.add('视频视界');
+  } else if (doc.category == 'book') {
+    parts.add('书籍典藏');
+  } else if (doc.location == 'new') {
+    parts.add('新收录');
+  } else if (doc.location == 'later') {
+    parts.add('稍后读');
+  }
+
+  final est = _formatReadEstimate(doc);
+  if (est.isNotEmpty) {
+    parts.add(est);
+  } else if (doc.displayDomain.isNotEmpty) {
+    parts.add(doc.displayDomain);
+  }
+  return parts.isEmpty ? doc.displayDomain.toUpperCase() : parts.join(' · ');
+}
+
+Future<void> _showCardQuickMenu({
+  required BuildContext context,
+  required Offset globalPosition,
+  required DocumentMeta doc,
+  required ReaderPalette palette,
+  required VoidCallback onLater,
+  required VoidCallback onArchive,
+}) async {
+  HapticFeedback.selectionClick();
+  final overlay = Overlay.of(context).context.findRenderObject() as RenderBox?;
+  final overlaySize = overlay?.size ?? const Size(400, 800);
+  final selected = await showMenu<String>(
+    context: context,
+    color: palette.surface,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(14),
+      side: BorderSide(color: palette.border),
+    ),
+    position: RelativeRect.fromLTRB(
+      globalPosition.dx,
+      globalPosition.dy,
+      overlaySize.width - globalPosition.dx,
+      overlaySize.height - globalPosition.dy,
+    ),
+    items: [
+      if (doc.location != 'later')
+        PopupMenuItem<String>(
+          value: 'later',
+          height: 38,
+          child: Row(
+            children: [
+              Icon(LucideIcons.clock, size: 15, color: palette.textPrimary),
+              const SizedBox(width: 9),
+              Text(
+                '移至稍后读',
+                style: TextStyle(fontSize: 13, color: palette.textPrimary),
+              ),
+            ],
+          ),
+        ),
+      if (doc.location != 'archive')
+        PopupMenuItem<String>(
+          value: 'archive',
+          height: 38,
+          child: Row(
+            children: [
+              Icon(LucideIcons.archive, size: 15, color: palette.textPrimary),
+              const SizedBox(width: 9),
+              Text(
+                '归档此内容',
+                style: TextStyle(fontSize: 13, color: palette.textPrimary),
+              ),
+            ],
+          ),
+        ),
+    ],
+  );
+  if (selected == 'later') onLater();
+  if (selected == 'archive') onArchive();
+}
+
+/// Curated Apple Store App chromatic palette for Hero Showcase cards.
+class _ApplePosterColorSpec {
+  final Color topCanvasStart;
+  final Color topCanvasEnd;
+  final Color blockBg;
+  final Color eyebrowColor;
+  final Color titleColor;
+  final Color summaryColor;
+  final Color monogramColor;
+
+  const _ApplePosterColorSpec({
+    required this.topCanvasStart,
+    required this.topCanvasEnd,
+    required this.blockBg,
+    required this.eyebrowColor,
+    required this.titleColor,
+    required this.summaryColor,
+    required this.monogramColor,
+  });
+
+  static _ApplePosterColorSpec resolve(int index, bool isDarkTheme) {
+    switch (index % 6) {
+      case 0:
+        // Apple Store Signature Deep Cerulean Blue + Crisp White Type
+        return const _ApplePosterColorSpec(
+          topCanvasStart: Color(0xFFA9CEE8),
+          topCanvasEnd: Color(0xFF7FAFD4),
+          blockBg: Color(0xFF156396),
+          eyebrowColor: Color(0xFFD6ECFC),
+          titleColor: Color(0xFFFFFFFF),
+          summaryColor: Color(0xFFE1F0FC),
+          monogramColor: Color(0x44156396),
+        );
+      case 1:
+        // Apple Store Signature Sunlit Amber Gold + Ink-Black Type
+        return const _ApplePosterColorSpec(
+          topCanvasStart: Color(0xFFFDE592),
+          topCanvasEnd: Color(0xFFF8D358),
+          blockBg: Color(0xFFF7BE2B),
+          eyebrowColor: Color(0xFF6B4300),
+          titleColor: Color(0xFF141414),
+          summaryColor: Color(0xFF332504),
+          monogramColor: Color(0x38784D00),
+        );
+      case 2:
+        // Apple Store Signature Alabaster Gallery + Terracotta Coral Eyebrow
+        return isDarkTheme
+            ? const _ApplePosterColorSpec(
+                topCanvasStart: Color(0xFF282A36),
+                topCanvasEnd: Color(0xFF1E2029),
+                blockBg: Color(0xFF171820),
+                eyebrowColor: Color(0xFFFB923C),
+                titleColor: Color(0xFFF5F5F7),
+                summaryColor: Color(0xFFA8A8B3),
+                monogramColor: Color(0x33FB923C),
+              )
+            : const _ApplePosterColorSpec(
+                topCanvasStart: Color(0xFFF2EEE7),
+                topCanvasEnd: Color(0xFFE6E0D5),
+                blockBg: Color(0xFFFCFBF8),
+                eyebrowColor: Color(0xFFC94A10),
+                titleColor: Color(0xFF1D1D1F),
+                summaryColor: Color(0xFF515154),
+                monogramColor: Color(0x2EC94A10),
+              );
+      case 3:
+        // Botanical Pine Emerald + Ivory Type
+        return const _ApplePosterColorSpec(
+          topCanvasStart: Color(0xFFB5DFCF),
+          topCanvasEnd: Color(0xFF88C4AE),
+          blockBg: Color(0xFF185845),
+          eyebrowColor: Color(0xFFC7F4E4),
+          titleColor: Color(0xFFFFFFFF),
+          summaryColor: Color(0xFFDCF7ED),
+          monogramColor: Color(0x40185845),
+        );
+      case 4:
+        // Warm Burgundy Plum + Rose-Ivory Type
+        return const _ApplePosterColorSpec(
+          topCanvasStart: Color(0xFFEEC5CE),
+          topCanvasEnd: Color(0xFFDDA0AE),
+          blockBg: Color(0xFF7B2739),
+          eyebrowColor: Color(0xFFFCD6DF),
+          titleColor: Color(0xFFFFFFFF),
+          summaryColor: Color(0xFFF6DFE5),
+          monogramColor: Color(0x407B2739),
+        );
+      default:
+        // Midnight Slate Indigo + Mist-White Type
+        return const _ApplePosterColorSpec(
+          topCanvasStart: Color(0xFFC3CEEC),
+          topCanvasEnd: Color(0xFF9EB0DE),
+          blockBg: Color(0xFF26355D),
+          eyebrowColor: Color(0xFFD4DFFA),
+          titleColor: Color(0xFFFFFFFF),
+          summaryColor: Color(0xFFE0E8FC),
+          monogramColor: Color(0x4026355D),
+        );
+    }
+  }
+}
+
+/// Apple Store-inspired Editorial Home Gallery:
+/// - Frameless World Masterpiece Placard + Full-Screen Appreciation Mode
+/// - Top Peek-Ahead Horizontal Chromatic Hero Showcase Shelf (`今日精选`)
+/// - Configurable Multi-Column Borderless Squircle Frosted Gallery (`合上默认 2 列` / `展开默认 3 列`)
 class HomeFeedView extends ConsumerStatefulWidget {
   final void Function(DocumentMeta doc)? onOpenDocument;
   final bool compactTopPadding;
@@ -50,6 +264,14 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
     if (hour < 12) return '早上好，开启今日阅读';
     if (hour < 18) return '午后好，探索深度洞见';
     return '晚上好，沉淀今日新知';
+  }
+
+  int _resolveColumns(double width, AppSettings settings) {
+    if (width < 310) return 1;
+    if (width < 560) {
+      return settings.homeFoldedColumns.clamp(1, 2);
+    }
+    return settings.homeUnfoldedColumns.clamp(2, 4);
   }
 
   bool _hasNonDefaultFilter(WorkspaceFilter f) {
@@ -128,13 +350,6 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
     );
   }
 
-  int _resolveColumns(double width) {
-    if (width < 560) return 1;
-    if (width < 920) return 2;
-    if (width < 1320) return 3;
-    return 4;
-  }
-
   void _reconcileGridColumnTransition({
     required int newCols,
     required List<DocumentMeta> items,
@@ -145,17 +360,18 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
     _lastColumnCount = newCols;
     if (prevCols == null) return;
 
-    const headerApprox = 228.0;
-    const rowStride = 328.0; // mainAxisExtent (312) + mainAxisSpacing (16)
+    const headerApprox = 560.0;
+    const rowStride = 280.0;
 
-    final oldOffset = _scrollController.hasClients ? _scrollController.offset : 0.0;
+    final oldOffset =
+        _scrollController.hasClients ? _scrollController.offset : 0.0;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scrollController.hasClients) return;
       final pos = _scrollController.position;
       if (selectedId != null) {
         final idx = items.indexWhere((d) => d.id == selectedId);
-        if (idx >= 0) {
-          final rowIdx = idx ~/ newCols;
+        if (idx >= 6) {
+          final rowIdx = (idx - 6) ~/ newCols;
           final target = (headerApprox +
                   rowIdx * rowStride -
                   pos.viewportDimension * 0.22)
@@ -173,9 +389,21 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
     });
   }
 
+  void _openDoc(DocumentMeta doc) {
+    ref.read(activeDocumentProvider.notifier).selectDocument(doc.id);
+    widget.onOpenDocument?.call(doc);
+  }
+
+  void _moveDoc(DocumentMeta doc, String targetLocation) {
+    ref
+        .read(documentListProvider.notifier)
+        .moveDocumentsOptimistic([doc.id], targetLocation);
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = ref.watch(paletteProvider);
+    final settings = ref.watch(settingsProvider);
     final filter = ref.watch(workspaceFilterProvider);
     final listState = ref.watch(documentListProvider);
     final selectedId =
@@ -188,8 +416,15 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
       child: LayoutBuilder(
         builder: (context, constraints) {
           final width = constraints.maxWidth;
-          final columnCount = _resolveColumns(width);
-          final horizontalPad = width < 640 ? 16.0 : 28.0;
+          final isNarrowPane = width < 560;
+          final columnCount = _resolveColumns(width, settings);
+          final horizontalPad = width < 640 ? 14.0 : 22.0;
+          final gridGap = columnCount >= 3 || isNarrowPane ? 12.0 : 16.0;
+          final approxCardWidth =
+              (width - horizontalPad * 2 - gridGap * (columnCount - 1)) /
+                  columnCount;
+          final isCompactGridCard = approxCardWidth < 218;
+
           _reconcileGridColumnTransition(
             newCols: columnCount,
             items: listState.items,
@@ -207,7 +442,6 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
             });
           }
 
-          // Full-screen Art Appreciation Mode (tap anywhere to return to reading stream!)
           if (glassScope.enabled &&
               glassScope.artwork != null &&
               _isAppreciatingArtwork) {
@@ -223,6 +457,13 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
             );
           }
 
+          final allItems = listState.items;
+          final showHeroShelf = allItems.length >= 4;
+          final heroItems =
+              showHeroShelf ? allItems.take(6).toList() : const <DocumentMeta>[];
+          final gridItems =
+              showHeroShelf ? allItems.skip(6).toList() : allItems;
+
           return NotificationListener<ScrollNotification>(
             onNotification: (notification) {
               final metrics = notification.metrics;
@@ -236,7 +477,7 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
               key: const PageStorageKey<String>('readerq_home_feed_scroll'),
               controller: _scrollController,
               slivers: [
-                // 1. Frameless Museum Placard OR Minimalist Greeting Header (zero 4-row filter clutter!)
+                // 1. Frameless Museum Placard OR Minimalist Greeting Header
                 SliverToBoxAdapter(
                   child: Padding(
                     padding: EdgeInsets.only(
@@ -244,8 +485,8 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                           ? 0
                           : (widget.compactTopPadding
                               ? 10
-                              : (width < 640 ? 18 : 26)),
-                      bottom: 8,
+                              : (width < 640 ? 18 : 24)),
+                      bottom: 6,
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -254,7 +495,7 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                           MasterpieceExhibitionHeader(
                             artwork: glassScope.artwork!,
                             horizontalPad: horizontalPad,
-                            compact: width < 560,
+                            compact: isNarrowPane,
                             hasActiveFilters: hasFilters,
                             accentColor: palette.accent,
                             onCycleNextArtwork: cycleArtwork,
@@ -305,13 +546,13 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                                         : palette.textSecondary,
                                   ),
                                   onPressed: _openHomeControlSheet,
-                                  child: const Text('筛选与馆藏'),
+                                  child: Text('$columnCount 列 · 筛选'),
                                 ),
                               ],
                             ),
                           ),
 
-                        // Conditional slim active filter indicator (hidden completely in default state!)
+                        // Conditional slim active filter pill
                         if (hasFilters) ...[
                           const SizedBox(height: 8),
                           Padding(
@@ -321,7 +562,7 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                               palette: palette,
                               borderRadius: BorderRadius.circular(999),
                               blurSigma: 20,
-                              opacityBoost: 0.05,
+                              opacityBoost: 0.06,
                               showShadow: false,
                               customBorderColor:
                                   palette.accent.withValues(alpha: 0.55),
@@ -401,8 +642,8 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                   ),
                 ),
 
-                // 2. Main Editorial Grid Content
-                if (listState.isLoading && listState.items.isEmpty)
+                // 2. Loading / Empty States
+                if (listState.isLoading && allItems.isEmpty)
                   SliverFillRemaining(
                     hasScrollBody: false,
                     child: Center(
@@ -429,7 +670,7 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                       ),
                     ),
                   )
-                else if (listState.items.isEmpty)
+                else if (allItems.isEmpty)
                   SliverFillRemaining(
                     hasScrollBody: false,
                     child: Center(
@@ -442,10 +683,10 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                           constraints: const BoxConstraints(maxWidth: 420),
                           child: FrostedGlassSurface(
                             palette: palette,
-                            borderRadius: BorderRadius.circular(18),
+                            borderRadius: BorderRadius.circular(22),
                             padding: const EdgeInsets.all(28),
                             blurSigma: 24,
-                            opacityBoost: 0.04,
+                            opacityBoost: 0.05,
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
                               children: [
@@ -454,7 +695,7 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                                   height: 56,
                                   decoration: BoxDecoration(
                                     color: palette.accentSoft,
-                                    borderRadius: BorderRadius.circular(16),
+                                    borderRadius: BorderRadius.circular(18),
                                   ),
                                   child: Icon(
                                     LucideIcons.bookOpen,
@@ -473,32 +714,18 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                                 ),
                                 const SizedBox(height: 6),
                                 Text(
-                                  '试试切换上方的分类与标签，或前往设置同步 Readwise 文库',
+                                  '点击右上角筛选图标调整条件，或前往设置同步 Readwise 文库',
                                   textAlign: TextAlign.center,
                                   style: TextStyle(
                                     fontSize: 13,
                                     color: palette.textSecondary,
                                   ),
                                 ),
-                                if (filter.category != null ||
-                                    filter.tag != null ||
-                                    filter.search.isNotEmpty) ...[
+                                if (hasFilters || filter.search.isNotEmpty) ...[
                                   const SizedBox(height: 16),
                                   ShadButton.outline(
                                     size: ShadButtonSize.sm,
-                                    onPressed: () {
-                                      ref
-                                          .read(
-                                              workspaceFilterProvider.notifier)
-                                          .update(
-                                            (s) => s.copyWith(
-                                              category: null,
-                                              tag: null,
-                                              search: '',
-                                              location: 'all',
-                                            ),
-                                          );
-                                    },
+                                    onPressed: _resetAllHomeFilters,
                                     child: const Text('重置筛选条件'),
                                   ),
                                 ],
@@ -509,58 +736,120 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                       ),
                     ),
                   )
-                else
-                  SliverPadding(
-                    padding: EdgeInsets.fromLTRB(
-                      horizontalPad,
-                      8,
-                      horizontalPad,
-                      24,
-                    ),
-                    sliver: SliverGrid(
-                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: columnCount,
-                        mainAxisSpacing: 16,
-                        crossAxisSpacing: 16,
-                        mainAxisExtent: 312,
-                      ),
-                      delegate: SliverChildBuilderDelegate(
-                        (context, index) {
-                          final doc = listState.items[index];
-                          final isSelected = doc.id == selectedId;
-                          return _EditorialFeedCard(
-                            key: ValueKey('feed_${doc.id}'),
-                            doc: doc,
-                            isSelected: isSelected,
-                            palette: palette,
-                            onOpen: () {
-                              ref
-                                  .read(activeDocumentProvider.notifier)
-                                  .selectDocument(doc.id);
-                              widget.onOpenDocument?.call(doc);
-                            },
-                            onArchive: () {
-                              ref
-                                  .read(documentListProvider.notifier)
-                                  .moveDocumentsOptimistic(
-                                    [doc.id],
-                                    'archive',
+                else ...[
+                  // 3. Apple Store Peek-Ahead Horizontal Hero Shelf (`今日精选`)
+                  if (showHeroShelf)
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.only(top: 4, bottom: 18),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: horizontalPad,
+                              ),
+                              child: _AppleSectionHeader(
+                                title: '今日精选',
+                                subtitle: '新鲜洞见',
+                                palette: palette,
+                                glassEnabled: glassScope.enabled,
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            SizedBox(
+                              height: isNarrowPane ? 320 : 352,
+                              child: ListView.separated(
+                                scrollDirection: Axis.horizontal,
+                                physics: const BouncingScrollPhysics(),
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: horizontalPad,
+                                ),
+                                itemCount: heroItems.length,
+                                separatorBuilder: (_, __) =>
+                                    SizedBox(width: isNarrowPane ? 13 : 16),
+                                itemBuilder: (context, idx) {
+                                  final doc = heroItems[idx];
+                                  final heroCardW = isNarrowPane
+                                      ? (width * 0.78).clamp(264.0, 316.0)
+                                      : 342.0;
+                                  return SizedBox(
+                                    width: heroCardW,
+                                    child: _AppleHeroPosterCard(
+                                      key: ValueKey('hero_${doc.id}'),
+                                      doc: doc,
+                                      colorSpec: _ApplePosterColorSpec.resolve(
+                                        idx,
+                                        palette.isDark,
+                                      ),
+                                      isSelected: doc.id == selectedId,
+                                      palette: palette,
+                                      onOpen: () => _openDoc(doc),
+                                      onLater: () => _moveDoc(doc, 'later'),
+                                      onArchive: () => _moveDoc(doc, 'archive'),
+                                    ),
                                   );
-                            },
-                            onLater: () {
-                              ref
-                                  .read(documentListProvider.notifier)
-                                  .moveDocumentsOptimistic(
-                                    [doc.id],
-                                    'later',
-                                  );
-                            },
-                          );
-                        },
-                        childCount: listState.items.length,
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
+
+                  // 4. Configurable Multi-Column Borderless Gallery Section (`探索馆藏`)
+                  if (gridItems.isNotEmpty) ...[
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          horizontalPad,
+                          showHeroShelf ? 2 : 6,
+                          horizontalPad,
+                          10,
+                        ),
+                        child: _AppleSectionHeader(
+                          title: '探索馆藏',
+                          subtitle: isNarrowPane ? '合上 $columnCount 列' : '展开 $columnCount 列',
+                          palette: palette,
+                          glassEnabled: glassScope.enabled,
+                          onTapTrailingPill: _openHomeControlSheet,
+                        ),
+                      ),
+                    ),
+                    SliverPadding(
+                      padding: EdgeInsets.fromLTRB(
+                        horizontalPad,
+                        0,
+                        horizontalPad,
+                        28,
+                      ),
+                      sliver: SliverGrid(
+                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: columnCount,
+                          mainAxisSpacing: gridGap,
+                          crossAxisSpacing: gridGap,
+                          mainAxisExtent: isCompactGridCard ? 236 : 276,
+                        ),
+                        delegate: SliverChildBuilderDelegate(
+                          (context, index) {
+                            final doc = gridItems[index];
+                            return _AppleGridStoryCard(
+                              key: ValueKey('grid_${doc.id}'),
+                              doc: doc,
+                              isSelected: doc.id == selectedId,
+                              compact: isCompactGridCard,
+                              palette: palette,
+                              onOpen: () => _openDoc(doc),
+                              onLater: () => _moveDoc(doc, 'later'),
+                              onArchive: () => _moveDoc(doc, 'archive'),
+                            );
+                          },
+                          childCount: gridItems.length,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
 
                 if (listState.isLoadingMore)
                   SliverToBoxAdapter(
@@ -587,11 +876,648 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
   }
 }
 
-/// Summoned Frosted-Glass Control Sheet housing all 4 filter/stats controls on demand:
+/// Apple Store-style crimson-coral section header (`今日精选` / `探索馆藏`) + optional quick column pill.
+class _AppleSectionHeader extends StatelessWidget {
+  final String title;
+  final String? subtitle;
+  final ReaderPalette palette;
+  final bool glassEnabled;
+  final VoidCallback? onTapTrailingPill;
+
+  const _AppleSectionHeader({
+    required this.title,
+    this.subtitle,
+    required this.palette,
+    required this.glassEnabled,
+    this.onTapTrailingPill,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final appleCrimson = palette.isDark
+        ? const Color(0xFFFF6470)
+        : const Color(0xFFD62839);
+
+    return Row(
+      children: [
+        Container(
+          padding: glassEnabled
+              ? const EdgeInsets.symmetric(horizontal: 10, vertical: 4)
+              : EdgeInsets.zero,
+          decoration: glassEnabled
+              ? BoxDecoration(
+                  color: palette.glassFill(0.86),
+                  borderRadius: BorderRadius.circular(999),
+                )
+              : null,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                title,
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: -0.2,
+                  color: appleCrimson,
+                ),
+              ),
+              if (subtitle != null && onTapTrailingPill == null) ...[
+                const SizedBox(width: 6),
+                Text(
+                  '· $subtitle',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: palette.textSecondary,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const Spacer(),
+        if (onTapTrailingPill != null && subtitle != null)
+          GestureDetector(
+            onTap: onTapTrailingPill,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              decoration: BoxDecoration(
+                color: glassEnabled
+                    ? palette.glassFill(0.86)
+                    : palette.surfaceElevated,
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    LucideIcons.layoutGrid,
+                    size: 12,
+                    color: palette.accent,
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    '$subtitle · 调整',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+/// Apple Store Chromatic Showcase Poster Card (`26pt` Continuous Squircle, Zero Border, Bold Color Block).
+class _AppleHeroPosterCard extends StatelessWidget {
+  final DocumentMeta doc;
+  final _ApplePosterColorSpec colorSpec;
+  final bool isSelected;
+  final ReaderPalette palette;
+  final VoidCallback onOpen;
+  final VoidCallback onLater;
+  final VoidCallback onArchive;
+
+  const _AppleHeroPosterCard({
+    super.key,
+    required this.doc,
+    required this.colorSpec,
+    required this.isSelected,
+    required this.palette,
+    required this.onOpen,
+    required this.onLater,
+    required this.onArchive,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final rawCover = doc.imageUrl?.trim() ?? '';
+    final summary = (doc.summary?.trim().isNotEmpty == true)
+        ? doc.summary!.trim()
+        : (doc.notes?.trim().isNotEmpty == true
+            ? doc.notes!.trim()
+            : '轻触展开 120Hz 沉浸精读与 AI 导师导读。');
+    final eyebrow = _buildEditorialEyebrow(doc);
+    final progress = doc.readingProgress.clamp(0.0, 1.0);
+    const squircle = ContinuousRectangleBorder(
+      borderRadius: BorderRadius.all(Radius.circular(52)),
+    );
+
+    return Container(
+      decoration: ShapeDecoration(
+        shape: isSelected
+            ? squircle.copyWith(
+                side: BorderSide(color: palette.accent, width: 2.2),
+              )
+            : squircle,
+        shadows: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: palette.isDark ? 0.34 : 0.14),
+            blurRadius: 22,
+            offset: const Offset(0, 10),
+          ),
+        ],
+      ),
+      child: ClipPath(
+        clipper: const ShapeBorderClipper(shape: squircle),
+        child: Material(
+          color: colorSpec.blockBg,
+          child: InkWell(
+            onTap: onOpen,
+            onLongPress: () {},
+            child: GestureDetector(
+              onLongPressStart: (details) => _showCardQuickMenu(
+                context: context,
+                globalPosition: details.globalPosition,
+                doc: doc,
+                palette: palette,
+                onLater: onLater,
+                onArchive: onArchive,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // Upper 53%: Clean Apple Showcase Visual (zero black corner stickers!)
+                  Expanded(
+                    flex: 53,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        if (rawCover.startsWith('http'))
+                          CachedNetworkImage(
+                            imageUrl: rawCover,
+                            httpHeaders: _resolveCoverHeaders(rawCover),
+                            fit: BoxFit.cover,
+                            placeholder: (_, __) => _ApplePosterArtFallback(
+                              doc: doc,
+                              spec: colorSpec,
+                            ),
+                            errorWidget: (_, __, ___) =>
+                                _ApplePosterArtFallback(
+                              doc: doc,
+                              spec: colorSpec,
+                            ),
+                          )
+                        else
+                          _ApplePosterArtFallback(
+                            doc: doc,
+                            spec: colorSpec,
+                          ),
+                        if (progress > 0.02)
+                          Positioned(
+                            left: 0,
+                            right: 0,
+                            bottom: 0,
+                            child: LinearProgressIndicator(
+                              value: progress,
+                              minHeight: 3,
+                              backgroundColor:
+                                  Colors.black.withValues(alpha: 0.16),
+                              valueColor: AlwaysStoppedAnimation<Color>(
+                                colorSpec.eyebrowColor,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+
+                  // Lower 47%: Bold Chromatic Apple Editorial Block
+                  Expanded(
+                    flex: 47,
+                    child: Container(
+                      color: colorSpec.blockBg,
+                      padding: const EdgeInsets.fromLTRB(20, 14, 18, 16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  eyebrow,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: 0.2,
+                                    color: colorSpec.eyebrowColor,
+                                  ),
+                                ),
+                              ),
+                              Builder(
+                                builder: (btnCtx) => GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTapDown: (d) => _showCardQuickMenu(
+                                    context: btnCtx,
+                                    globalPosition: d.globalPosition,
+                                    doc: doc,
+                                    palette: palette,
+                                    onLater: onLater,
+                                    onArchive: onArchive,
+                                  ),
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(left: 8),
+                                    child: Icon(
+                                      LucideIcons.ellipsis,
+                                      size: 16,
+                                      color: colorSpec.eyebrowColor
+                                          .withValues(alpha: 0.85),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 5),
+                          Text(
+                            doc.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 17,
+                              height: 1.26,
+                              letterSpacing: -0.25,
+                              fontWeight: FontWeight.w800,
+                              color: colorSpec.titleColor,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Expanded(
+                            child: Text(
+                              summary,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                height: 1.40,
+                                color: colorSpec.summaryColor,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Borderless 22pt Squircle Frosted Alabaster/Dark Story Card for Multi-Column Gallery (`2~4 列`).
+/// Uses Apple Store terracotta/coral micro-eyebrow + clean bold title + whisper-quiet context menu.
+class _AppleGridStoryCard extends StatelessWidget {
+  final DocumentMeta doc;
+  final bool isSelected;
+  final bool compact;
+  final ReaderPalette palette;
+  final VoidCallback onOpen;
+  final VoidCallback onLater;
+  final VoidCallback onArchive;
+
+  const _AppleGridStoryCard({
+    super.key,
+    required this.doc,
+    required this.isSelected,
+    required this.compact,
+    required this.palette,
+    required this.onOpen,
+    required this.onLater,
+    required this.onArchive,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final rawCover = doc.imageUrl?.trim() ?? '';
+    final summary = (doc.summary?.trim().isNotEmpty == true)
+        ? doc.summary!.trim()
+        : (doc.notes?.trim() ?? '');
+    final eyebrow = _buildEditorialEyebrow(doc);
+    final progress = doc.readingProgress.clamp(0.0, 1.0);
+    final eyebrowTone = palette.isDark
+        ? const Color(0xFFFB923C)
+        : const Color(0xFFC94A10);
+
+    return FrostedGlassSurface(
+      palette: palette,
+      borderRadius: BorderRadius.circular(22),
+      blurSigma: 22,
+      opacityBoost: 0.08,
+      isSelected: isSelected,
+      // Borderless floating Apple card look (subtle 0.6px luminous edge only)
+      customBorderColor: isSelected
+          ? palette.accent
+          : Colors.white.withValues(alpha: palette.isDark ? 0.10 : 0.65),
+      borderWidth: isSelected ? 2.0 : 0.65,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(21.5),
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            onTap: onOpen,
+            child: GestureDetector(
+              onLongPressStart: (details) => _showCardQuickMenu(
+                context: context,
+                globalPosition: details.globalPosition,
+                doc: doc,
+                palette: palette,
+                onLater: onLater,
+                onArchive: onArchive,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // Clean Rounded Top Visual
+                  SizedBox(
+                    height: compact ? 98 : 122,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        if (rawCover.startsWith('http'))
+                          CachedNetworkImage(
+                            imageUrl: rawCover,
+                            httpHeaders: _resolveCoverHeaders(rawCover),
+                            fit: BoxFit.cover,
+                            placeholder: (_, __) => _MinimalGridArtFallback(
+                              doc: doc,
+                              palette: palette,
+                            ),
+                            errorWidget: (_, __, ___) =>
+                                _MinimalGridArtFallback(
+                              doc: doc,
+                              palette: palette,
+                            ),
+                          )
+                        else
+                          _MinimalGridArtFallback(
+                            doc: doc,
+                            palette: palette,
+                          ),
+                        if (progress > 0.02)
+                          Positioned(
+                            left: 0,
+                            right: 0,
+                            bottom: 0,
+                            child: LinearProgressIndicator(
+                              value: progress,
+                              minHeight: 2.5,
+                              backgroundColor:
+                                  Colors.black.withValues(alpha: 0.14),
+                              valueColor: AlwaysStoppedAnimation<Color>(
+                                progress >= 0.95
+                                    ? palette.success
+                                    : palette.accent,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+
+                  // Airy Editorial Copy
+                  Expanded(
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        compact ? 12 : 15,
+                        compact ? 10 : 12,
+                        compact ? 12 : 15,
+                        compact ? 10 : 12,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            eyebrow,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: compact ? 10.5 : 11,
+                              fontWeight: FontWeight.w700,
+                              color: eyebrowTone,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            doc.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: compact ? 13.8 : 15,
+                              height: 1.28,
+                              letterSpacing: -0.2,
+                              fontWeight: FontWeight.w700,
+                              color: palette.textPrimary,
+                            ),
+                          ),
+                          if (summary.isNotEmpty) ...[
+                            const SizedBox(height: 5),
+                            Expanded(
+                              child: Text(
+                                summary,
+                                maxLines: compact ? 1 : 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: compact ? 11.8 : 12.4,
+                                  height: 1.38,
+                                  color: palette.textSecondary,
+                                ),
+                              ),
+                            ),
+                          ] else
+                            const Spacer(),
+                          const SizedBox(height: 4),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  doc.displayDomain,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: palette.textMuted,
+                                  ),
+                                ),
+                              ),
+                              Builder(
+                                builder: (btnCtx) => GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTapDown: (d) => _showCardQuickMenu(
+                                    context: btnCtx,
+                                    globalPosition: d.globalPosition,
+                                    doc: doc,
+                                    palette: palette,
+                                    onLater: onLater,
+                                    onArchive: onArchive,
+                                  ),
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(left: 6),
+                                    child: Icon(
+                                      LucideIcons.ellipsis,
+                                      size: 14,
+                                      color: palette.textMuted,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ApplePosterArtFallback extends StatelessWidget {
+  final DocumentMeta doc;
+  final _ApplePosterColorSpec spec;
+
+  const _ApplePosterArtFallback({
+    required this.doc,
+    required this.spec,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final clean =
+        doc.title.trim().isNotEmpty ? doc.title.trim() : doc.displayDomain;
+    final monogram =
+        clean.isNotEmpty ? String.fromCharCode(clean.runes.first) : 'R';
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [spec.topCanvasStart, spec.topCanvasEnd],
+        ),
+      ),
+      child: Stack(
+        children: [
+          Positioned(
+            right: -12,
+            bottom: -18,
+            child: Text(
+              monogram.toUpperCase(),
+              style: TextStyle(
+                fontSize: 108,
+                fontWeight: FontWeight.w900,
+                height: 1.0,
+                color: spec.monogramColor,
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(20),
+            child: Align(
+              alignment: Alignment.bottomLeft,
+              child: Text(
+                doc.displayDomain.toUpperCase(),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 1.1,
+                  color: spec.blockBg.withValues(alpha: 0.85),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MinimalGridArtFallback extends StatelessWidget {
+  final DocumentMeta doc;
+  final ReaderPalette palette;
+
+  const _MinimalGridArtFallback({
+    required this.doc,
+    required this.palette,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final clean =
+        doc.title.trim().isNotEmpty ? doc.title.trim() : doc.displayDomain;
+    final monogram =
+        clean.isNotEmpty ? String.fromCharCode(clean.runes.first) : 'R';
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            palette.accentSoft,
+            palette.surfaceElevated.withValues(alpha: 0.7),
+          ],
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Row(
+          children: [
+            Expanded(
+              child: Align(
+                alignment: Alignment.bottomLeft,
+                child: Text(
+                  doc.displayDomain.toUpperCase(),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.7,
+                    color: palette.accent,
+                  ),
+                ),
+              ),
+            ),
+            Text(
+              monogram.toUpperCase(),
+              style: TextStyle(
+                fontSize: 38,
+                fontWeight: FontWeight.w800,
+                color: palette.accent.withValues(alpha: 0.24),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Summoned Frosted-Glass Control Sheet housing:
+/// 0. Configurable Folded (`1/2 列`) & Unfolded (`2/3/4 列`) Gallery Column Selector
 /// 1. Inbox Priority toggle
-/// 2. Library Metrics & Quick Location Filter (`全部馆藏` / `收件箱待读` / `稍后读` / `精华划线` / `知识标签`)
-/// 3. 4-Category Selector (`全部 / 文章 / 视频 / 书籍与摘录`)
-/// 4. Searchable Multi-Row Tag Cloud (`全部标签` + `#标签`)
+/// 2. Library Metrics & Quick Location Filter
+/// 3. 4-Category Selector
+/// 4. Searchable Multi-Row Tag Cloud
 class _HomeFilterControlSheet extends ConsumerStatefulWidget {
   const _HomeFilterControlSheet();
 
@@ -611,9 +1537,40 @@ class _HomeFilterControlSheetState
     super.dispose();
   }
 
+  Widget _buildColumnChoiceChip({
+    required ReaderPalette palette,
+    required String label,
+    required bool active,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(9),
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: active ? palette.accent : palette.surface,
+          borderRadius: BorderRadius.circular(9),
+          border: Border.all(
+            color: active ? palette.accent : palette.border,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+            color: active ? palette.onAccent : palette.textSecondary,
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = ref.watch(paletteProvider);
+    final settings = ref.watch(settingsProvider);
     final filter = ref.watch(workspaceFilterProvider);
     final statsAsync = ref.watch(libraryStatsProvider);
     final tagsAsync = ref.watch(tagStatsProvider);
@@ -628,12 +1585,12 @@ class _HomeFilterControlSheetState
       child: ConstrainedBox(
         constraints: BoxConstraints(
           maxWidth: 640,
-          maxHeight: MediaQuery.sizeOf(context).height * 0.82,
+          maxHeight: MediaQuery.sizeOf(context).height * 0.85,
         ),
         child: FrostedGlassSurface(
           palette: palette,
           blurSigma: 28,
-          opacityBoost: 0.08,
+          opacityBoost: 0.09,
           borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
           padding: EdgeInsets.fromLTRB(18, 10, 18, 18 + bottomSafe),
           child: SingleChildScrollView(
@@ -641,7 +1598,6 @@ class _HomeFilterControlSheetState
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // Grabber handle
                 Center(
                   child: Container(
                     width: 38,
@@ -665,7 +1621,7 @@ class _HomeFilterControlSheetState
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        '筛选流与馆藏概览',
+                        '发现画廊排版与筛选概览',
                         style: TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.w800,
@@ -691,7 +1647,7 @@ class _HomeFilterControlSheetState
                                 );
                           },
                           child: const Text(
-                            '恢复默认',
+                            '重置筛选',
                             style: TextStyle(fontSize: 12),
                           ),
                         ),
@@ -708,6 +1664,102 @@ class _HomeFilterControlSheetState
                   ],
                 ),
                 const SizedBox(height: 12),
+
+                // 0. Folded / Unfolded Column Count Configurator
+                Container(
+                  padding: const EdgeInsets.all(13),
+                  decoration: BoxDecoration(
+                    color: palette.surfaceElevated.withValues(alpha: 0.65),
+                    borderRadius: BorderRadius.circular(13),
+                    border: Border.all(color: palette.border),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            LucideIcons.layoutGrid,
+                            size: 15,
+                            color: palette.accent,
+                          ),
+                          const SizedBox(width: 7),
+                          Text(
+                            '发现页卡片网格列数（实时生效）',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: palette.textPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 14,
+                        runSpacing: 10,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                '合上外屏：',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: palette.textSecondary,
+                                ),
+                              ),
+                              _buildColumnChoiceChip(
+                                palette: palette,
+                                label: '1 列',
+                                active: settings.homeFoldedColumns == 1,
+                                onTap: () => ref
+                                    .read(settingsProvider.notifier)
+                                    .updateMap({'home_folded_columns': '1'}),
+                              ),
+                              const SizedBox(width: 6),
+                              _buildColumnChoiceChip(
+                                palette: palette,
+                                label: '2 列',
+                                active: settings.homeFoldedColumns == 2,
+                                onTap: () => ref
+                                    .read(settingsProvider.notifier)
+                                    .updateMap({'home_folded_columns': '2'}),
+                              ),
+                            ],
+                          ),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                '展开大屏：',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: palette.textSecondary,
+                                ),
+                              ),
+                              for (final c in [2, 3, 4]) ...[
+                                if (c > 2) const SizedBox(width: 6),
+                                _buildColumnChoiceChip(
+                                  palette: palette,
+                                  label: '$c 列',
+                                  active: settings.homeUnfoldedColumns == c,
+                                  onTap: () => ref
+                                      .read(settingsProvider.notifier)
+                                      .updateMap({
+                                    'home_unfolded_columns': '$c',
+                                  }),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
 
                 // 1. Prioritize Inbox Toggle Row
                 Container(
@@ -882,7 +1934,7 @@ class _HomeFilterControlSheetState
                   ],
                 ),
 
-                // 4. Multi-Row Tag Cloud (zero horizontal clipping!)
+                // 4. Multi-Row Tag Cloud
                 tagsAsync.maybeWhen(
                   data: (tags) {
                     if (tags.isEmpty) return const SizedBox.shrink();
@@ -1236,443 +2288,6 @@ class _TagFilterChip extends StatelessWidget {
             ],
           ),
         ),
-      ),
-    );
-  }
-}
-
-class _EditorialFeedCard extends StatefulWidget {
-  final DocumentMeta doc;
-  final bool isSelected;
-  final ReaderPalette palette;
-  final VoidCallback onOpen;
-  final VoidCallback onArchive;
-  final VoidCallback onLater;
-
-  const _EditorialFeedCard({
-    super.key,
-    required this.doc,
-    required this.isSelected,
-    required this.palette,
-    required this.onOpen,
-    required this.onArchive,
-    required this.onLater,
-  });
-
-  @override
-  State<_EditorialFeedCard> createState() => _EditorialFeedCardState();
-}
-
-class _EditorialFeedCardState extends State<_EditorialFeedCard> {
-  bool _hovered = false;
-
-  Map<String, String> _coverHeaders(String url) {
-    final lower = url.toLowerCase();
-    if (lower.contains('qpic.cn') || lower.contains('qq.com')) {
-      return const {'Referer': 'https://mp.weixin.qq.com/'};
-    }
-    if (lower.contains('zhimg.com') || lower.contains('zhihu.com')) {
-      return const {'Referer': 'https://www.zhihu.com/'};
-    }
-    if (lower.contains('hdslb.com') || lower.contains('bilibili.com')) {
-      return const {'Referer': 'https://www.bilibili.com/'};
-    }
-    return const {};
-  }
-
-  String _locationBadgeText(String loc) {
-    switch (loc) {
-      case 'new':
-        return '收件箱';
-      case 'later':
-        return '稍后读';
-      case 'archive':
-        return '已归档';
-      case 'feed':
-        return '订阅源';
-      default:
-        return loc;
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final doc = widget.doc;
-    final palette = widget.palette;
-    final progress = doc.readingProgress.clamp(0.0, 1.0);
-    final rawCover = doc.imageUrl?.trim() ?? '';
-    final summary = (doc.summary?.trim().isNotEmpty == true)
-        ? doc.summary!.trim()
-        : (doc.notes?.trim().isNotEmpty == true
-            ? doc.notes!.trim()
-            : '点击进入原生 120Hz 精读视图，体验点选划线与 AI 深度解读。');
-
-    final readEstimate = doc.readingTime?.trim().isNotEmpty == true
-        ? doc.readingTime!.trim()
-        : (doc.wordCount > 0 ? '${(doc.wordCount / 260).ceil()} 分钟' : '');
-
-    return MouseRegion(
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: FrostedGlassSurface(
-        palette: palette,
-        borderRadius: BorderRadius.circular(14),
-        blurSigma: 22,
-        opacityBoost: 0.03,
-        isSelected: widget.isSelected,
-        customBorderColor: widget.isSelected
-            ? palette.accent
-            : (_hovered ? palette.accent.withValues(alpha: 0.5) : null),
-        child: Material(
-          color: Colors.transparent,
-          borderRadius: BorderRadius.circular(14),
-          child: InkWell(
-            onTap: widget.onOpen,
-            borderRadius: BorderRadius.circular(14),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(13),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // 1. Cover Header (128px)
-                SizedBox(
-                  height: 128,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      if (rawCover.startsWith('http'))
-                        CachedNetworkImage(
-                          imageUrl: rawCover,
-                          httpHeaders: _coverHeaders(rawCover),
-                          fit: BoxFit.cover,
-                          placeholder: (_, __) => _EditorialFallbackCover(
-                            doc: doc,
-                            palette: palette,
-                          ),
-                          errorWidget: (_, __, ___) => _EditorialFallbackCover(
-                            doc: doc,
-                            palette: palette,
-                          ),
-                        )
-                      else
-                        _EditorialFallbackCover(
-                          doc: doc,
-                          palette: palette,
-                        ),
-
-                      // Subtle top vignette for badge legibility
-                      Positioned(
-                        top: 0,
-                        left: 0,
-                        right: 0,
-                        height: 46,
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.topCenter,
-                              end: Alignment.bottomCenter,
-                              colors: [
-                                Colors.black.withValues(alpha: 0.42),
-                                Colors.transparent,
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-
-                      // Top-left & Top-right Badges
-                      Positioned(
-                        top: 8,
-                        left: 10,
-                        right: 10,
-                        child: Row(
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 7,
-                                vertical: 3,
-                              ),
-                              decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.62),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    doc.isVideo
-                                        ? LucideIcons.play
-                                        : (doc.category == 'book'
-                                            ? LucideIcons.bookOpen
-                                            : LucideIcons.fileText),
-                                    size: 11,
-                                    color: Colors.white,
-                                  ),
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    _locationBadgeText(doc.location),
-                                    style: const TextStyle(
-                                      fontSize: 10.5,
-                                      fontWeight: FontWeight.w600,
-                                      color: Colors.white,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const Spacer(),
-                            if (doc.hasBlog)
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 7,
-                                  vertical: 3,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: palette.accent.withValues(alpha: 0.9),
-                                  borderRadius: BorderRadius.circular(6),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(
-                                      LucideIcons.sparkles,
-                                      size: 10,
-                                      color: palette.onAccent,
-                                    ),
-                                    const SizedBox(width: 3),
-                                    Text(
-                                      'AI 解读',
-                                      style: TextStyle(
-                                        fontSize: 10.5,
-                                        fontWeight: FontWeight.w600,
-                                        color: palette.onAccent,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-
-                      // Bottom subtle reading progress bar
-                      if (progress > 0)
-                        Positioned(
-                          left: 0,
-                          right: 0,
-                          bottom: 0,
-                          child: LinearProgressIndicator(
-                            value: progress,
-                            minHeight: 3,
-                            backgroundColor:
-                                Colors.black.withValues(alpha: 0.25),
-                            valueColor: AlwaysStoppedAnimation<Color>(
-                              progress >= 0.95
-                                  ? palette.success
-                                  : palette.accent,
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-
-                // 2. Editorial Body
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          doc.title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 15,
-                            height: 1.35,
-                            fontWeight: FontWeight.w700,
-                            color: palette.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Expanded(
-                          child: Text(
-                            summary,
-                            maxLines: 3,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              height: 1.45,
-                              color: palette.textSecondary,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-
-                        // Footer: Domain + Highlight Badge (ONLY when > 0) + Quick Later/Archive
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Row(
-                                children: [
-                                  Flexible(
-                                    child: Text(
-                                      [
-                                        doc.displayDomain,
-                                        if (readEstimate.isNotEmpty)
-                                          readEstimate,
-                                      ].join(' · '),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 11.5,
-                                        color: palette.textMuted,
-                                      ),
-                                    ),
-                                  ),
-                                  if (doc.highlightsCount > 0) ...[
-                                    const SizedBox(width: 6),
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 6,
-                                        vertical: 2,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: palette.highlightBg('yellow'),
-                                        borderRadius: BorderRadius.circular(5),
-                                      ),
-                                      child: Text(
-                                        '🖍️ ${doc.highlightsCount}',
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w700,
-                                          color: palette.textPrimary,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            if (doc.location != 'later')
-                              Tooltip(
-                                message: '移至稍后读',
-                                child: InkWell(
-                                  onTap: widget.onLater,
-                                  borderRadius: BorderRadius.circular(6),
-                                  child: Padding(
-                                    padding: const EdgeInsets.all(5),
-                                    child: Icon(
-                                      LucideIcons.clock,
-                                      size: 14,
-                                      color: palette.textMuted,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            if (doc.location != 'archive')
-                              Tooltip(
-                                message: '归档',
-                                child: InkWell(
-                                  onTap: widget.onArchive,
-                                  borderRadius: BorderRadius.circular(6),
-                                  child: Padding(
-                                    padding: const EdgeInsets.all(5),
-                                    child: Icon(
-                                      LucideIcons.archive,
-                                      size: 14,
-                                      color: palette.textMuted,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _EditorialFallbackCover extends StatelessWidget {
-  final DocumentMeta doc;
-  final ReaderPalette palette;
-
-  const _EditorialFallbackCover({
-    required this.doc,
-    required this.palette,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final clean = doc.title.trim().isNotEmpty
-        ? doc.title.trim()
-        : doc.displayDomain;
-    final monogram =
-        clean.isNotEmpty ? String.fromCharCode(clean.runes.first) : 'R';
-
-    return Container(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            palette.accentSoft,
-            palette.surfaceElevated,
-          ],
-        ),
-      ),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.end,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  doc.displayDomain.toUpperCase(),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.8,
-                    color: palette.accent,
-                  ),
-                ),
-                if (doc.author != null && doc.author!.trim().isNotEmpty)
-                  Text(
-                    doc.author!.trim(),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: palette.textSecondary,
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          Text(
-            monogram.toUpperCase(),
-            style: TextStyle(
-              fontSize: 44,
-              fontWeight: FontWeight.w800,
-              color: palette.accent.withValues(alpha: 0.26),
-            ),
-          ),
-        ],
       ),
     );
   }
