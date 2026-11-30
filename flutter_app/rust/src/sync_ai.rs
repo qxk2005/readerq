@@ -10,9 +10,9 @@ use chrono::Utc;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::Client;
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -896,6 +896,228 @@ pub fn resolve_chat_completions_endpoint(base_url: &str) -> String {
     format!("{trimmed}/chat/completions")
 }
 
+pub fn resolve_models_endpoint(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "https://api.openai.com/v1/models".to_string();
+    }
+    for suffix in ["/chat/completions", "/completions", "/responses"] {
+        if let Some(prefix) = trimmed.strip_suffix(suffix) {
+            return format!("{}/models", prefix.trim_end_matches('/'));
+        }
+    }
+    if trimmed.ends_with("/models") {
+        return trimmed.to_string();
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        let path = parsed.path().trim_matches('/');
+        if path.is_empty() {
+            return format!("{trimmed}/v1/models");
+        }
+    }
+    format!("{trimmed}/models")
+}
+
+pub fn model_cache_key(base_url: &str) -> String {
+    format!(
+        "ai_models_cache::{}",
+        resolve_models_endpoint(base_url).to_lowercase()
+    )
+}
+
+pub fn read_cached_ai_models(conn: &Connection, base_url: &str) -> Result<Value> {
+    let key = model_cache_key(base_url);
+    let endpoint = resolve_models_endpoint(base_url);
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM sync_state WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(s) = raw {
+        if let Ok(mut val) = serde_json::from_str::<Value>(&s) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("cached".to_string(), Value::Bool(true));
+            }
+            return Ok(val);
+        }
+    }
+    Ok(json!({
+        "ok": true,
+        "cached": true,
+        "endpoint": endpoint,
+        "models": [],
+    }))
+}
+
+pub fn parse_models_response_json(val: &Value) -> Vec<Value> {
+    let items_opt = val
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.get("models").and_then(|v| v.as_array()))
+        .or_else(|| val.as_array());
+
+    let Some(items) = items_opt else {
+        return Vec::new();
+    };
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+
+    for item in items {
+        if let Some(s) = item.as_str() {
+            let id = s.trim();
+            if !id.is_empty() && seen.insert(id.to_string()) {
+                out.push(json!({
+                    "id": id,
+                }));
+            }
+            continue;
+        }
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let raw_id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .or_else(|| obj.get("model").and_then(|v| v.as_str()))
+            .or_else(|| {
+                obj.get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|n| n.strip_prefix("models/").unwrap_or(n))
+            })
+            .unwrap_or("")
+            .trim();
+        if raw_id.is_empty() || !seen.insert(raw_id.to_string()) {
+            continue;
+        }
+        let owned_by = obj
+            .get("owned_by")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let display_name = obj
+            .get("display_name")
+            .or_else(|| obj.get("displayName"))
+            .or_else(|| {
+                obj.get("name")
+                    .filter(|v| !v.as_str().unwrap_or("").starts_with("models/"))
+            })
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && *s != raw_id);
+
+        let mut entry = serde_json::Map::new();
+        entry.insert("id".to_string(), Value::String(raw_id.to_string()));
+        if let Some(owner) = owned_by {
+            entry.insert("owned_by".to_string(), Value::String(owner.to_string()));
+        }
+        if let Some(disp) = display_name {
+            entry.insert("display_name".to_string(), Value::String(disp.to_string()));
+        }
+        out.push(Value::Object(entry));
+    }
+
+    out
+}
+
+/// Enumerate available models from any OpenAI-compatible `GET /models` endpoint and persist cache locally.
+pub async fn list_ai_models(
+    client: &Client,
+    db_path: &Path,
+    base_url: &str,
+    api_key: &str,
+) -> Result<Value> {
+    let clean_key = api_key.trim();
+    let primary_endpoint = resolve_models_endpoint(base_url);
+    let started = std::time::Instant::now();
+
+    let send_get = |url: String| {
+        let mut req = client
+            .get(&url)
+            .header("Accept", "application/json")
+            .header("Accept-Encoding", "identity");
+        if !clean_key.is_empty() && !clean_key.contains('•') {
+            req = req.header("Authorization", format!("Bearer {clean_key}"));
+        }
+        req
+    };
+
+    let mut used_endpoint = primary_endpoint.clone();
+    let mut resp = send_get(primary_endpoint.clone())
+        .send()
+        .await
+        .map_err(|e| anyhow!("请求模型列表失败 ({primary_endpoint})：{e:#}"))?;
+
+    // Fallback for custom gateway subpaths where `/subpath/models` 404s -> try `/subpath/v1/models`
+    if resp.status().as_u16() == 404 && !primary_endpoint.ends_with("/v1/models") {
+        if let Some(prefix) = primary_endpoint.strip_suffix("/models") {
+            let alt = format!("{}/v1/models", prefix.trim_end_matches('/'));
+            if let Ok(alt_resp) = send_get(alt.clone()).send().await {
+                if alt_resp.status().is_success() {
+                    used_endpoint = alt;
+                    resp = alt_resp;
+                }
+            }
+        }
+    }
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body_txt = resp.text().await.unwrap_or_default();
+        if (status.as_u16() == 401 || status.as_u16() == 403)
+            && (clean_key.is_empty() || clean_key.contains('•'))
+        {
+            return Err(anyhow!("请先填写有效的 AI API Key 后自动拉取模型列表"));
+        }
+        let snippet: String = body_txt.chars().take(160).collect();
+        return Err(anyhow!(
+            "端点未返回模型列表 (HTTP {status} · {used_endpoint}){}",
+            if snippet.trim().is_empty() {
+                String::new()
+            } else {
+                format!("：{snippet}")
+            }
+        ));
+    }
+
+    let raw_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| anyhow!("读取模型列表响应失败：{e:#}"))?;
+    let parsed: Value = serde_json::from_slice(&raw_bytes)
+        .map_err(|e| anyhow!("解析模型列表 JSON 失败 ({used_endpoint})：{e}"))?;
+    let models = parse_models_response_json(&parsed);
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let fetched_at = Utc::now().to_rfc3339();
+
+    let payload = json!({
+        "ok": true,
+        "cached": false,
+        "endpoint": used_endpoint,
+        "latency_ms": latency_ms,
+        "fetched_at": fetched_at,
+        "models": models,
+    });
+
+    // Best-effort local SQLite cache (`sync_state`) so reopening Settings is instant
+    if !models.is_empty() {
+        if let Ok(conn) = open_db(db_path) {
+            let _ = conn.execute_batch("PRAGMA busy_timeout = 180;");
+            let cache_key = model_cache_key(base_url);
+            if let Ok(serialized) = serde_json::to_string(&payload) {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO sync_state (key, value) VALUES (?1, ?2)",
+                    params![cache_key, serialized],
+                );
+            }
+        }
+    }
+
+    Ok(payload)
+}
+
 fn build_chat_request_body(
     model: &str,
     messages: &[Value],
@@ -1475,4 +1697,63 @@ pub fn parse_srt_or_json_subtitles(raw: &str) -> Vec<SubtitleSegment> {
     }
     let _ = parse_tags_flexible;
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_models_endpoint_variants() {
+        assert_eq!(
+            resolve_models_endpoint("https://tokenwell.net/v1"),
+            "https://tokenwell.net/v1/models"
+        );
+        assert_eq!(
+            resolve_models_endpoint("https://tokenwell.net/v1/"),
+            "https://tokenwell.net/v1/models"
+        );
+        assert_eq!(
+            resolve_models_endpoint("https://tokenwell.net"),
+            "https://tokenwell.net/v1/models"
+        );
+        assert_eq!(
+            resolve_models_endpoint("https://openrouter.ai/api/v1/chat/completions"),
+            "https://openrouter.ai/api/v1/models"
+        );
+        assert_eq!(
+            resolve_models_endpoint("https://openrouter.ai/api/v1"),
+            "https://openrouter.ai/api/v1/models"
+        );
+        assert_eq!(
+            resolve_models_endpoint("https://example.com/v1/models"),
+            "https://example.com/v1/models"
+        );
+    }
+
+    #[test]
+    fn test_parse_models_response_formats() {
+        let openai_style = json!({
+            "object": "list",
+            "data": [
+                { "id": "deepseek-v4-flash", "owned_by": "deepseek" },
+                { "id": "gpt-4o-mini", "owned_by": "openai", "name": "GPT-4o Mini" },
+                { "id": "deepseek-v4-flash", "owned_by": "duplicate" }
+            ]
+        });
+        let parsed = parse_models_response_json(&openai_style);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0]["id"], "deepseek-v4-flash");
+        assert_eq!(parsed[1]["display_name"], "GPT-4o Mini");
+
+        let gemini_style = json!({
+            "models": [
+                { "name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro" }
+            ]
+        });
+        let parsed_gem = parse_models_response_json(&gemini_style);
+        assert_eq!(parsed_gem.len(), 1);
+        assert_eq!(parsed_gem[0]["id"], "gemini-2.5-pro");
+        assert_eq!(parsed_gem[0]["display_name"], "Gemini 2.5 Pro");
+    }
 }

@@ -225,6 +225,15 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
         "get_settings" => {
             return with_read_conn(db_path, |conn| Ok(ok_json(get_settings(conn)?)));
         }
+        "get_cached_ai_models" => {
+            let base_url = payload
+                .get("base_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("https://api.openai.com/v1");
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(sync_ai::read_cached_ai_models(conn, base_url)?))
+            });
+        }
         _ => {}
     }
 
@@ -814,6 +823,18 @@ async fn dispatch_async(
                 .unwrap_or("gpt-4o-mini");
             let client = oss_vault::build_ai_http_client()?;
             sync_ai::test_ai_connection(&client, base_url, api_key, model).await
+        }
+        "list_ai_models" => {
+            let api_key = payload
+                .get("api_key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let base_url = payload
+                .get("base_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("https://api.openai.com/v1");
+            let client = build_http_client()?;
+            sync_ai::list_ai_models(&client, &db_path, base_url, api_key).await
         }
         "test_readwise_token" => {
             let token = payload

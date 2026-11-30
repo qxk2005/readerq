@@ -9,6 +9,7 @@ import 'package:readerq/services/ios_duo_shell_service.dart';
 import 'package:readerq/state/app_providers.dart';
 import 'package:readerq/theme/reader_theme.dart';
 import 'package:readerq/ui/common/native_latex_math.dart';
+import 'package:readerq/ui/settings/ai_model_combobox.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
 
 void main() {
@@ -31,6 +32,52 @@ void main() {
         as Map<String, dynamic>;
     final stats = LibraryStats.fromJson(statsRaw);
     expect(stats.totalDocuments, equals(0));
+
+    final cachedModels = await ReaderQCoreBridge.instance.call(
+      'get_cached_ai_models',
+      {'base_url': 'https://tokenwell.net/v1'},
+    ) as Map<String, dynamic>;
+    expect(cachedModels['endpoint'], equals('https://tokenwell.net/v1/models'));
+    expect(cachedModels['models'], isA<List>());
+  });
+
+  test('AiModelCatalogHelper filters non-chat models and groups model families',
+      () {
+    expect(AiModelCatalogHelper.isNonChatModel('text-embedding-3-large'), isTrue);
+    expect(AiModelCatalogHelper.isNonChatModel('whisper-large-v3'), isTrue);
+    expect(AiModelCatalogHelper.isNonChatModel('dall-e-3'), isTrue);
+    expect(AiModelCatalogHelper.isNonChatModel('deepseek-v4-flash'), isFalse);
+    expect(AiModelCatalogHelper.isNonChatModel('claude-3-7-sonnet'), isFalse);
+    expect(AiModelCatalogHelper.isNonChatModel('o3-mini'), isFalse);
+
+    expect(
+      AiModelCatalogHelper.classifySeries(
+        const AiDiscoveredModel(id: 'deepseek-v4-flash'),
+      ),
+      equals('DeepSeek 系列'),
+    );
+    expect(
+      AiModelCatalogHelper.classifySeries(
+        const AiDiscoveredModel(id: 'o3-mini'),
+      ),
+      equals('OpenAI / GPT 系列'),
+    );
+    expect(
+      AiModelCatalogHelper.classifySeries(
+        const AiDiscoveredModel(id: 'claude-sonnet-4-20250514'),
+      ),
+      equals('Anthropic / Claude 系列'),
+    );
+    expect(
+      AiModelCatalogHelper.matchesQuery(
+        const AiDiscoveredModel(
+          id: 'deepseek-v4-flash',
+          ownedBy: 'deepseek',
+        ),
+        'deepseek flash',
+      ),
+      isTrue,
+    );
   });
 
   testWidgets(

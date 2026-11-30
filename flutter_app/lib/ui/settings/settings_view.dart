@@ -11,6 +11,7 @@ import '../../models/reader_models.dart';
 import '../../services/icloud_config_sync_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
+import 'ai_model_combobox.dart';
 
 class _MigrationReportData {
   final String sourcePath;
@@ -744,13 +745,6 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   // Tab 1: API 与 AI 引擎
   // ===========================================================================
   Widget _buildApiAndAiTab(ReaderPalette palette, AppSettings settings) {
-    const modelPresets = [
-      ('deepseek-v4-flash', 'DeepSeek-V4 Flash'),
-      ('deepseek-chat', 'DeepSeek-V3 (chat)'),
-      ('deepseek-reasoner', 'DeepSeek-R1 (reasoner)'),
-      ('gpt-4o-mini', 'GPT-4o mini'),
-    ];
-
     final isApple = IcloudConfigSyncService.instance.isApplePlatform;
 
     return Column(
@@ -1016,32 +1010,21 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                       onTap: () => setState(() {
                         _openaiBaseUrlCtrl.text =
                             'https://api.deepseek.com/v1';
-                        if (_openaiModelCtrl.text.trim() == 'gpt-4o-mini') {
-                          _openaiModelCtrl.text = 'deepseek-chat';
-                        }
                       }),
                     ),
                   ],
                 ),
                 const SizedBox(height: 14),
-                _buildLabeledInput(
+                AiModelCombobox(
                   palette: palette,
-                  label: '推理模型名称 (Model ID)',
-                  controller: _openaiModelCtrl,
-                  placeholder: 'gpt-4o-mini / deepseek-chat / deepseek-reasoner',
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: modelPresets.map((p) {
-                    return _buildPresetPill(
-                      palette: palette,
-                      label: p.$2,
-                      active: _openaiModelCtrl.text.trim() == p.$1,
-                      onTap: () => setState(() => _openaiModelCtrl.text = p.$1),
-                    );
-                  }).toList(),
+                  modelController: _openaiModelCtrl,
+                  baseUrlController: _openaiBaseUrlCtrl,
+                  apiKeyController: _openaiKeyCtrl,
+                  onModelSelected: (_) {
+                    if (_aiTestBanner != null) {
+                      setState(() => _aiTestBanner = null);
+                    }
+                  },
                 ),
                 const SizedBox(height: 20),
                 Wrap(
