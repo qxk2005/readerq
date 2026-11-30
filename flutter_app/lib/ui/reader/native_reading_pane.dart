@@ -880,55 +880,63 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     DocumentFull doc,
     ReaderPalette palette,
   ) {
-    return Wrap(
-      spacing: 8,
-      runSpacing: 8,
-      crossAxisAlignment: WrapCrossAlignment.center,
+    return Row(
       children: [
-        Container(
-          height: 32,
-          padding: const EdgeInsets.all(2.5),
-          decoration: BoxDecoration(
-            color: palette.surfaceElevated,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: palette.border),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _ModeSegmentChip(
-                label: '原文精读',
-                icon:
-                    doc.meta.isVideo ? LucideIcons.video : LucideIcons.bookOpen,
-                isSelected: _viewMode == 'reader',
-                palette: palette,
-                onTap: () => _setViewMode('reader'),
+        Expanded(
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Container(
+                height: 31,
+                padding: const EdgeInsets.all(2.5),
+                decoration: BoxDecoration(
+                  color: palette.surfaceElevated,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: palette.border),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _ModeSegmentChip(
+                      label: '精读',
+                      icon: doc.meta.isVideo
+                          ? LucideIcons.video
+                          : LucideIcons.bookOpen,
+                      isSelected: _viewMode == 'reader',
+                      palette: palette,
+                      onTap: () => _setViewMode('reader'),
+                    ),
+                    _ModeSegmentChip(
+                      label: 'AI博客',
+                      icon: LucideIcons.sparkles,
+                      isSelected: _viewMode == 'blog',
+                      badgeDot: doc.meta.hasBlog,
+                      palette: palette,
+                      onTap: () => _setViewMode('blog'),
+                    ),
+                    _ModeSegmentChip(
+                      label: '原网页',
+                      icon: LucideIcons.globe,
+                      isSelected: _viewMode == 'web',
+                      palette: palette,
+                      onTap: () => _setViewMode('web'),
+                    ),
+                  ],
+                ),
               ),
-              _ModeSegmentChip(
-                label: 'AI 深度博客',
-                icon: LucideIcons.sparkles,
-                isSelected: _viewMode == 'blog',
-                badgeDot: doc.meta.hasBlog,
-                palette: palette,
-                onTap: () => _setViewMode('blog'),
-              ),
-              _ModeSegmentChip(
-                label: '原网页',
-                icon: LucideIcons.globe,
-                isSelected: _viewMode == 'web',
-                palette: palette,
-                onTap: () => _setViewMode('web'),
-              ),
-            ],
+            ),
           ),
         ),
-        if (!doc.meta.isVideo && _viewMode == 'reader')
+        if (!doc.meta.isVideo && _viewMode == 'reader') ...[
+          const SizedBox(width: 8),
           InkWell(
             borderRadius: BorderRadius.circular(8),
             onTap: () => _setPickerMode(!_isPickerMode),
             child: Container(
-              height: 32,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
+              height: 31,
+              padding: const EdgeInsets.symmetric(horizontal: 9),
               decoration: BoxDecoration(
                 color: _isPickerMode ? palette.accentSoft : palette.surface,
                 borderRadius: BorderRadius.circular(8),
@@ -945,13 +953,13 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                     color:
                         _isPickerMode ? palette.accent : palette.textSecondary,
                   ),
-                  const SizedBox(width: 5),
+                  const SizedBox(width: 4),
                   Text(
-                    _isPickerMode ? '退出点选划线' : '点选划线',
+                    _isPickerMode ? '退出' : '划线',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight:
-                          _isPickerMode ? FontWeight.w700 : FontWeight.w500,
+                          _isPickerMode ? FontWeight.w700 : FontWeight.w600,
                       color: _isPickerMode
                           ? palette.accent
                           : palette.textSecondary,
@@ -961,6 +969,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
               ),
             ),
           ),
+        ],
       ],
     );
   }
@@ -1404,9 +1413,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                   constraints: BoxConstraints(maxWidth: settings.contentWidth),
                   child: Padding(
                     padding: EdgeInsets.fromLTRB(
-                      24,
-                      widget.hideTopToolbar ? 14 : 30,
-                      24,
+                      widget.hideTopToolbar ? 18 : 24,
+                      widget.hideTopToolbar ? 10 : 30,
+                      widget.hideTopToolbar ? 18 : 24,
                       18,
                     ),
                     child: _ArticleEditorialHeader(

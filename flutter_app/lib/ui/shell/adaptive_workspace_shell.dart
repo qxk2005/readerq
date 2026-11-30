@@ -653,6 +653,7 @@ class _AdaptiveWorkspaceShellState
                           isTabletop: isTabletop,
                         )
                       : _buildIosDuoOuterWorkspace(
+                          context: context,
                           palette: palette,
                           filter: filter,
                           activeDoc: activeDoc,
@@ -735,81 +736,90 @@ class _AdaptiveWorkspaceShellState
 
   /// iPhone duo Outer Cover Screen (`466x678 pt`):
   /// Zero bottom bar, zero sticky top bar; right-hand Liquid Glass vertical bar handles all navigation!
-  /// `AI 导师 / 划线笔记 / 文章信息` switches in-place across 100% of available width with zero wasted margin.
+  /// Strips excess ~48pt top status forehead (clock/battery live in the right vertical bar) down to a crisp `12pt` corner buffer.
   Widget _buildIosDuoOuterWorkspace({
+    required BuildContext context,
     required ReaderPalette palette,
     required WorkspaceFilter filter,
     required ActiveDocumentState activeDoc,
     required String? rightTab,
     required bool isTabletop,
   }) {
-    return SafeArea(
-      bottom: false,
-      child: activeDoc.selectedId != null
-          ? _DuoBookRightReadingStage(
-              inspectorTab: rightTab,
-              onCloseInspector: () =>
-                  ref.read(rightInspectorTabProvider.notifier).state = null,
-              readerPage: NativeReadingPane(
-                key: _sharedDuoReaderKey,
-                hideTopToolbar: true,
-                isFoldableTabletop: isTabletop,
-                onBack: () => ref
-                    .read(activeDocumentProvider.notifier)
-                    .selectDocument(null),
-              ),
-            )
-          : switch (filter.navTab) {
-              'home' => HomeFeedView(
-                  key: _sharedDuoHomeKey,
-                  compactTopPadding: true,
-                  onOpenDocument: (d) {
-                    _duoReadingOriginTab = 'home';
-                    ref
+    return MediaQuery.removePadding(
+      context: context,
+      removeTop: true,
+      child: SafeArea(
+        top: false,
+        bottom: false,
+        child: Padding(
+          padding: const EdgeInsets.only(top: 12),
+          child: activeDoc.selectedId != null
+              ? _DuoBookRightReadingStage(
+                  inspectorTab: rightTab,
+                  onCloseInspector: () =>
+                      ref.read(rightInspectorTabProvider.notifier).state = null,
+                  readerPage: NativeReadingPane(
+                    key: _sharedDuoReaderKey,
+                    hideTopToolbar: true,
+                    isFoldableTabletop: isTabletop,
+                    onBack: () => ref
                         .read(activeDocumentProvider.notifier)
-                        .selectDocument(d.id);
-                  },
-                ),
-              'library' => DocumentListPane(
-                  key: _sharedDuoLibraryKey,
-                  onDocumentSelected: (d) {
-                    _duoReadingOriginTab = 'library';
-                    ref
-                        .read(activeDocumentProvider.notifier)
-                        .selectDocument(d.id);
-                  },
-                ),
-              'zen' => ZenReadView(
-                  key: _sharedDuoZenKey,
-                  preferMainWorkspaceOnOpen: true,
-                  onOpenDocument: (d) {
-                    _duoReadingOriginTab = 'zen';
-                    ref
-                        .read(activeDocumentProvider.notifier)
-                        .selectDocument(d.id);
-                  },
-                ),
-              'review' => DailyReviewView(
-                  key: _sharedDuoReviewKey,
-                  onJumpToDocument: (docId, offset) {
-                    _duoReadingOriginTab = 'review';
-                    ref
-                        .read(activeDocumentProvider.notifier)
-                        .selectDocument(docId, jumpToOffset: offset);
-                  },
-                ),
-              'highlights' => const InspectorPanels(initialTab: 'notebook'),
-              'settings' => const SettingsView(),
-              _ => DocumentListPane(
-                  key: _sharedDuoLibraryKey,
-                  onDocumentSelected: (d) {
-                    _duoReadingOriginTab = 'library';
-                    ref
-                        .read(activeDocumentProvider.notifier)
-                        .selectDocument(d.id);
-                  },
-                ),
-            },
+                        .selectDocument(null),
+                  ),
+                )
+              : switch (filter.navTab) {
+                  'home' => HomeFeedView(
+                      key: _sharedDuoHomeKey,
+                      compactTopPadding: true,
+                      onOpenDocument: (d) {
+                        _duoReadingOriginTab = 'home';
+                        ref
+                            .read(activeDocumentProvider.notifier)
+                            .selectDocument(d.id);
+                      },
+                    ),
+                  'library' => DocumentListPane(
+                      key: _sharedDuoLibraryKey,
+                      onDocumentSelected: (d) {
+                        _duoReadingOriginTab = 'library';
+                        ref
+                            .read(activeDocumentProvider.notifier)
+                            .selectDocument(d.id);
+                      },
+                    ),
+                  'zen' => ZenReadView(
+                      key: _sharedDuoZenKey,
+                      preferMainWorkspaceOnOpen: true,
+                      onOpenDocument: (d) {
+                        _duoReadingOriginTab = 'zen';
+                        ref
+                            .read(activeDocumentProvider.notifier)
+                            .selectDocument(d.id);
+                      },
+                    ),
+                  'review' => DailyReviewView(
+                      key: _sharedDuoReviewKey,
+                      onJumpToDocument: (docId, offset) {
+                        _duoReadingOriginTab = 'review';
+                        ref
+                            .read(activeDocumentProvider.notifier)
+                            .selectDocument(docId, jumpToOffset: offset);
+                      },
+                    ),
+                  'highlights' => const InspectorPanels(initialTab: 'notebook'),
+                  'settings' => const SettingsView(),
+                  _ => DocumentListPane(
+                      key: _sharedDuoLibraryKey,
+                      onDocumentSelected: (d) {
+                        _duoReadingOriginTab = 'library';
+                        ref
+                            .read(activeDocumentProvider.notifier)
+                            .selectDocument(d.id);
+                      },
+                    ),
+                },
+        ),
+      ),
     );
   }
 

@@ -288,10 +288,11 @@ final class ReaderQDuoHostViewController: UIViewController {
     guard let activeSlot = chromeTabController.activeSlotViewController else { return }
     let slotInsets = activeSlot.view.safeAreaInsets
     let baseInsets = view.safeAreaInsets
+    // Forward ONLY horizontal vertical-bar insets (`left` / `right`) — never leak UINavigationBar's top inset!
     let extra = UIEdgeInsets(
-      top: max(0, slotInsets.top - baseInsets.top),
+      top: 0,
       left: max(0, slotInsets.left - baseInsets.left),
-      bottom: max(0, slotInsets.bottom - baseInsets.bottom),
+      bottom: 0,
       right: max(0, slotInsets.right - baseInsets.right)
     )
     if flutterVC.additionalSafeAreaInsets != extra {
@@ -317,6 +318,8 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
   private var navControllers: [String: UINavigationController] = [:]
   private var isApplyingFromFlutter = false
   private var lastReportedSignature = ""
+  private var lastBarItemsSignature = ""
+  private var keyboardObservers: [NSObjectProtocol] = []
 
   /// Guards against stale in-flight `syncWorkspaceState` echoes overwriting a fresh user tap during heavy sync!
   private var pendingUserTabLock: (tab: String, timestamp: CFTimeInterval)?
@@ -384,15 +387,35 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     }
 
     self.tabs = builtTabs
-    rebuildVerticalBarItems()
+    rebuildVerticalBarItems(force: true)
+
+    let nc = NotificationCenter.default
+    for name in [
+      UIResponder.keyboardWillShowNotification,
+      UIResponder.keyboardDidShowNotification,
+      UIResponder.keyboardWillHideNotification,
+      UIResponder.keyboardDidHideNotification,
+      UIResponder.keyboardWillChangeFrameNotification,
+    ] {
+      let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+        self?.enforceTabBarVisibilityAfterLayout()
+      }
+      keyboardObservers.append(token)
+    }
 
     registerForTraitChanges(UITraitCollection.systemTraitsAffectingVerticalBarEdge) {
       (self: Self, _) in
       self.isUnfoldedState = self.view.bounds.width >= 620.0
+      self.rebuildVerticalBarItems(force: true)
       self.syncTabBarVisibility(animated: false)
       self.reportMetricsIfChanged()
-      self.rebuildVerticalBarItems()
       self.hostOwner?.syncSafeAreaToFlutter()
+    }
+  }
+
+  deinit {
+    for token in keyboardObservers {
+      NotificationCenter.default.removeObserver(token)
     }
   }
 
@@ -401,9 +424,10 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     let nowUnfolded = view.bounds.width >= 620.0
     if nowUnfolded != isUnfoldedState {
       isUnfoldedState = nowUnfolded
-      syncTabBarVisibility(animated: false)
-      rebuildVerticalBarItems()
+      rebuildVerticalBarItems(force: true)
     }
+    // Always re-assert tab bar visibility on every layout/keyboard/dialog pass so UIKit NEVER unhides the 5 buttons!
+    syncTabBarVisibility(animated: false)
     reportMetricsIfChanged()
     hostOwner?.syncSafeAreaToFlutter()
   }
@@ -427,6 +451,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     UIImpactFeedbackGenerator(style: .light).impactOccurred()
     DuoShellBridge.shared.sendCommand("select_tab", extra: ["tab": tabId])
     rebuildVerticalBarItems()
+    syncTabBarVisibility(animated: false)
     hostOwner?.syncSafeAreaToFlutter()
   }
 
@@ -514,25 +539,50 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     }
     activeTabId = effectiveTab
 
-    syncTabBarVisibility(animated: true)
+    // Always trust physical bounds width so async frame timing can never misclassify folded vs unfolded!
+    if view.bounds.width > 0 {
+      isUnfoldedState = view.bounds.width >= 620.0
+    }
+
     rebuildVerticalBarItems()
+    syncTabBarVisibility(animated: false)
+    enforceTabBarVisibilityAfterLayout()
     hostOwner?.syncSafeAreaToFlutter()
+  }
+
+  private var shouldHideBottomFiveTabs: Bool {
+    let physicallyUnfolded = view.bounds.width > 0 ? (view.bounds.width >= 620.0) : isUnfoldedState
+    let hasInspector = !inspectorTab.isEmpty
+    return !physicallyUnfolded && (isReading || hasInspector)
   }
 
   private func syncTabBarVisibility(animated: Bool) {
     // Deterministic rule:
-    // - Folded outer cover screen (`!isUnfoldedState`): HIDE bottom-right 5 tabs throughout Reading & Highlight/AI panels (`isReading || !inspectorTab.isEmpty`); SHOW on browse lists!
-    // - Unfolded inner screen (`isUnfoldedState`): ALWAYS keep bottom-right 5 tabs visible (`false`), never flickering on scroll!
-    let hasInspector = !inspectorTab.isEmpty
-    let shouldHide = !isUnfoldedState && (isReading || hasInspector)
+    // - Folded outer cover screen (`!physicallyUnfolded`): HIDE bottom-right 5 tabs throughout Reading, Highlight/AI panels, & Edit dialogs (`isReading || !inspectorTab.isEmpty`); SHOW on browse lists!
+    // - Unfolded inner screen (`physicallyUnfolded`): ALWAYS keep bottom-right 5 tabs visible (`false`), never flickering!
+    let shouldHide = shouldHideBottomFiveTabs
     if isTabBarHidden != shouldHide {
       setTabBarHidden(shouldHide, animated: animated)
       hostOwner?.syncSafeAreaToFlutter()
     }
   }
 
+  private func enforceTabBarVisibilityAfterLayout() {
+    let target = shouldHideBottomFiveTabs
+    setTabBarHidden(target, animated: false)
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.setTabBarHidden(self.shouldHideBottomFiveTabs, animated: false)
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+      guard let self = self else { return }
+      self.setTabBarHidden(self.shouldHideBottomFiveTabs, animated: false)
+      self.hostOwner?.syncSafeAreaToFlutter()
+    }
+  }
+
   func applyScrollMinimization(_ minimized: Bool) {
-    syncTabBarVisibility(animated: true)
+    syncTabBarVisibility(animated: false)
   }
 
   // MARK: - Golden 3-Button Zero-Overflow Vertical Bar (`1 + 2 = 3` in Reading, `0 + 3 = 3` in Browse)
@@ -692,8 +742,14 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     return UIMenu(title: "", children: [toolsGroup, viewModeGroup, themeGroup, fontGroup, triageGroup])
   }
 
-  private func rebuildVerticalBarItems() {
+  private func rebuildVerticalBarItems(force: Bool = false) {
     let verticalActive = traitCollection.verticalBarEdge != .unspecified
+    let hideTabs = shouldHideBottomFiveTabs
+    let sig = "\(verticalActive)|\(isReading)|\(isUnfoldedState)|\(hideTabs)|\(leftPageCollapsed)|\(inspectorTab)|\(isTtsPlaying)|\(isSyncing)|\(viewMode)|\(hasBlog)|\(isVideo)|\(isPickerMode)|\(themeId)"
+    if !force && sig == lastBarItemsSignature {
+      return
+    }
+    lastBarItemsSignature = sig
 
     for (tabId, nav) in navControllers {
       nav.setNavigationBarHidden(!verticalActive, animated: false)
@@ -708,8 +764,9 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
       }
 
       if isReading {
-        // Strictly 3 buttons total (`1` top + `2` right = 3) -> 100% fits in 669pt height with ZERO `•••` overflow!
-        navItem.verticalBarCompressionBehavior = .prefersTabBar
+        // Only prefer tab bar when the 5-tab bar is actually meant to be visible (unfolded inner screen);
+        // on folded outer screen `hideTabs == true`, keep `.automatic` so UIKit never forces the 5-tab bar back out!
+        navItem.verticalBarCompressionBehavior = hideTabs ? .automatic : .prefersTabBar
 
         if isUnfoldedState {
           let toggleLeft = makeVerticalButton(
