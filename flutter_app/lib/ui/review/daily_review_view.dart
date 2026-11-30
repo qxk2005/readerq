@@ -9,6 +9,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../models/reader_models.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
+import '../common/masterpiece_glass.dart';
 
 /// Official Readwise + Local Rust FSRS v4.5 Dual-Engine Daily Review:
 /// - UTC+8 Accurate Streak Days (`🔥 连续打卡`), Best Streak, Today Progress, 100k+ Total Highlights, Due FSRS count
@@ -349,13 +350,14 @@ class _DailyReviewViewState extends ConsumerState<DailyReviewView> {
   Widget build(BuildContext context) {
     final palette = ref.watch(paletteProvider);
     final tagStatsAsync = ref.watch(tagStatsProvider);
+    final glassScope = MasterpieceGlassScope.of(context);
 
     return Focus(
       focusNode: _keyboardFocusNode,
       autofocus: true,
       onKeyEvent: _handleHardwareKey,
       child: ColoredBox(
-        color: palette.background,
+        color: glassScope.enabled ? Colors.transparent : palette.background,
         child: _isLoading
             ? Center(
                 child: CircularProgressIndicator(color: palette.accent),
@@ -394,85 +396,94 @@ class _DailyReviewViewState extends ConsumerState<DailyReviewView> {
     final source = _dashboard?.source ?? 'local_fsrs';
     final isOfficial = source == 'readwise_official';
 
-    return Wrap(
-      spacing: 12,
-      runSpacing: 10,
-      alignment: WrapAlignment.spaceBetween,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  '每日回顾 · 记忆复利工坊',
-                  style: TextStyle(
-                    fontSize: 21,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: -0.3,
-                    color: palette.textPrimary,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: isOfficial
-                        ? const Color(0xFF10B981).withValues(alpha: 0.16)
-                        : palette.accentSoft,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Text(
-                    isOfficial ? 'Readwise 官方队列' : 'Rust FSRS v4.5 引擎',
+    return FrostedGlassSurface(
+      palette: palette,
+      borderRadius: BorderRadius.circular(16),
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+      blurSigma: 24,
+      opacityBoost: 0.04,
+      child: Wrap(
+        spacing: 12,
+        runSpacing: 10,
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Wrap(
+                spacing: 10,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    '每日回顾 · 记忆复利工坊',
                     style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: isOfficial
-                          ? const Color(0xFF10B981)
-                          : palette.accent,
+                      fontSize: 20,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: -0.3,
+                      color: palette.textPrimary,
                     ),
                   ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 4),
-            Text(
-              '基于东八区 (UTC+8) 打卡日历与 FSRS v4.5 遗忘曲线算法，支持十万级划线毫秒级调度。',
-              style: TextStyle(fontSize: 13, color: palette.textSecondary),
-            ),
-          ],
-        ),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            ShadButton.outline(
-              size: ShadButtonSize.sm,
-              icon: _isFetchingOfficial
-                  ? SizedBox(
-                      width: 13,
-                      height: 13,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: palette.accent,
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: isOfficial
+                          ? const Color(0xFF10B981).withValues(alpha: 0.16)
+                          : palette.accentSoft,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      isOfficial ? 'Readwise 官方队列' : 'Rust FSRS v4.5 引擎',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: isOfficial
+                            ? const Color(0xFF10B981)
+                            : palette.accent,
                       ),
-                    )
-                  : const Icon(LucideIcons.cloudDownload, size: 14),
-              onPressed: _isFetchingOfficial ? null : _pullOfficialReadwiseQueue,
-              child: const Text('同步 Readwise 官方回顾'),
-            ),
-            ShadButton.ghost(
-              size: ShadButtonSize.sm,
-              icon: const Icon(LucideIcons.refreshCw, size: 14),
-              onPressed: () => _loadDashboard(tagOverride: _selectedTag),
-              child: const Text('换一组'),
-            ),
-          ],
-        ),
-      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 5),
+              Text(
+                '基于东八区 (UTC+8) 打卡日历与 FSRS v4.5 遗忘曲线算法，支持十万级划线毫秒级调度。',
+                style: TextStyle(fontSize: 13, color: palette.textSecondary),
+              ),
+            ],
+          ),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              ShadButton.outline(
+                size: ShadButtonSize.sm,
+                icon: _isFetchingOfficial
+                    ? SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: palette.accent,
+                        ),
+                      )
+                    : const Icon(LucideIcons.cloudDownload, size: 14),
+                onPressed:
+                    _isFetchingOfficial ? null : _pullOfficialReadwiseQueue,
+                child: const Text('同步 Readwise 官方回顾'),
+              ),
+              ShadButton.ghost(
+                size: ShadButtonSize.sm,
+                icon: const Icon(LucideIcons.refreshCw, size: 14),
+                onPressed: () => _loadDashboard(tagOverride: _selectedTag),
+                child: const Text('换一组'),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 
@@ -481,13 +492,12 @@ class _DailyReviewViewState extends ConsumerState<DailyReviewView> {
         ? (dash.todayReviewedCount / dash.targetCount).clamp(0.0, 1.0)
         : 0.0;
 
-    return Container(
+    return FrostedGlassSurface(
+      palette: palette,
+      borderRadius: BorderRadius.circular(16),
       padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: palette.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: palette.border),
-      ),
+      blurSigma: 22,
+      opacityBoost: 0.04,
       child: Column(
         children: [
           LayoutBuilder(
@@ -650,24 +660,24 @@ class _DailyReviewViewState extends ConsumerState<DailyReviewView> {
     required bool selected,
     required VoidCallback onTap,
   }) {
-    return InkWell(
+    return FrostedGlassSurface(
+      palette: palette,
       borderRadius: BorderRadius.circular(999),
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
-        decoration: BoxDecoration(
-          color: selected ? palette.accentSoft : palette.surface,
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(
-            color: selected ? palette.accent : palette.border,
-          ),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-            color: selected ? palette.accent : palette.textSecondary,
+      blurSigma: 16,
+      showShadow: false,
+      isSelected: selected,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+              color: selected ? palette.accent : palette.textSecondary,
+            ),
           ),
         ),
       ),
@@ -694,20 +704,12 @@ class _DailyReviewViewState extends ConsumerState<DailyReviewView> {
 
     return AnimatedSwitcher(
       duration: const Duration(milliseconds: 220),
-      child: Container(
+      child: FrostedGlassSurface(
         key: ValueKey(card.id),
-        decoration: BoxDecoration(
-          color: palette.surface,
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: palette.border),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: palette.isDark ? 0.25 : 0.05),
-              blurRadius: 24,
-              offset: const Offset(0, 8),
-            ),
-          ],
-        ),
+        palette: palette,
+        borderRadius: BorderRadius.circular(20),
+        blurSigma: 26,
+        opacityBoost: 0.05,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -1138,17 +1140,14 @@ class _DailyReviewViewState extends ConsumerState<DailyReviewView> {
     final hasAnyHighlights = (dash?.totalHighlights ?? 0) > 0;
     const emerald = Color(0xFF10B981);
 
-    return Container(
+    return FrostedGlassSurface(
+      palette: palette,
+      borderRadius: BorderRadius.circular(20),
       padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 44),
-      decoration: BoxDecoration(
-        color: palette.surface,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(
-          color: hasAnyHighlights
-              ? emerald.withValues(alpha: 0.55)
-              : palette.border,
-        ),
-      ),
+      blurSigma: 24,
+      opacityBoost: 0.05,
+      customBorderColor:
+          hasAnyHighlights ? emerald.withValues(alpha: 0.55) : null,
       child: Column(
         children: [
           Container(

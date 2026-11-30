@@ -23,6 +23,7 @@ import '../../services/ios_duo_shell_service.dart';
 import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
+import '../common/masterpiece_glass.dart';
 import '../video/video_studio_pane.dart';
 import 'inspector_panels.dart';
 
@@ -3494,17 +3495,24 @@ class _EmptyReaderGuide extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final statsAsync = ref.watch(libraryStatsProvider);
+    final glassScope = MasterpieceGlassScope.of(context);
 
     return ColoredBox(
-      color: palette.background,
+      color: glassScope.enabled ? Colors.transparent : palette.background,
       child: Center(
         child: SingleChildScrollView(
-          padding: const EdgeInsets.all(32),
+          padding: const EdgeInsets.all(28),
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 480),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
+            child: FrostedGlassSurface(
+              palette: palette,
+              borderRadius: BorderRadius.circular(20),
+              padding: const EdgeInsets.all(28),
+              blurSigma: 24,
+              opacityBoost: 0.04,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
                 Container(
                   width: 60,
                   height: 60,
@@ -3605,6 +3613,7 @@ class _EmptyReaderGuide extends ConsumerWidget {
                   ),
                 ),
               ],
+            ),
             ),
           ),
         ),

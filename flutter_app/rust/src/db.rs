@@ -1500,6 +1500,25 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
             .get("icloud_applied_ms")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0),
+        wallpaper_mode: map
+            .get("wallpaper_mode")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "daily".to_string()),
+        wallpaper_id: map
+            .get("wallpaper_id")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "vermeer_pearl".to_string()),
+        wallpaper_custom_path: map
+            .get("wallpaper_custom_path")
+            .cloned()
+            .filter(|s| !s.is_empty()),
+        wallpaper_glass_opacity: map
+            .get("wallpaper_glass_opacity")
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|v| v.clamp(0.55, 0.96))
+            .unwrap_or(0.82),
     })
 }
 

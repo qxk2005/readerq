@@ -8,6 +8,7 @@ import 'package:readerq/models/reader_models.dart';
 import 'package:readerq/services/ios_duo_shell_service.dart';
 import 'package:readerq/state/app_providers.dart';
 import 'package:readerq/theme/reader_theme.dart';
+import 'package:readerq/ui/common/masterpiece_glass.dart';
 import 'package:readerq/ui/common/native_latex_math.dart';
 import 'package:readerq/ui/settings/ai_model_combobox.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
@@ -18,7 +19,13 @@ void main() {
       final p = ReaderPalette.of(id);
       expect(p.accent, isNot(equals(p.onAccent)));
       expect(p.background, isNot(equals(p.textPrimary)));
+      expect(p.glassFill(0.82).a, closeTo(0.82, 0.01));
     }
+    expect(
+      MasterpieceGalleryCatalog.dailyArtwork(DateTime(2026, 11, 30)).id,
+      equals('vermeer_pearl'),
+    );
+    expect(MasterpieceGalleryCatalog.builtInArtworks.length, equals(8));
   });
 
   test('Rust FFI Core initializes SQLite WAL + FTS5 and executes queries',

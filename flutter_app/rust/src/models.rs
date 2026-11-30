@@ -283,8 +283,28 @@ pub struct AppSettings {
     pub icloud_last_device: Option<String>,
     #[serde(default)]
     pub icloud_applied_ms: i64,
+    #[serde(default = "default_wallpaper_mode")]
+    pub wallpaper_mode: String, // "daily" | "fixed" | "custom" | "off"
+    #[serde(default = "default_wallpaper_id")]
+    pub wallpaper_id: String,
+    #[serde(default)]
+    pub wallpaper_custom_path: Option<String>,
+    #[serde(default = "default_glass_opacity")]
+    pub wallpaper_glass_opacity: f64,
 }
 
 fn default_true_bool() -> bool {
     true
+}
+
+fn default_wallpaper_mode() -> String {
+    "daily".to_string()
+}
+
+fn default_wallpaper_id() -> String {
+    "vermeer_pearl".to_string()
+}
+
+fn default_glass_opacity() -> f64 {
+    0.82
 }

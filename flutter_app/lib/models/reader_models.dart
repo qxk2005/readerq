@@ -655,6 +655,10 @@ class AppSettings {
   final String? icloudLastSyncAt;
   final String? icloudLastDevice;
   final int icloudAppliedMs;
+  final String wallpaperMode; // daily | fixed | custom | off
+  final String wallpaperId;
+  final String? wallpaperCustomPath;
+  final double wallpaperGlassOpacity;
 
   const AppSettings({
     this.readwiseToken,
@@ -685,7 +689,13 @@ class AppSettings {
     this.icloudLastSyncAt,
     this.icloudLastDevice,
     this.icloudAppliedMs = 0,
+    this.wallpaperMode = 'daily',
+    this.wallpaperId = 'vermeer_pearl',
+    this.wallpaperCustomPath,
+    this.wallpaperGlassOpacity = 0.82,
   });
+
+  bool get isWallpaperEnabled => wallpaperMode != 'off';
 
   factory AppSettings.fromJson(Map<String, dynamic> j) {
     return AppSettings(
@@ -718,6 +728,12 @@ class AppSettings {
       icloudLastSyncAt: j['icloud_last_sync_at'] as String?,
       icloudLastDevice: j['icloud_last_device'] as String?,
       icloudAppliedMs: (j['icloud_applied_ms'] as num?)?.toInt() ?? 0,
+      wallpaperMode: (j['wallpaper_mode'] as String?) ?? 'daily',
+      wallpaperId: (j['wallpaper_id'] as String?) ?? 'vermeer_pearl',
+      wallpaperCustomPath: j['wallpaper_custom_path'] as String?,
+      wallpaperGlassOpacity:
+          ((j['wallpaper_glass_opacity'] as num?)?.toDouble() ?? 0.82)
+              .clamp(0.55, 0.96),
     );
   }
 }

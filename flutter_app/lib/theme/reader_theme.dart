@@ -158,6 +158,46 @@ class ReaderPalette {
     }
   }
 
+  /// Adaptive high-contrast optical frosted-glass card base tint tuned per reading theme:
+  /// - `sepia`: warm luminous Xuan-paper ivory (`#FCF8F0`) -> >11:1 ink contrast
+  /// - `light`: crisp alabaster crystal (`#FFFFFF`) -> >13:1 ink contrast
+  /// - `dark`: smoked obsidian (`#121318`) -> >12:1 ivory contrast
+  /// - `zen`: botanical deep jade (`#0A1B16`) -> >12:1 emerald-ivory contrast
+  Color glassFill(double baseOpacity, {double boost = 0.0}) {
+    final alpha = (baseOpacity + boost).clamp(0.52, 0.97);
+    final Color tint = switch (id) {
+      'sepia' => const Color(0xFFFCF8F0),
+      'dark' => const Color(0xFF13141A),
+      'zen' => const Color(0xFF0A1B16),
+      _ => const Color(0xFFFFFFFF),
+    };
+    return tint.withValues(alpha: alpha);
+  }
+
+  Color glassElevatedFill(double baseOpacity) {
+    final alpha = (baseOpacity + 0.07).clamp(0.62, 0.97);
+    final Color tint = switch (id) {
+      'sepia' => const Color(0xFFF7F1E4),
+      'dark' => const Color(0xFF1C1D25),
+      'zen' => const Color(0xFF112922),
+      _ => const Color(0xFFF8F8FA),
+    };
+    return tint.withValues(alpha: alpha);
+  }
+
+  Color glassSelectedFill(double baseOpacity) {
+    final alpha = (baseOpacity + 0.08).clamp(0.66, 0.97);
+    return Color.lerp(glassFill(1.0), cardSelectedBg, 0.72)!
+        .withValues(alpha: alpha);
+  }
+
+  Color get glassRimBorder {
+    if (isDark) {
+      return Colors.white.withValues(alpha: 0.16);
+    }
+    return Color.lerp(border, Colors.white, 0.58)!.withValues(alpha: 0.88);
+  }
+
   ShadThemeData toShadTheme() {
     return ShadThemeData(
       brightness: brightness,

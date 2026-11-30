@@ -8,6 +8,7 @@ import 'package:super_sliver_list/super_sliver_list.dart';
 import '../../models/reader_models.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
+import '../common/masterpiece_glass.dart';
 
 /// 120Hz virtualized document list pane supporting both Rich Card (`full`) and
 /// 40px Compact Single-Row (`slim`) modes across 100,000+ Readwise articles.
@@ -166,164 +167,188 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
     });
 
     final isSlim = docListMode == 'slim';
+    final glassScope = MasterpieceGlassScope.of(context);
 
     return ColoredBox(
-      color: palette.background,
+      color: glassScope.enabled ? Colors.transparent : palette.background,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // 1. Search Bar + Full/Slim Mode Toggle
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
-            child: Row(
+          FrostedGlassSurface(
+            palette: palette,
+            margin: glassScope.enabled
+                ? const EdgeInsets.fromLTRB(8, 6, 8, 4)
+                : EdgeInsets.zero,
+            borderRadius: glassScope.enabled
+                ? BorderRadius.circular(14)
+                : BorderRadius.zero,
+            blurSigma: 24,
+            opacityBoost: 0.05,
+            showShadow: glassScope.enabled,
+            customBorderColor:
+                glassScope.enabled ? null : Colors.transparent,
+            borderWidth: glassScope.enabled ? 0.9 : 0.0,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Expanded(
-                  child: SizedBox(
-                    height: 36,
-                    child: ShadInput(
-                      controller: _searchController,
-                      focusNode: _searchFocusNode,
-                      placeholder: Text(
-                        '搜索标题、作者、标签或全文...',
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: palette.textMuted,
-                        ),
-                      ),
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: palette.textPrimary,
-                      ),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
-                      ),
-                      prefix: Padding(
-                        padding: const EdgeInsets.only(right: 6),
-                        child: Icon(
-                          LucideIcons.search,
-                          size: 15,
-                          color: palette.textMuted,
-                        ),
-                      ),
-                      suffix: _searchController.text.isNotEmpty
-                          ? GestureDetector(
-                              onTap: _clearSearch,
-                              behavior: HitTestBehavior.opaque,
-                              child: Padding(
-                                padding: const EdgeInsets.only(left: 4),
-                                child: Icon(
-                                  LucideIcons.x,
-                                  size: 14,
-                                  color: palette.textMuted,
-                                ),
+                // 1. Search Bar + Full/Slim Mode Toggle
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: SizedBox(
+                          height: 36,
+                          child: ShadInput(
+                            controller: _searchController,
+                            focusNode: _searchFocusNode,
+                            placeholder: Text(
+                              '搜索标题、作者、标签或全文...',
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: palette.textMuted,
                               ),
-                            )
-                          : null,
-                      onChanged: _onSearchChanged,
-                    ),
+                            ),
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: palette.textPrimary,
+                            ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            prefix: Padding(
+                              padding: const EdgeInsets.only(right: 6),
+                              child: Icon(
+                                LucideIcons.search,
+                                size: 15,
+                                color: palette.textMuted,
+                              ),
+                            ),
+                            suffix: _searchController.text.isNotEmpty
+                                ? GestureDetector(
+                                    onTap: _clearSearch,
+                                    behavior: HitTestBehavior.opaque,
+                                    child: Padding(
+                                      padding: const EdgeInsets.only(left: 4),
+                                      child: Icon(
+                                        LucideIcons.x,
+                                        size: 14,
+                                        color: palette.textMuted,
+                                      ),
+                                    ),
+                                  )
+                                : null,
+                            onChanged: _onSearchChanged,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Tooltip(
+                        message: isSlim ? '切换为丰富卡片视图' : '切换为紧凑单行视图',
+                        child: ShadButton.outline(
+                          width: 36,
+                          height: 36,
+                          padding: EdgeInsets.zero,
+                          onPressed: () => ref
+                              .read(settingsProvider.notifier)
+                              .toggleDocListMode(),
+                          child: Icon(
+                            isSlim ? LucideIcons.rows2 : LucideIcons.rows3,
+                            size: 16,
+                            color: palette.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(width: 8),
-                Tooltip(
-                  message: isSlim ? '切换为丰富卡片视图' : '切换为紧凑单行视图',
-                  child: ShadButton.outline(
-                    width: 36,
-                    height: 36,
-                    padding: EdgeInsets.zero,
-                    onPressed: () =>
-                        ref.read(settingsProvider.notifier).toggleDocListMode(),
-                    child: Icon(
-                      isSlim ? LucideIcons.rows2 : LucideIcons.rows3,
-                      size: 16,
-                      color: palette.textSecondary,
-                    ),
+
+                // 2. Quick Location Filter Pills
+                SizedBox(
+                  height: 34,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    itemCount: _locationPills.length,
+                    separatorBuilder: (_, __) => const SizedBox(width: 6),
+                    itemBuilder: (context, index) {
+                      final pill = _locationPills[index];
+                      final active = filter.location == pill.id;
+                      return _LocationFilterPill(
+                        label: pill.label,
+                        icon: pill.icon,
+                        isActive: active,
+                        palette: palette,
+                        onTap: () {
+                          ref.read(workspaceFilterProvider.notifier).update(
+                                (s) => s.copyWith(location: pill.id),
+                              );
+                          if (_scrollController.hasClients) {
+                            _scrollController.jumpTo(0);
+                          }
+                        },
+                      );
+                    },
                   ),
                 ),
+
+                // 3. Active Tag / Category Filter Chips + Trash Banner
+                if (filter.tag != null ||
+                    filter.category != null ||
+                    filter.location == 'trash')
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        if (filter.category != null)
+                          _ActiveFilterChip(
+                            icon: LucideIcons.bookmark,
+                            label: _formatCategoryName(filter.category!),
+                            palette: palette,
+                            onClear: () => ref
+                                .read(workspaceFilterProvider.notifier)
+                                .update((s) => s.copyWith(category: null)),
+                          ),
+                        if (filter.tag != null)
+                          _ActiveFilterChip(
+                            icon: LucideIcons.tag,
+                            label: '#${filter.tag}',
+                            palette: palette,
+                            onClear: () => ref
+                                .read(workspaceFilterProvider.notifier)
+                                .update((s) => s.copyWith(tag: null)),
+                          ),
+                        if (filter.location == 'trash')
+                          ShadButton.destructive(
+                            size: ShadButtonSize.sm,
+                            height: 28,
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            enabled:
+                                !_isEmptyingTrash && listState.items.isNotEmpty,
+                            onPressed: () => _confirmAndEmptyTrash(palette),
+                            icon: const Padding(
+                              padding: EdgeInsets.only(right: 4),
+                              child: Icon(LucideIcons.trash2, size: 13),
+                            ),
+                            child: Text(
+                              _isEmptyingTrash ? '正在清空...' : '清空全部垃圾箱',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+
+                const SizedBox(height: 8),
+                if (!glassScope.enabled)
+                  Divider(height: 1, thickness: 1, color: palette.border),
               ],
             ),
           ),
-
-          // 2. Quick Location Filter Pills
-          SizedBox(
-            height: 34,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              itemCount: _locationPills.length,
-              separatorBuilder: (_, __) => const SizedBox(width: 6),
-              itemBuilder: (context, index) {
-                final pill = _locationPills[index];
-                final active = filter.location == pill.id;
-                return _LocationFilterPill(
-                  label: pill.label,
-                  icon: pill.icon,
-                  isActive: active,
-                  palette: palette,
-                  onTap: () {
-                    ref.read(workspaceFilterProvider.notifier).update(
-                          (s) => s.copyWith(location: pill.id),
-                        );
-                    if (_scrollController.hasClients) {
-                      _scrollController.jumpTo(0);
-                    }
-                  },
-                );
-              },
-            ),
-          ),
-
-          // 3. Active Tag / Category Filter Chips + Trash Banner
-          if (filter.tag != null ||
-              filter.category != null ||
-              filter.location == 'trash')
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 2),
-              child: Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  if (filter.category != null)
-                    _ActiveFilterChip(
-                      icon: LucideIcons.bookmark,
-                      label: _formatCategoryName(filter.category!),
-                      palette: palette,
-                      onClear: () => ref
-                          .read(workspaceFilterProvider.notifier)
-                          .update((s) => s.copyWith(category: null)),
-                    ),
-                  if (filter.tag != null)
-                    _ActiveFilterChip(
-                      icon: LucideIcons.tag,
-                      label: '#${filter.tag}',
-                      palette: palette,
-                      onClear: () => ref
-                          .read(workspaceFilterProvider.notifier)
-                          .update((s) => s.copyWith(tag: null)),
-                    ),
-                  if (filter.location == 'trash')
-                    ShadButton.destructive(
-                      size: ShadButtonSize.sm,
-                      height: 28,
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      enabled: !_isEmptyingTrash && listState.items.isNotEmpty,
-                      onPressed: () => _confirmAndEmptyTrash(palette),
-                      icon: const Padding(
-                        padding: EdgeInsets.only(right: 4),
-                        child: Icon(LucideIcons.trash2, size: 13),
-                      ),
-                      child: Text(
-                        _isEmptyingTrash ? '正在清空...' : '清空全部垃圾箱',
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-
-          const SizedBox(height: 6),
-          Divider(height: 1, thickness: 1, color: palette.border),
 
           // 4. 120Hz Virtualized SuperSliverList inside CustomScrollView
           Expanded(
@@ -409,48 +434,60 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
     if (listState.items.isEmpty) {
       return Center(
         child: Padding(
-          padding: const EdgeInsets.all(28),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: palette.surfaceElevated,
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                child: Icon(
-                  filter.location == 'trash'
-                      ? LucideIcons.trash2
-                      : LucideIcons.inbox,
-                  size: 22,
-                  color: palette.textMuted,
-                ),
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 380),
+            child: FrostedGlassSurface(
+              palette: palette,
+              borderRadius: BorderRadius.circular(16),
+              padding: const EdgeInsets.all(24),
+              blurSigma: 24,
+              opacityBoost: 0.04,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 48,
+                    height: 48,
+                    decoration: BoxDecoration(
+                      color: palette.accentSoft,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Icon(
+                      filter.location == 'trash'
+                          ? LucideIcons.trash2
+                          : LucideIcons.inbox,
+                      size: 22,
+                      color: palette.accent,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    filter.search.isNotEmpty
+                        ? '没有找到匹配「${filter.search}」的文档'
+                        : (filter.location == 'trash'
+                            ? '垃圾箱空空如也'
+                            : '当前分区暂无文档'),
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    filter.search.isNotEmpty ||
+                            filter.tag != null ||
+                            filter.category != null
+                        ? '尝试清除筛选条件或换个关键词'
+                        : '同步 Readwise 文库或添加新网页后即可在此极速浏览',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 12, color: palette.textSecondary),
+                  ),
+                ],
               ),
-              const SizedBox(height: 12),
-              Text(
-                filter.search.isNotEmpty
-                    ? '没有找到匹配「${filter.search}」的文档'
-                    : (filter.location == 'trash' ? '垃圾箱空空如也' : '当前分区暂无文档'),
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                  color: palette.textSecondary,
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                filter.search.isNotEmpty ||
-                        filter.tag != null ||
-                        filter.category != null
-                    ? '尝试清除筛选条件或换个关键词'
-                    : '同步 Readwise 文库或添加新网页后即可在此极速浏览',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 12, color: palette.textMuted),
-              ),
-            ],
+            ),
           ),
         ),
       );
@@ -699,32 +736,28 @@ class _FullDocumentCardState extends State<_FullDocumentCard> {
     ].where((s) => s.isNotEmpty).toList();
 
     return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.only(bottom: 7),
       child: MouseRegion(
         onEnter: (_) => setState(() => _isHovered = true),
         onExit: (_) => setState(() => _isHovered = false),
-        child: Material(
-          color: widget.isSelected
-              ? palette.cardSelectedBg
-              : (_isHovered ? palette.surfaceElevated : palette.surface),
-          borderRadius: BorderRadius.circular(11),
-          child: InkWell(
-            onTap: widget.onTap,
-            borderRadius: BorderRadius.circular(11),
-            child: Container(
-              padding: const EdgeInsets.fromLTRB(12, 11, 12, 10),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(11),
-                border: Border.all(
-                  color: widget.isSelected
-                      ? palette.accent.withValues(alpha: 0.65)
-                      : palette.border,
-                  width: widget.isSelected ? 1.3 : 1.0,
-                ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
+        child: FrostedGlassSurface(
+          palette: palette,
+          borderRadius: BorderRadius.circular(12),
+          blurSigma: 20,
+          opacityBoost: 0.03,
+          isSelected: widget.isSelected,
+          useElevatedTint: _isHovered && !widget.isSelected,
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(12),
+            child: InkWell(
+              onTap: widget.onTap,
+              borderRadius: BorderRadius.circular(12),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 11, 12, 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -919,6 +952,7 @@ class _FullDocumentCardState extends State<_FullDocumentCard> {
                   ),
                 ],
               ),
+              ),
             ),
           ),
         ),
@@ -956,30 +990,42 @@ class _SlimDocumentRowState extends State<_SlimDocumentRow> {
     final doc = widget.doc;
     final palette = widget.palette;
 
+    final scope = MasterpieceGlassScope.of(context);
+    final slimFill = widget.isSelected
+        ? (scope.enabled
+            ? palette.glassSelectedFill(scope.glassOpacity)
+            : palette.cardSelectedBg)
+        : (scope.enabled
+            ? palette.glassFill(
+                scope.glassOpacity,
+                boost: _isHovered ? 0.08 : 0.03,
+              )
+            : (_isHovered ? palette.surfaceElevated : Colors.transparent));
+
     return Padding(
-      padding: const EdgeInsets.only(bottom: 2),
+      padding: EdgeInsets.only(bottom: scope.enabled ? 4 : 2),
       child: MouseRegion(
         onEnter: (_) => setState(() => _isHovered = true),
         onExit: (_) => setState(() => _isHovered = false),
         child: Material(
-          color: widget.isSelected
-              ? palette.cardSelectedBg
-              : (_isHovered ? palette.surfaceElevated : Colors.transparent),
-          borderRadius: BorderRadius.circular(7),
+          color: slimFill,
+          borderRadius: BorderRadius.circular(8),
           child: InkWell(
             onTap: widget.onTap,
-            borderRadius: BorderRadius.circular(7),
+            borderRadius: BorderRadius.circular(8),
             child: Container(
               height: 40,
               padding: const EdgeInsets.symmetric(horizontal: 10),
               decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(7),
+                borderRadius: BorderRadius.circular(8),
                 border: widget.isSelected
                     ? Border.all(
-                        color: palette.accent.withValues(alpha: 0.55),
-                        width: 1,
+                        color: palette.accent.withValues(alpha: 0.65),
+                        width: 1.2,
                       )
-                    : null,
+                    : (scope.enabled
+                        ? Border.all(color: palette.glassRimBorder, width: 0.8)
+                        : null),
               ),
               child: Row(
                 children: [

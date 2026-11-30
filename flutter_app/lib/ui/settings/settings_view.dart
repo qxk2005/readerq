@@ -4,6 +4,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
@@ -11,6 +13,7 @@ import '../../models/reader_models.dart';
 import '../../services/icloud_config_sync_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
+import '../common/masterpiece_glass.dart';
 import 'ai_model_combobox.dart';
 
 class _MigrationReportData {
@@ -664,39 +667,56 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     final palette = ref.watch(paletteProvider);
     final settings = ref.watch(settingsProvider);
     final statsAsync = ref.watch(libraryStatsProvider);
+    final glassScope = MasterpieceGlassScope.of(context);
 
     return ColoredBox(
-      color: palette.background,
+      color: glassScope.enabled ? Colors.transparent : palette.background,
       child: LayoutBuilder(
         builder: (context, constraints) {
           final isCompactTabs = constraints.maxWidth < 760;
 
           return SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 22, 20, 64),
+            padding: const EdgeInsets.fromLTRB(18, 18, 18, 64),
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 980),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Text(
-                      '系统设置与六端数据中枢',
-                      style: TextStyle(
-                        fontSize: 22,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: -0.3,
-                        color: palette.textPrimary,
+                    FrostedGlassSurface(
+                      palette: palette,
+                      borderRadius: BorderRadius.circular(16),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 18,
+                        vertical: 16,
+                      ),
+                      blurSigma: 24,
+                      opacityBoost: 0.04,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '系统设置与六端数据中枢',
+                            style: TextStyle(
+                              fontSize: 21,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: -0.3,
+                              color: palette.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 5),
+                          Text(
+                            '统一管理 Readwise / AI 引擎、iCloud 与阿里云 OSS 加密同步、十万级冷存储及世界名画毛玻璃外观。',
+                            style: TextStyle(
+                              fontSize: 13,
+                              height: 1.45,
+                              color: palette.textSecondary,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(height: 6),
-                    Text(
-                      '统一管理 Readwise / DeepSeek 引擎、阿里云 OSS 端到端 AES-256-GCM 加密保险箱、十万级 Zstd 冷存储与阅读排版。',
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        color: palette.textSecondary,
-                      ),
-                    ),
-                    const SizedBox(height: 20),
+                    const SizedBox(height: 16),
 
                     ShadTabs<String>(
                       value: _selectedTab,
@@ -752,7 +772,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       children: [
         // Apple iCloud Bi-Directional Config Sync Card
         if (isApple) ...[
-          ShadCard(
+          FrostedShadCard(
+          palette: palette,
             padding: const EdgeInsets.all(20),
             title: Row(
               children: [
@@ -896,7 +917,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           const SizedBox(height: 16),
         ],
 
-        ShadCard(
+        FrostedShadCard(
+          palette: palette,
           padding: const EdgeInsets.all(22),
           title: Text(
             'Readwise Reader 数据源凭证',
@@ -954,7 +976,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           ),
         ),
         const SizedBox(height: 16),
-        ShadCard(
+        FrostedShadCard(
+          palette: palette,
           padding: const EdgeInsets.all(22),
           title: Text(
             'OpenAI / DeepSeek 兼容推理引擎',
@@ -1107,7 +1130,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           ),
 
         // AES-256-GCM Vault Card
-        ShadCard(
+        FrostedShadCard(
+          palette: palette,
           padding: const EdgeInsets.all(22),
           title: Row(
             children: [
@@ -1176,7 +1200,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         const SizedBox(height: 16),
 
         // Aliyun OSS Connection Card
-        ShadCard(
+        FrostedShadCard(
+          palette: palette,
           padding: const EdgeInsets.all(22),
           title: Text(
             '阿里云 OSS 对象存储连接参数',
@@ -1360,7 +1385,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         // Live 100k+ Engine Stats Dashboard
-        ShadCard(
+        FrostedShadCard(
+          palette: palette,
           padding: const EdgeInsets.all(22),
           title: Text(
             'Rust SQLite WAL + Zstd 十万级存储引擎实时看板',
@@ -1444,7 +1470,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         const SizedBox(height: 16),
 
         // Storage Quota & Sync Hygiene Switches
-        ShadCard(
+        FrostedShadCard(
+          palette: palette,
           padding: const EdgeInsets.all(22),
           title: Text(
             '缓存配额与纯净云端同步策略',
@@ -1544,7 +1571,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         const SizedBox(height: 16),
 
         // One-Click Lossless Legacy SQLite Migration Card
-        ShadCard(
+        FrostedShadCard(
+          palette: palette,
           padding: const EdgeInsets.all(22),
           title: Row(
             children: [
@@ -1757,8 +1785,13 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        // Museum Masterpiece & Optical Frosted Glass Studio
+        _buildMasterpieceGalleryCard(palette, settings),
+        const SizedBox(height: 16),
+
         // 4 Signature Theme Cards
-        ShadCard(
+        FrostedShadCard(
+          palette: palette,
           padding: const EdgeInsets.all(22),
           title: Text(
             '四套全场景阅读主题',
@@ -1871,7 +1904,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         const SizedBox(height: 16),
 
         // Typography & TTS Speed Sliders
-        ShadCard(
+        FrostedShadCard(
+          palette: palette,
           padding: const EdgeInsets.all(22),
           title: Text(
             '字体排版与后台听书语速',
@@ -2123,6 +2157,285 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             onChanged: onChanged,
           ),
         ],
+      ),
+    );
+  }
+
+  Future<void> _pickCustomWallpaper() async {
+    try {
+      final res = await FilePicker.platform.pickFiles(
+        dialogTitle: '选择画作或高雅壁纸图片',
+        type: FileType.image,
+      );
+      if (res == null || res.files.isEmpty) return;
+      final srcPath = res.files.first.path;
+      if (srcPath == null || srcPath.isEmpty) return;
+
+      final appDir = await getApplicationDocumentsDirectory();
+      final ext = p.extension(srcPath).isEmpty ? '.jpg' : p.extension(srcPath);
+      final destPath = p.join(
+        appDir.path,
+        'custom_masterpiece_${DateTime.now().millisecondsSinceEpoch}$ext',
+      );
+      await File(srcPath).copy(destPath);
+
+      await ref.read(settingsProvider.notifier).updateMap({
+        'wallpaper_mode': 'custom',
+        'wallpaper_custom_path': destPath,
+      });
+      _showToast('已应用自定义典藏背景画作');
+    } catch (e) {
+      _showToast('导入壁纸失败：$e', isError: true);
+    }
+  }
+
+  Widget _buildMasterpieceGalleryCard(
+    ReaderPalette palette,
+    AppSettings settings,
+  ) {
+    final activeArtwork =
+        MasterpieceGalleryCatalog.resolveActiveArtwork(settings);
+    final dailyArt = MasterpieceGalleryCatalog.dailyArtwork();
+    final pct = (settings.wallpaperGlassOpacity * 100).round();
+
+    return FrostedShadCard(
+      palette: palette,
+      padding: const EdgeInsets.all(22),
+      title: Row(
+        children: [
+          Icon(LucideIcons.sparkles, size: 18, color: palette.accent),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '世界名画画廊与光学毛玻璃背景',
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w800,
+                color: palette.textPrimary,
+              ),
+            ),
+          ),
+        ],
+      ),
+      description: Text(
+        '在发现、查询搜索、设置、禅读与回顾等非正文界面展示全出血世界名画，前景卡片采用随主题色温自适应的高对比光学毛玻璃；进入文章正文时自动恢复纯净护眼纸张。',
+        style: TextStyle(fontSize: 12.5, height: 1.48, color: palette.textSecondary),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.only(top: 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Mode selector pills
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                _buildPresetPill(
+                  palette: palette,
+                  label: '✨ 每日一画（推荐）',
+                  active: settings.wallpaperMode == 'daily',
+                  onTap: () => ref.read(settingsProvider.notifier).updateMap({
+                    'wallpaper_mode': 'daily',
+                  }),
+                ),
+                _buildPresetPill(
+                  palette: palette,
+                  label: '🖼️ 固定指定名画',
+                  active: settings.wallpaperMode == 'fixed',
+                  onTap: () => ref.read(settingsProvider.notifier).updateMap({
+                    'wallpaper_mode': 'fixed',
+                    'wallpaper_id': activeArtwork.isCustomFile
+                        ? dailyArt.id
+                        : activeArtwork.id,
+                  }),
+                ),
+                _buildPresetPill(
+                  palette: palette,
+                  label: '📷 从相册/文件导入',
+                  active: settings.wallpaperMode == 'custom',
+                  onTap: _pickCustomWallpaper,
+                ),
+                _buildPresetPill(
+                  palette: palette,
+                  label: '关闭名画背景',
+                  active: settings.wallpaperMode == 'off',
+                  onTap: () => ref.read(settingsProvider.notifier).updateMap({
+                    'wallpaper_mode': 'off',
+                  }),
+                ),
+              ],
+            ),
+
+            if (settings.isWallpaperEnabled) ...[
+              const SizedBox(height: 16),
+              _buildSliderRow(
+                palette: palette,
+                label: '前景毛玻璃底衬浓度（越高文字对比越强）',
+                valueText: '$pct%',
+                value: settings.wallpaperGlassOpacity.clamp(0.58, 0.95),
+                min: 0.58,
+                max: 0.95,
+                divisions: 37,
+                onChanged: (v) {
+                  ref.read(settingsProvider.notifier).updateMap({
+                    'wallpaper_glass_opacity': v.toStringAsFixed(2),
+                  });
+                },
+              ),
+              const SizedBox(height: 8),
+              Text(
+                '馆藏公版大师名作（轻点任意画作即可实时预览切换）：',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: palette.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 10),
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final cols = constraints.maxWidth >= 680 ? 4 : 2;
+                  const gap = 10.0;
+                  final itemW =
+                      (constraints.maxWidth - gap * (cols - 1)) / cols;
+
+                  return Wrap(
+                    spacing: gap,
+                    runSpacing: gap,
+                    children: MasterpieceGalleryCatalog.builtInArtworks.map((art) {
+                      final isCurrent = settings.isWallpaperEnabled &&
+                          !activeArtwork.isCustomFile &&
+                          activeArtwork.id == art.id;
+                      final isTodayDaily = dailyArt.id == art.id;
+
+                      return SizedBox(
+                        width: itemW,
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: () {
+                            ref.read(settingsProvider.notifier).updateMap({
+                              'wallpaper_mode': 'fixed',
+                              'wallpaper_id': art.id,
+                            });
+                          },
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 180),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: isCurrent ? palette.accent : palette.border,
+                                width: isCurrent ? 2.2 : 1.0,
+                              ),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                SizedBox(
+                                  height: 92,
+                                  child: Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      Image.asset(
+                                        art.assetPath!,
+                                        fit: BoxFit.cover,
+                                        alignment: art.focalAlignment,
+                                      ),
+                                      if (isTodayDaily)
+                                        Positioned(
+                                          left: 6,
+                                          top: 6,
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 6,
+                                              vertical: 2,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: Colors.black
+                                                  .withValues(alpha: 0.62),
+                                              borderRadius:
+                                                  BorderRadius.circular(999),
+                                            ),
+                                            child: const Text(
+                                              '今日展出',
+                                              style: TextStyle(
+                                                fontSize: 10,
+                                                fontWeight: FontWeight.w700,
+                                                color: Colors.white,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      if (isCurrent)
+                                        Positioned(
+                                          right: 6,
+                                          top: 6,
+                                          child: Container(
+                                            width: 22,
+                                            height: 22,
+                                            decoration: BoxDecoration(
+                                              color: palette.accent,
+                                              shape: BoxShape.circle,
+                                            ),
+                                            child: const Icon(
+                                              LucideIcons.check,
+                                              size: 13,
+                                              color: Colors.white,
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 9,
+                                    vertical: 7,
+                                  ),
+                                  color: palette.surfaceElevated
+                                      .withValues(alpha: 0.85),
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        art.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: isCurrent
+                                              ? FontWeight.w800
+                                              : FontWeight.w600,
+                                          color: palette.textPrimary,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 1.5),
+                                      Text(
+                                        art.artist,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: palette.textMuted,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                  );
+                },
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }

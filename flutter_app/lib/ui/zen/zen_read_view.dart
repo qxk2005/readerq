@@ -11,6 +11,7 @@ import 'package:super_sliver_list/super_sliver_list.dart';
 import '../../models/reader_models.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
+import '../common/masterpiece_glass.dart';
 
 enum _ZenStage { questionnaire, deck }
 
@@ -354,9 +355,10 @@ class _ZenReadViewState extends ConsumerState<ZenReadView>
   @override
   Widget build(BuildContext context) {
     final palette = ref.watch(paletteProvider);
+    final glassScope = MasterpieceGlassScope.of(context);
 
     return ColoredBox(
-      color: palette.background,
+      color: glassScope.enabled ? Colors.transparent : palette.background,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -493,84 +495,95 @@ class _ZenReadViewState extends ConsumerState<ZenReadView>
   }
 
   Widget _buildSanctuaryHeader(ReaderPalette palette) {
-    return Wrap(
-      spacing: 16,
-      runSpacing: 12,
-      alignment: WrapAlignment.spaceBetween,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF10B981).withValues(alpha: 0.16),
-                    borderRadius: BorderRadius.circular(10),
+    return FrostedGlassSurface(
+      palette: palette,
+      borderRadius: BorderRadius.circular(16),
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+      blurSigma: 24,
+      opacityBoost: 0.04,
+      child: Wrap(
+        spacing: 16,
+        runSpacing: 12,
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF10B981).withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: const Icon(
+                      LucideIcons.sparkles,
+                      size: 18,
+                      color: Color(0xFF10B981),
+                    ),
                   ),
-                  child: const Icon(
-                    LucideIcons.sparkles,
-                    size: 18,
-                    color: Color(0xFF10B981),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: Text(
+                      '禅阅读 · 星芒灵感圣殿',
+                      style: TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.3,
+                        color: palette.textPrimary,
+                      ),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 10),
-                Text(
-                  '禅阅读 · 星芒灵感圣殿',
-                  style: TextStyle(
-                    fontSize: 21,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: -0.3,
-                    color: palette.textPrimary,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Text(
-              _stage == _ZenStage.questionnaire
-                  ? '放下瀑布流焦虑，通过三步心境探针从万篇馆藏中唤醒最契合当下的 5 张知识星卡。'
-                  : '点击任意星卡开启沉浸禅定精读；读毕评分后卡牌将永久化为「翡翠禅定已读」印记。',
-              style: TextStyle(
-                fontSize: 13.5,
-                color: palette.textSecondary,
+                ],
               ),
-            ),
-          ],
-        ),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            if (_stage == _ZenStage.questionnaire)
-              ShadButton.outline(
-                size: ShadButtonSize.sm,
-                icon: const Icon(LucideIcons.zap, size: 14),
-                onPressed:
-                    _isDrawing ? null : () => _drawZenCards(skipAnswers: true),
-                child: const Text('跳过问答直接抽卡'),
-              )
-            else ...[
-              ShadButton.outline(
-                size: ShadButtonSize.sm,
-                icon: const Icon(LucideIcons.slidersHorizontal, size: 14),
-                onPressed: () =>
-                    setState(() => _stage = _ZenStage.questionnaire),
-                child: const Text('重设心境探针'),
-              ),
-              ShadButton(
-                size: ShadButtonSize.sm,
-                icon: const Icon(LucideIcons.refreshCw, size: 14),
-                onPressed: _isDrawing ? null : () => _drawZenCards(),
-                child: const Text('换一批星卡'),
+              const SizedBox(height: 6),
+              Text(
+                _stage == _ZenStage.questionnaire
+                    ? '放下瀑布流焦虑，通过三步心境探针从万篇馆藏中唤醒最契合当下的 5 张知识星卡。'
+                    : '点击任意星卡开启沉浸禅定精读；读毕评分后卡牌将永久化为「翡翠禅定已读」印记。',
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.45,
+                  color: palette.textSecondary,
+                ),
               ),
             ],
-          ],
-        ),
-      ],
+          ),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              if (_stage == _ZenStage.questionnaire)
+                ShadButton.outline(
+                  size: ShadButtonSize.sm,
+                  icon: const Icon(LucideIcons.zap, size: 14),
+                  onPressed: _isDrawing
+                      ? null
+                      : () => _drawZenCards(skipAnswers: true),
+                  child: const Text('跳过问答直接抽卡'),
+                )
+              else ...[
+                ShadButton.outline(
+                  size: ShadButtonSize.sm,
+                  icon: const Icon(LucideIcons.slidersHorizontal, size: 14),
+                  onPressed: () =>
+                      setState(() => _stage = _ZenStage.questionnaire),
+                  child: const Text('重设心境探针'),
+                ),
+                ShadButton(
+                  size: ShadButtonSize.sm,
+                  icon: const Icon(LucideIcons.refreshCw, size: 14),
+                  onPressed: _isDrawing ? null : () => _drawZenCards(),
+                  child: const Text('换一批星卡'),
+                ),
+              ],
+            ],
+          ),
+        ],
+      ),
     );
   }
 
@@ -653,13 +666,12 @@ class _ZenReadViewState extends ConsumerState<ZenReadView>
     ];
     final icon = stepIcons[stepIdx % stepIcons.length];
 
-    return Container(
+    return FrostedGlassSurface(
+      palette: palette,
+      borderRadius: BorderRadius.circular(16),
       padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: palette.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: palette.border),
-      ),
+      blurSigma: 24,
+      opacityBoost: 0.04,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -987,23 +999,13 @@ class _ZenReadViewState extends ConsumerState<ZenReadView>
         ? card.document.readingTime!
         : '${(card.document.wordCount / 300).ceil().clamp(1, 99)} 分钟';
 
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 260),
-      decoration: BoxDecoration(
-        color: Color.alphaBlend(spec.surfaceTint, palette.surface),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-          color: spec.borderColor,
-          width: card.isCompleted || card.rarity == 'SSR' ? 1.8 : 1.3,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: spec.primaryGlow,
-            blurRadius: card.rarity == 'SSR' || card.isCompleted ? 24 : 16,
-            offset: const Offset(0, 6),
-          ),
-        ],
-      ),
+    return FrostedGlassSurface(
+      palette: palette,
+      borderRadius: BorderRadius.circular(18),
+      blurSigma: 24,
+      opacityBoost: 0.05,
+      customBorderColor: spec.borderColor,
+      borderWidth: card.isCompleted || card.rarity == 'SSR' ? 1.8 : 1.3,
       padding: const EdgeInsets.all(20),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

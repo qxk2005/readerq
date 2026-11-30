@@ -6,6 +6,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../models/reader_models.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
+import '../common/masterpiece_glass.dart';
 
 /// Refined editorial home gallery view with adaptive 1–4 column `SliverGrid`,
 /// library metrics, Inbox Priority toggle, category tabs, and top tags bar.
@@ -104,9 +105,10 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
     final listState = ref.watch(documentListProvider);
     final selectedId =
         ref.watch(activeDocumentProvider.select((s) => s.selectedId));
+    final glassScope = MasterpieceGlassScope.of(context);
 
     return ColoredBox(
-      color: palette.background,
+      color: glassScope.enabled ? Colors.transparent : palette.background,
       child: LayoutBuilder(
         builder: (context, constraints) {
           final width = constraints.maxWidth;
@@ -131,49 +133,35 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
               key: const PageStorageKey<String>('readerq_home_feed_scroll'),
               controller: _scrollController,
               slivers: [
-                // 1. Editorial Header, Bleed-Edge Faded Metrics, Full-Row 4 Categories & Faded Top Tags
+                // 1. Museum Exhibition Placard (when Masterpiece Wallpaper is active) OR Classic Editorial Header
                 SliverToBoxAdapter(
                   child: Padding(
                     padding: EdgeInsets.only(
-                      top: widget.compactTopPadding ? 8 : (width < 640 ? 18 : 26),
+                      top: widget.compactTopPadding ? 8 : (width < 640 ? 16 : 24),
                       bottom: 12,
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        // Top Row: Greeting + Prioritize Inbox Switch
-                        Padding(
-                          padding:
-                              EdgeInsets.symmetric(horizontal: horizontalPad),
-                          child: Wrap(
-                            spacing: 16,
-                            runSpacing: 12,
-                            alignment: WrapAlignment.spaceBetween,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    _greetingByHour(),
-                                    style: TextStyle(
-                                      fontSize: width < 640 ? 22 : 26,
-                                      fontWeight: FontWeight.w800,
-                                      letterSpacing: -0.4,
-                                      color: palette.textPrimary,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    '跨越全终端的智能知识流 · 聚焦真正值得精读的内容',
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      color: palette.textMuted,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              _PrioritizeInboxToggle(
+                        if (glassScope.enabled && glassScope.artwork != null)
+                          MasterpieceExhibitionHeader(
+                            artwork: glassScope.artwork!,
+                            wallpaperMode: glassScope.wallpaperMode,
+                            horizontalPad: horizontalPad,
+                            compact: width < 560,
+                            onCycleNextArtwork: () {
+                              final nextId =
+                                  MasterpieceGalleryCatalog.nextArtworkId(
+                                glassScope.artwork!.id,
+                              );
+                              ref.read(settingsProvider.notifier).updateMap({
+                                'wallpaper_mode': 'fixed',
+                                'wallpaper_id': nextId,
+                              });
+                            },
+                            trailingToggle: Align(
+                              alignment: Alignment.centerLeft,
+                              child: _PrioritizeInboxToggle(
                                 value: filter.prioritizeInbox,
                                 palette: palette,
                                 onChanged: (val) {
@@ -184,11 +172,57 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                                       );
                                 },
                               ),
-                            ],
+                            ),
+                          )
+                        else
+                          Padding(
+                            padding:
+                                EdgeInsets.symmetric(horizontal: horizontalPad),
+                            child: Wrap(
+                              spacing: 16,
+                              runSpacing: 12,
+                              alignment: WrapAlignment.spaceBetween,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      _greetingByHour(),
+                                      style: TextStyle(
+                                        fontSize: width < 640 ? 22 : 26,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: -0.4,
+                                        color: palette.textPrimary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      '跨越全终端的智能知识流 · 聚焦真正值得精读的内容',
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        color: palette.textMuted,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                _PrioritizeInboxToggle(
+                                  value: filter.prioritizeInbox,
+                                  palette: palette,
+                                  onChanged: (val) {
+                                    ref
+                                        .read(workspaceFilterProvider.notifier)
+                                        .update(
+                                          (s) =>
+                                              s.copyWith(prioritizeInbox: val),
+                                        );
+                                  },
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
 
-                        const SizedBox(height: 16),
+                        const SizedBox(height: 14),
 
                         // Quick Library Metrics Strip (Full-bleed horizontal scroll with soft edge fade!)
                         statsAsync.when(
@@ -388,63 +422,77 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                     hasScrollBody: false,
                     child: Center(
                       child: Padding(
-                        padding: const EdgeInsets.all(32),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: 56,
-                              height: 56,
-                              decoration: BoxDecoration(
-                                color: palette.surfaceElevated,
-                                borderRadius: BorderRadius.circular(16),
-                              ),
-                              child: Icon(
-                                LucideIcons.bookOpen,
-                                size: 26,
-                                color: palette.accent,
-                              ),
+                        padding: EdgeInsets.symmetric(
+                          horizontal: horizontalPad,
+                          vertical: 28,
+                        ),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 420),
+                          child: FrostedGlassSurface(
+                            palette: palette,
+                            borderRadius: BorderRadius.circular(18),
+                            padding: const EdgeInsets.all(28),
+                            blurSigma: 24,
+                            opacityBoost: 0.04,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 56,
+                                  height: 56,
+                                  decoration: BoxDecoration(
+                                    color: palette.accentSoft,
+                                    borderRadius: BorderRadius.circular(16),
+                                  ),
+                                  child: Icon(
+                                    LucideIcons.bookOpen,
+                                    size: 26,
+                                    color: palette.accent,
+                                  ),
+                                ),
+                                const SizedBox(height: 14),
+                                Text(
+                                  '当前筛选下暂无内容',
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w700,
+                                    color: palette.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+                                Text(
+                                  '试试切换上方的分类与标签，或前往设置同步 Readwise 文库',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    color: palette.textSecondary,
+                                  ),
+                                ),
+                                if (filter.category != null ||
+                                    filter.tag != null ||
+                                    filter.search.isNotEmpty) ...[
+                                  const SizedBox(height: 16),
+                                  ShadButton.outline(
+                                    size: ShadButtonSize.sm,
+                                    onPressed: () {
+                                      ref
+                                          .read(
+                                              workspaceFilterProvider.notifier)
+                                          .update(
+                                            (s) => s.copyWith(
+                                              category: null,
+                                              tag: null,
+                                              search: '',
+                                              location: 'all',
+                                            ),
+                                          );
+                                    },
+                                    child: const Text('重置筛选条件'),
+                                  ),
+                                ],
+                              ],
                             ),
-                            const SizedBox(height: 14),
-                            Text(
-                              '当前筛选下暂无内容',
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w700,
-                                color: palette.textPrimary,
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              '试试切换上方的分类与标签，或前往设置同步 Readwise 文库',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: palette.textMuted,
-                              ),
-                            ),
-                            if (filter.category != null ||
-                                filter.tag != null ||
-                                filter.search.isNotEmpty) ...[
-                              const SizedBox(height: 16),
-                              ShadButton.outline(
-                                size: ShadButtonSize.sm,
-                                onPressed: () {
-                                  ref
-                                      .read(workspaceFilterProvider.notifier)
-                                      .update(
-                                        (s) => s.copyWith(
-                                          category: null,
-                                          tag: null,
-                                          search: '',
-                                          location: 'all',
-                                        ),
-                                      );
-                                },
-                                child: const Text('重置筛选条件'),
-                              ),
-                            ],
-                          ],
+                          ),
                         ),
                       ),
                     ),
@@ -540,13 +588,13 @@ class _PrioritizeInboxToggle extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
+    return FrostedGlassSurface(
+      palette: palette,
+      borderRadius: BorderRadius.circular(999),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      decoration: BoxDecoration(
-        color: palette.surface,
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: palette.border),
-      ),
+      blurSigma: 18,
+      opacityBoost: 0.04,
+      showShadow: false,
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -753,8 +801,16 @@ class _MetricPillCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scope = MasterpieceGlassScope.of(context);
+    final fillColor = scope.enabled
+        ? palette.glassFill(scope.glassOpacity, boost: 0.06)
+        : palette.surface;
+    final borderColor = highlightAccent
+        ? palette.accent.withValues(alpha: 0.55)
+        : (scope.enabled ? palette.glassRimBorder : palette.border);
+
     return Material(
-      color: palette.surface,
+      color: fillColor,
       borderRadius: BorderRadius.circular(11),
       child: InkWell(
         onTap: onTap,
@@ -766,11 +822,7 @@ class _MetricPillCard extends StatelessWidget {
           ),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(11),
-            border: Border.all(
-              color: highlightAccent
-                  ? palette.accent.withValues(alpha: 0.4)
-                  : palette.border,
-            ),
+            border: Border.all(color: borderColor, width: 0.95),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
@@ -862,31 +914,37 @@ class _CategoryTabChip extends StatelessWidget {
       ],
     );
 
+    final scope = MasterpieceGlassScope.of(context);
+    final inactiveFill = scope.enabled
+        ? palette.glassFill(scope.glassOpacity, boost: 0.06)
+        : palette.surface;
+    final inactiveBorder =
+        scope.enabled ? palette.glassRimBorder : palette.border;
+
     return Material(
       color: Colors.transparent,
       child: InkWell(
         onTap: onTap,
         borderRadius: BorderRadius.circular(9),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 150),
-          alignment: Alignment.center,
+        child: FrostedGlassSurface(
+          palette: palette,
+          borderRadius: BorderRadius.circular(9),
+          blurSigma: 18,
+          showShadow: false,
+          customFillColor: isActive ? palette.accent : inactiveFill,
+          customBorderColor: isActive ? palette.accent : inactiveBorder,
           padding: EdgeInsets.symmetric(
             horizontal: compact ? 6 : 14,
             vertical: 7,
           ),
-          decoration: BoxDecoration(
-            color: isActive ? palette.accent : palette.surface,
-            borderRadius: BorderRadius.circular(9),
-            border: Border.all(
-              color: isActive ? palette.accent : palette.border,
-            ),
+          child: Center(
+            child: compact
+                ? FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: content,
+                  )
+                : content,
           ),
-          child: compact
-              ? FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: content,
-                )
-              : content,
         ),
       ),
     );
@@ -910,6 +968,18 @@ class _TagFilterChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scope = MasterpieceGlassScope.of(context);
+    final fill = isActive
+        ? (scope.enabled
+            ? palette.glassSelectedFill(scope.glassOpacity)
+            : palette.accentSoft)
+        : (scope.enabled
+            ? palette.glassFill(scope.glassOpacity, boost: 0.05)
+            : palette.surfaceElevated);
+    final borderCol = isActive
+        ? palette.accent
+        : (scope.enabled ? palette.glassRimBorder : palette.border);
+
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -918,11 +988,9 @@ class _TagFilterChip extends StatelessWidget {
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
           decoration: BoxDecoration(
-            color: isActive ? palette.accentSoft : palette.surfaceElevated,
+            color: fill,
             borderRadius: BorderRadius.circular(999),
-            border: Border.all(
-              color: isActive ? palette.accent : palette.border,
-            ),
+            border: Border.all(color: borderCol, width: 0.95),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
@@ -1026,38 +1094,25 @@ class _EditorialFeedCardState extends State<_EditorialFeedCard> {
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
-      child: Material(
-        color: widget.isSelected ? palette.cardSelectedBg : palette.surface,
+      child: FrostedGlassSurface(
+        palette: palette,
         borderRadius: BorderRadius.circular(14),
-        child: InkWell(
-          onTap: widget.onOpen,
+        blurSigma: 22,
+        opacityBoost: 0.03,
+        isSelected: widget.isSelected,
+        customBorderColor: widget.isSelected
+            ? palette.accent
+            : (_hovered ? palette.accent.withValues(alpha: 0.5) : null),
+        child: Material(
+          color: Colors.transparent,
           borderRadius: BorderRadius.circular(14),
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 160),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: widget.isSelected
-                    ? palette.accent
-                    : (_hovered
-                        ? palette.accent.withValues(alpha: 0.45)
-                        : palette.border),
-                width: widget.isSelected ? 1.5 : 1.0,
-              ),
-              boxShadow: _hovered
-                  ? [
-                      BoxShadow(
-                        color: Colors.black
-                            .withValues(alpha: palette.isDark ? 0.28 : 0.06),
-                        blurRadius: 16,
-                        offset: const Offset(0, 6),
-                      ),
-                    ]
-                  : const [],
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+          child: InkWell(
+            onTap: widget.onOpen,
+            borderRadius: BorderRadius.circular(14),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(13),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 // 1. Cover Header (128px)
                 SizedBox(
@@ -1320,6 +1375,7 @@ class _EditorialFeedCardState extends State<_EditorialFeedCard> {
                   ),
                 ),
               ],
+            ),
             ),
           ),
         ),

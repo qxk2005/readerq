@@ -12,6 +12,7 @@ import '../../services/ios_duo_shell_service.dart';
 import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
+import '../common/masterpiece_glass.dart';
 import '../home/home_feed_view.dart';
 import '../library/document_list_pane.dart';
 import '../reader/inspector_panels.dart';
@@ -309,80 +310,91 @@ class _AdaptiveWorkspaceShellState
   Future<void> _showSaveUrlDialog() async {
     final ctrl = TextEditingController();
     final palette = ref.read(paletteProvider);
+    final settings = ref.read(settingsProvider);
     bool saving = false;
 
     await showDialog<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) => Dialog(
-          backgroundColor: palette.surface,
-          shape: RoundedCornerShapeBorder(palette.border),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 460),
-            child: Padding(
-              padding: const EdgeInsets.all(22),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Icon(LucideIcons.plus, size: 18, color: palette.accent),
-                      const SizedBox(width: 8),
-                      Text(
-                        '收录网页或视频链接',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          color: palette.textPrimary,
+      builder: (ctx) => MasterpieceGlassScope(
+        enabled: settings.isWallpaperEnabled,
+        glassOpacity: settings.wallpaperGlassOpacity,
+        wallpaperMode: settings.wallpaperMode,
+        child: StatefulBuilder(
+          builder: (ctx, setModalState) => Dialog(
+            backgroundColor: Colors.transparent,
+            elevation: 0,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: FrostedGlassSurface(
+                palette: palette,
+                blurSigma: 28,
+                opacityBoost: 0.05,
+                borderRadius: BorderRadius.circular(18),
+                padding: const EdgeInsets.all(22),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(LucideIcons.plus, size: 18, color: palette.accent),
+                        const SizedBox(width: 8),
+                        Text(
+                          '收录网页或视频链接',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            color: palette.textPrimary,
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 14),
-                  ShadInput(
-                    controller: ctrl,
-                    placeholder: const Text(
-                        'https://... (支持微信公众号、博客、论文、YouTube、B站)'),
-                  ),
-                  const SizedBox(height: 16),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      ShadButton.outline(
-                        onPressed: saving ? null : () => Navigator.pop(ctx),
-                        child: const Text('取消'),
-                      ),
-                      const SizedBox(width: 10),
-                      ShadButton(
-                        onPressed: saving
-                            ? null
-                            : () async {
-                                final url = ctrl.text.trim();
-                                if (url.isEmpty) return;
-                                setModalState(() => saving = true);
-                                try {
-                                  final task = ReaderQCoreBridge.instance
-                                      .invokeStream('save_url', {'url': url});
-                                  await task.result;
-                                  ref
-                                      .read(libraryRefreshTickProvider.notifier)
-                                      .state++;
-                                  if (ctx.mounted) Navigator.pop(ctx);
-                                } catch (e) {
-                                  setModalState(() => saving = false);
-                                  if (ctx.mounted) {
-                                    ScaffoldMessenger.of(ctx).showSnackBar(
-                                      SnackBar(content: Text('保存失败: $e')),
-                                    );
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    ShadInput(
+                      controller: ctrl,
+                      placeholder: const Text(
+                          'https://... (支持微信公众号、博客、论文、YouTube、B站)'),
+                    ),
+                    const SizedBox(height: 16),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        ShadButton.outline(
+                          onPressed: saving ? null : () => Navigator.pop(ctx),
+                          child: const Text('取消'),
+                        ),
+                        const SizedBox(width: 10),
+                        ShadButton(
+                          onPressed: saving
+                              ? null
+                              : () async {
+                                  final url = ctrl.text.trim();
+                                  if (url.isEmpty) return;
+                                  setModalState(() => saving = true);
+                                  try {
+                                    final task = ReaderQCoreBridge.instance
+                                        .invokeStream('save_url', {'url': url});
+                                    await task.result;
+                                    ref
+                                        .read(
+                                            libraryRefreshTickProvider.notifier)
+                                        .state++;
+                                    if (ctx.mounted) Navigator.pop(ctx);
+                                  } catch (e) {
+                                    setModalState(() => saving = false);
+                                    if (ctx.mounted) {
+                                      ScaffoldMessenger.of(ctx).showSnackBar(
+                                        SnackBar(content: Text('保存失败: $e')),
+                                      );
+                                    }
                                   }
-                                }
-                              },
-                        child: Text(saving ? '正在收录...' : '保存到 Readwise'),
-                      ),
-                    ],
-                  ),
-                ],
+                                },
+                          child: Text(saving ? '正在收录...' : '保存到 Readwise'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -611,6 +623,13 @@ class _AdaptiveWorkspaceShellState
     final isCompactPhone =
         !isIosDuoMode && size.width < 600 && verticalHinge == null;
 
+    final activeArtwork =
+        MasterpieceGalleryCatalog.resolveActiveArtwork(settings);
+    final bool showMasterpieceCanvas = settings.isWallpaperEnabled &&
+        (activeDoc.selectedId == null ||
+            (isDuoUnfolded && !duoLeftCollapsed) ||
+            (!isIosDuoMode && !isCompactPhone));
+
     return PopScope(
       canPop: activeDoc.selectedId == null &&
           (!isIosDuoMode || rightTab == null),
@@ -622,65 +641,86 @@ class _AdaptiveWorkspaceShellState
           ref.read(activeDocumentProvider.notifier).selectDocument(null);
         }
       },
-      child: Scaffold(
-        backgroundColor: palette.background,
-        // Never show bottom bar on iPhone duo — right-hand Liquid Glass vertical bar owns navigation!
-        bottomNavigationBar: isCompactPhone && activeDoc.selectedId == null
-            ? _CompactCapsuleBottomBar(
-                palette: palette,
-                currentTab: filter.navTab,
-                onSelectTab: (tab) {
-                  ref.read(workspaceFilterProvider.notifier).update(
-                        (s) => s.copyWith(navTab: tab),
-                      );
-                },
-              )
-            : null,
-        body: Stack(
-          children: [
-            Positioned.fill(
-              child: isIosDuoMode
-                  ? (isDuoUnfolded
-                      ? _buildIosDuoUnfoldedBookWorkspace(
-                          mq: mq,
-                          palette: palette,
-                          filter: filter,
-                          activeDoc: activeDoc,
-                          rightTab: rightTab,
-                          leftPageCollapsed: duoLeftCollapsed,
-                          duoState: duoState,
-                          hinge: verticalHinge,
-                          isTabletop: isTabletop,
-                        )
-                      : _buildIosDuoOuterWorkspace(
-                          context: context,
-                          palette: palette,
-                          filter: filter,
-                          activeDoc: activeDoc,
-                          rightTab: rightTab,
-                          isTabletop: isTabletop,
-                        ))
-                  : isCompactPhone
-                      ? _buildCompactPhoneStack(
-                          palette, filter, activeDoc, isTabletop)
-                      : verticalHinge != null
-                          ? _buildFoldableHingeSplitLayout(
-                              palette: palette,
-                              filter: filter,
-                              activeDoc: activeDoc,
-                              hinge: verticalHinge,
-                              isTabletop: isTabletop,
-                            )
-                          : _buildDesktopAndTabletWorkspace(
-                              palette: palette,
-                              filter: filter,
-                              activeDoc: activeDoc,
-                              sidebarCollapsed: sidebarCollapsed,
-                              rightTab: rightTab,
-                              isTabletop: isTabletop,
-                              screenWidth: size.width,
-                            ),
-            ),
+      child: MasterpieceGlassScope(
+        enabled: showMasterpieceCanvas,
+        glassOpacity: settings.wallpaperGlassOpacity,
+        artwork: activeArtwork,
+        wallpaperMode: settings.wallpaperMode,
+        child: Scaffold(
+          backgroundColor: palette.background,
+          // Never show bottom bar on iPhone duo — right-hand Liquid Glass vertical bar owns navigation!
+          bottomNavigationBar: isCompactPhone && activeDoc.selectedId == null
+              ? _CompactCapsuleBottomBar(
+                  palette: palette,
+                  currentTab: filter.navTab,
+                  onSelectTab: (tab) {
+                    ref.read(workspaceFilterProvider.notifier).update(
+                          (s) => s.copyWith(navTab: tab),
+                        );
+                  },
+                )
+              : null,
+          body: Stack(
+            children: [
+              // Layer 0: Full-bleed World Masterpiece Canvas (extends beneath iOS 27 Liquid Glass Vertical Bar!)
+              if (settings.isWallpaperEnabled)
+                Positioned.fill(
+                  child: AnimatedOpacity(
+                    duration: const Duration(milliseconds: 340),
+                    curve: Curves.easeOutCubic,
+                    opacity: showMasterpieceCanvas ? 1.0 : 0.0,
+                    child: IgnorePointer(
+                      child: MasterpieceStageBackground(
+                        artwork: activeArtwork,
+                        palette: palette,
+                      ),
+                    ),
+                  ),
+                ),
+
+              Positioned.fill(
+                child: isIosDuoMode
+                    ? (isDuoUnfolded
+                        ? _buildIosDuoUnfoldedBookWorkspace(
+                            mq: mq,
+                            palette: palette,
+                            filter: filter,
+                            activeDoc: activeDoc,
+                            rightTab: rightTab,
+                            leftPageCollapsed: duoLeftCollapsed,
+                            duoState: duoState,
+                            hinge: verticalHinge,
+                            isTabletop: isTabletop,
+                          )
+                        : _buildIosDuoOuterWorkspace(
+                            context: context,
+                            palette: palette,
+                            filter: filter,
+                            activeDoc: activeDoc,
+                            rightTab: rightTab,
+                            isTabletop: isTabletop,
+                          ))
+                    : isCompactPhone
+                        ? _buildCompactPhoneStack(
+                            palette, filter, activeDoc, isTabletop)
+                        : verticalHinge != null
+                            ? _buildFoldableHingeSplitLayout(
+                                palette: palette,
+                                filter: filter,
+                                activeDoc: activeDoc,
+                                hinge: verticalHinge,
+                                isTabletop: isTabletop,
+                              )
+                            : _buildDesktopAndTabletWorkspace(
+                                palette: palette,
+                                filter: filter,
+                                activeDoc: activeDoc,
+                                sidebarCollapsed: sidebarCollapsed,
+                                rightTab: rightTab,
+                                isTabletop: isTabletop,
+                                screenWidth: size.width,
+                              ),
+              ),
 
             // Bottom-Left Sync Progress Pill (never covers top search inputs, page titles, or right vertical bar!)
             if (syncState.isSyncing)
@@ -728,7 +768,8 @@ class _AdaptiveWorkspaceShellState
                 },
               ),
             ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -755,6 +796,7 @@ class _AdaptiveWorkspaceShellState
           padding: const EdgeInsets.only(top: 12),
           child: activeDoc.selectedId != null
               ? _DuoBookRightReadingStage(
+                  palette: palette,
                   inspectorTab: rightTab,
                   onCloseInspector: () =>
                       ref.read(rightInspectorTabProvider.notifier).state = null,
@@ -881,6 +923,7 @@ class _AdaptiveWorkspaceShellState
     }
 
     final rightBookPage = _DuoBookRightReadingStage(
+      palette: palette,
       inspectorTab: rightTab,
       onCloseInspector: () =>
           ref.read(rightInspectorTabProvider.notifier).state = null,
@@ -892,9 +935,12 @@ class _AdaptiveWorkspaceShellState
     );
 
     if (leftPageCollapsed) {
-      return SafeArea(
-        bottom: false,
-        child: rightBookPage,
+      return ColoredBox(
+        color: palette.background,
+        child: SafeArea(
+          bottom: false,
+          child: rightBookPage,
+        ),
       );
     }
 
@@ -925,55 +971,102 @@ class _AdaptiveWorkspaceShellState
       },
     );
 
-    return SafeArea(
-      bottom: false,
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final availW = constraints.maxWidth;
-          final fullSceneW = availW + mq.padding.left + mq.padding.right;
-          final physicalFoldCenterX =
-              hinge?.bounds.center.dx ?? (fullSceneW * 0.5);
-          final minCompanion = (availW * 0.34).clamp(220.0, 280.0);
-          final maxCompanion = (availW * 0.58).clamp(minCompanion, 520.0);
+    return LayoutBuilder(
+      builder: (context, fullConstraints) {
+        final fullSceneW = fullConstraints.maxWidth;
+        final availW =
+            (fullSceneW - mq.padding.left - mq.padding.right).clamp(320.0, fullSceneW);
+        final physicalFoldCenterX =
+            hinge?.bounds.center.dx ?? (fullSceneW * 0.5);
+        final minCompanion = (availW * 0.34).clamp(220.0, 280.0);
+        final maxCompanion = (availW * 0.58).clamp(minCompanion, 520.0);
 
-          // If user rotates 180° left-handed (`isLeading`), mirror so Reader stays next to the thumb's vertical bar!
-          if (duoState.isLeading) {
-            final rightCompanionWidth = (fullSceneW -
-                    physicalFoldCenterX -
-                    mq.padding.right -
-                    gutterWidth * 0.5 -
-                    _duoSplitDelta)
-                .clamp(minCompanion, maxCompanion);
-            return Row(
-              children: [
-                Expanded(child: rightBookPage),
-                foldCreaseGutter,
-                SizedBox(
-                  width: rightCompanionWidth,
-                  child: companionPage,
-                ),
-              ],
-            );
-          }
-
-          final naturalLeftPageWidth = (physicalFoldCenterX -
-                  mq.padding.left -
-                  gutterWidth * 0.5 +
+        // If user rotates 180° left-handed (`isLeading`), mirror so Reader stays next to the thumb's vertical bar!
+        if (duoState.isLeading) {
+          final rightCompanionWidth = (fullSceneW -
+                  physicalFoldCenterX -
+                  mq.padding.right -
+                  gutterWidth * 0.5 -
                   _duoSplitDelta)
               .clamp(minCompanion, maxCompanion);
-
-          return Row(
+          final readerEdgeX =
+              fullSceneW - mq.padding.right - rightCompanionWidth - gutterWidth * 0.5;
+          return Stack(
+            fit: StackFit.expand,
             children: [
-              SizedBox(
-                width: naturalLeftPageWidth,
-                child: companionPage,
+              // Left pure reading paper sheet (extends beneath leading vertical bar)
+              Positioned(
+                left: 0,
+                top: 0,
+                bottom: 0,
+                width: readerEdgeX.clamp(0.0, fullSceneW),
+                child: ColoredBox(color: palette.background),
               ),
-              foldCreaseGutter,
-              Expanded(child: rightBookPage),
+              SafeArea(
+                bottom: false,
+                child: Row(
+                  children: [
+                    Expanded(child: rightBookPage),
+                    foldCreaseGutter,
+                    SizedBox(
+                      width: rightCompanionWidth,
+                      child: companionPage,
+                    ),
+                  ],
+                ),
+              ),
             ],
           );
-        },
-      ),
+        }
+
+        final naturalLeftPageWidth = (physicalFoldCenterX -
+                mq.padding.left -
+                gutterWidth * 0.5 +
+                _duoSplitDelta)
+            .clamp(minCompanion, maxCompanion);
+        final rightPaperStartX =
+            mq.padding.left + naturalLeftPageWidth + gutterWidth * 0.5;
+
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            // Right pure reading paper sheet (starts at book crease and extends beneath trailing vertical bar!)
+            Positioned(
+              left: rightPaperStartX.clamp(0.0, fullSceneW),
+              right: 0,
+              top: 0,
+              bottom: 0,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: palette.background,
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(
+                        alpha: palette.isDark ? 0.34 : 0.12,
+                      ),
+                      blurRadius: 16,
+                      offset: const Offset(-4, 0),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            SafeArea(
+              bottom: false,
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: naturalLeftPageWidth,
+                    child: companionPage,
+                  ),
+                  foldCreaseGutter,
+                  Expanded(child: rightBookPage),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -1328,11 +1421,13 @@ class _DuoBookOriginListPage extends ConsumerWidget {
 /// Hosts `NativeReadingPane` permanently alive underneath (`Offstage`) and switches smoothly to
 /// `AI 导师 / 划线笔记 / 文章信息` inside the right page so the left origin list NEVER mutates!
 class _DuoBookRightReadingStage extends StatelessWidget {
+  final ReaderPalette palette;
   final Widget readerPage;
   final String? inspectorTab;
   final VoidCallback onCloseInspector;
 
   const _DuoBookRightReadingStage({
+    required this.palette,
     required this.readerPage,
     required this.inspectorTab,
     required this.onCloseInspector,
@@ -1341,22 +1436,29 @@ class _DuoBookRightReadingStage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final showInspector = inspectorTab != null;
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        Offstage(
-          offstage: showInspector,
-          child: readerPage,
-        ),
-        if (showInspector)
-          Positioned.fill(
-            child: InspectorPanels(
-              key: const ValueKey('duo_right_inpane_inspector'),
-              initialTab: inspectorTab!,
-              onClose: onCloseInspector,
+    return MasterpieceGlassScope(
+      enabled: false,
+      glassOpacity: 0.82,
+      child: ColoredBox(
+        color: palette.background,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Offstage(
+              offstage: showInspector,
+              child: readerPage,
             ),
-          ),
-      ],
+            if (showInspector)
+              Positioned.fill(
+                child: InspectorPanels(
+                  key: const ValueKey('duo_right_inpane_inspector'),
+                  initialTab: inspectorTab!,
+                  onClose: onCloseInspector,
+                ),
+              ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -1879,59 +1981,71 @@ class _CommandPaletteDialogState extends ConsumerState<_CommandPaletteDialog> {
       return a.$1.toLowerCase().contains(_query.toLowerCase());
     }).toList();
 
-    return Dialog(
-      backgroundColor: palette.surface,
-      shape: RoundedCornerShapeBorder(palette.border),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 540, maxHeight: 440),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Padding(
-              padding: const EdgeInsets.all(14),
-              child: ShadInput(
-                placeholder: const Text('输入指令或快速跳转...'),
-                onChanged: (v) => setState(() => _query = v),
-              ),
-            ),
-            Divider(height: 1, color: palette.border),
-            Flexible(
-              child: ListView.builder(
-                shrinkWrap: true,
-                itemCount: actions.length,
-                itemBuilder: (ctx, i) {
-                  final (label, shortcut, icon, fn) = actions[i];
-                  return ListTile(
-                    leading: Icon(icon, size: 17, color: palette.accent),
-                    title: Text(
-                      label,
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        color: palette.textPrimary,
-                      ),
-                    ),
-                    trailing: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: palette.surfaceElevated,
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border.all(color: palette.border),
-                      ),
-                      child: Text(
-                        shortcut,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: palette.textMuted,
+    final settings = ref.watch(settingsProvider);
+    return MasterpieceGlassScope(
+      enabled: settings.isWallpaperEnabled,
+      glassOpacity: settings.wallpaperGlassOpacity,
+      wallpaperMode: settings.wallpaperMode,
+      child: Dialog(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 540, maxHeight: 440),
+          child: FrostedGlassSurface(
+            palette: palette,
+            blurSigma: 28,
+            opacityBoost: 0.05,
+            borderRadius: BorderRadius.circular(18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: ShadInput(
+                    placeholder: const Text('输入指令或快速跳转...'),
+                    onChanged: (v) => setState(() => _query = v),
+                  ),
+                ),
+                Divider(height: 1, color: palette.border),
+                Flexible(
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: actions.length,
+                    itemBuilder: (ctx, i) {
+                      final (label, shortcut, icon, fn) = actions[i];
+                      return ListTile(
+                        leading: Icon(icon, size: 17, color: palette.accent),
+                        title: Text(
+                          label,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            color: palette.textPrimary,
+                          ),
                         ),
-                      ),
-                    ),
-                    onTap: fn,
-                  );
-                },
-              ),
+                        trailing: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: palette.surfaceElevated,
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: palette.border),
+                          ),
+                          child: Text(
+                            shortcut,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: palette.textMuted,
+                            ),
+                          ),
+                        ),
+                        onTap: fn,
+                      );
+                    },
+                  ),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );

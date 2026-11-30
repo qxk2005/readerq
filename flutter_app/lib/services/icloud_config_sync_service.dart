@@ -60,6 +60,9 @@ class IcloudConfigSyncService {
     'daily_review_target',
     'tts_provider',
     'tts_speed',
+    'wallpaper_mode',
+    'wallpaper_id',
+    'wallpaper_glass_opacity',
   };
 
   bool _initialized = false;
@@ -159,6 +162,10 @@ class IcloudConfigSyncService {
       'daily_review_target': s.dailyReviewTarget.toString(),
       'tts_provider': s.ttsProvider,
       'tts_speed': s.ttsSpeed.toString(),
+      'wallpaper_mode':
+          s.wallpaperMode == 'custom' ? 'daily' : s.wallpaperMode,
+      'wallpaper_id': s.wallpaperId,
+      'wallpaper_glass_opacity': s.wallpaperGlassOpacity.toStringAsFixed(2),
     };
     void putIfNonEmpty(String k, String? v) {
       if (v != null && v.trim().isNotEmpty && !v.contains('•')) {
