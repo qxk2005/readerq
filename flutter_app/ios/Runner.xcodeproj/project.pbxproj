@@ -477,6 +477,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
+				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = 35AMNH67V8;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.qiuyang.readerq;
@@ -661,6 +662,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
+				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = 35AMNH67V8;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.qiuyang.readerq;
@@ -685,6 +687,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
+				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = 35AMNH67V8;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.qiuyang.readerq;

@@ -8,6 +8,7 @@ import 'package:readerq_ffi/readerq_ffi.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../models/reader_models.dart';
+import '../../services/icloud_config_sync_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 
@@ -66,6 +67,18 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   bool _obscureReadwise = true;
   bool _obscureOpenai = true;
   bool _isSavingApi = false;
+  bool _isTestingReadwise = false;
+  String? _readwiseTestBanner;
+  bool _readwiseTestIsError = false;
+  bool _isTestingAi = false;
+  String? _aiTestBanner;
+  bool _aiTestIsError = false;
+
+  // Apple iCloud Config Sync state
+  IcloudSyncStatus? _icloudStatus;
+  bool _isBusyIcloud = false;
+  String? _icloudBanner;
+  bool _icloudBannerIsError = false;
 
   // Tab 2: Aliyun OSS & Encrypted Vault controllers
   late final TextEditingController _ossRegionCtrl;
@@ -80,6 +93,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   bool _isBusyVault = false;
   String? _vaultStatusBanner;
   bool _vaultBannerIsError = false;
+  bool _isTestingOss = false;
+  String? _ossTestBanner;
+  bool _ossTestIsError = false;
 
   // Tab 3: Storage & Legacy SQLite Migration state
   bool _isMigrating = false;
@@ -111,6 +127,15 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
 
     if (s.readwiseToken != null || s.openaiApiKey != null || s.ossBucket != null) {
       _controllersHydrated = true;
+    }
+    _refreshIcloudStatus();
+  }
+
+  Future<void> _refreshIcloudStatus() async {
+    if (!IcloudConfigSyncService.instance.isApplePlatform) return;
+    final inspected = await IcloudConfigSyncService.instance.inspectCloud();
+    if (mounted) {
+      setState(() => _icloudStatus = inspected.status);
     }
   }
 
@@ -180,6 +205,251 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     if (showToast) {
       _showToast('已保存阿里云 OSS 连接配置');
     }
+  }
+
+  Future<void> _testReadwiseToken() async {
+    final token = _readwiseTokenCtrl.text.trim();
+    if (token.isEmpty) {
+      setState(() {
+        _readwiseTestIsError = true;
+        _readwiseTestBanner = '请先输入 Readwise Access Token';
+      });
+      return;
+    }
+    setState(() {
+      _isTestingReadwise = true;
+      _readwiseTestBanner = null;
+    });
+    try {
+      final task = ReaderQCoreBridge.instance.invokeStream(
+        'test_readwise_token',
+        {'token': token},
+      );
+      final res = await task.result as Map<String, dynamic>;
+      if (!mounted) return;
+      final ms = res['latency_ms'] ?? 0;
+      setState(() {
+        _isTestingReadwise = false;
+        _readwiseTestIsError = false;
+        _readwiseTestBanner = '✅ Readwise Token 验证通过（响应耗时 ${ms}ms）';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isTestingReadwise = false;
+        _readwiseTestIsError = true;
+        _readwiseTestBanner = '❌ 验证失败：$e';
+      });
+    }
+  }
+
+  Future<void> _testAiModelConnection() async {
+    final apiKey = _openaiKeyCtrl.text.trim();
+    final baseUrl = _openaiBaseUrlCtrl.text.trim().isEmpty
+        ? 'https://api.openai.com/v1'
+        : _openaiBaseUrlCtrl.text.trim();
+    final model = _openaiModelCtrl.text.trim().isEmpty
+        ? 'gpt-4o-mini'
+        : _openaiModelCtrl.text.trim();
+
+    if (apiKey.isEmpty) {
+      setState(() {
+        _aiTestIsError = true;
+        _aiTestBanner = '请先输入 AI API Key 再执行测试';
+      });
+      return;
+    }
+
+    setState(() {
+      _isTestingAi = true;
+      _aiTestBanner = null;
+    });
+    try {
+      final task = ReaderQCoreBridge.instance.invokeStream(
+        'test_ai_connection',
+        {
+          'api_key': apiKey,
+          'base_url': baseUrl,
+          'model': model,
+        },
+      );
+      final res = await task.result as Map<String, dynamic>;
+      if (!mounted) return;
+      final firstMs = res['first_token_ms'] ?? res['total_ms'] ?? 0;
+      final totalMs = res['total_ms'] ?? 0;
+      final reply = (res['reply'] ?? '').toString().trim();
+      final endpoint = (res['endpoint'] ?? baseUrl).toString();
+      setState(() {
+        _isTestingAi = false;
+        _aiTestIsError = false;
+        _aiTestBanner =
+            '✅ 模型连通正常（首字 ${firstMs}ms · 总耗时 ${totalMs}ms）\n请求端点：$endpoint\n模型回复：「$reply」';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isTestingAi = false;
+        _aiTestIsError = true;
+        _aiTestBanner = '❌ 模型连接失败：$e';
+      });
+    }
+  }
+
+  Future<void> _testOssConnection() async {
+    setState(() {
+      _isTestingOss = true;
+      _ossTestBanner = null;
+    });
+    try {
+      final task = ReaderQCoreBridge.instance.invokeStream(
+        'test_oss_connection',
+        {
+          'region': _ossRegionCtrl.text.trim(),
+          'bucket': _ossBucketCtrl.text.trim(),
+          'access_key_id': _ossAkIdCtrl.text.trim(),
+          'access_key_secret': _ossAkSecretCtrl.text.trim(),
+          'custom_domain': _ossCustomDomainCtrl.text.trim().isEmpty
+              ? null
+              : _ossCustomDomainCtrl.text.trim(),
+          'path_prefix': _ossPathPrefixCtrl.text.trim().isEmpty
+              ? 'readerq'
+              : _ossPathPrefixCtrl.text.trim(),
+        },
+      );
+      final res = await task.result as Map<String, dynamic>;
+      if (!mounted) return;
+      final putMs = res['put_ms'] ?? 0;
+      final getMs = res['get_ms'] ?? 0;
+      final cleaned = res['cleaned'] == true;
+      final customNote = res['custom_domain_note'] as String?;
+      final buf = StringBuffer(
+        '✅ 阿里云 OSS 签名读写测试通过（写入 ${putMs}ms · 读取校验 ${getMs}ms · ${cleaned ? "探针已自动清理" : "读写成功（当前密钥未开启删除权限）"}）',
+      );
+      if (customNote != null && customNote.isNotEmpty) {
+        buf.write('\n🌐 $customNote');
+      }
+      setState(() {
+        _isTestingOss = false;
+        _ossTestIsError = false;
+        _ossTestBanner = buf.toString();
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isTestingOss = false;
+        _ossTestIsError = true;
+        _ossTestBanner = '❌ OSS 读写测试失败：$e';
+      });
+    }
+  }
+
+  Future<void> _pushToIcloudManual() async {
+    setState(() {
+      _isBusyIcloud = true;
+      _icloudBanner = null;
+    });
+    try {
+      // Save current text boxes to SQLite first (without double-pushing)
+      await ref.read(settingsProvider.notifier).updateMap(
+        {
+          'readwise_token': _readwiseTokenCtrl.text.trim(),
+          'openai_api_key': _openaiKeyCtrl.text.trim(),
+          'openai_base_url': _openaiBaseUrlCtrl.text.trim().isEmpty
+              ? 'https://api.openai.com/v1'
+              : _openaiBaseUrlCtrl.text.trim(),
+          'openai_model': _openaiModelCtrl.text.trim().isEmpty
+              ? 'gpt-4o-mini'
+              : _openaiModelCtrl.text.trim(),
+          'oss_region': _ossRegionCtrl.text.trim(),
+          'oss_bucket': _ossBucketCtrl.text.trim(),
+          'oss_access_key_id': _ossAkIdCtrl.text.trim(),
+          'oss_access_key_secret': _ossAkSecretCtrl.text.trim(),
+          'oss_custom_domain': _ossCustomDomainCtrl.text.trim(),
+          'oss_path_prefix': _ossPathPrefixCtrl.text.trim().isEmpty
+              ? 'readerq'
+              : _ossPathPrefixCtrl.text.trim(),
+        },
+        syncToIcloud: false,
+      );
+      final res = await ref.read(settingsProvider.notifier).pushToIcloudNow();
+      await _refreshIcloudStatus();
+      if (!mounted) return;
+      setState(() {
+        _isBusyIcloud = false;
+        _icloudBannerIsError = !res.ok;
+        _icloudBanner = res.ok ? '✅ ${res.message}' : '❌ ${res.message}';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isBusyIcloud = false;
+        _icloudBannerIsError = true;
+        _icloudBanner = '❌ iCloud 推送异常：$e';
+      });
+    }
+  }
+
+  Future<void> _pullFromIcloudManual() async {
+    setState(() {
+      _isBusyIcloud = true;
+      _icloudBanner = null;
+    });
+    try {
+      final res =
+          await ref.read(settingsProvider.notifier).pullFromIcloudNow(force: true);
+      await _refreshIcloudStatus();
+      if (!mounted) return;
+      if (res.ok) {
+        _hydrateControllersFromSettings(ref.read(settingsProvider), force: true);
+      }
+      setState(() {
+        _isBusyIcloud = false;
+        _icloudBannerIsError = !res.ok;
+        _icloudBanner = res.ok ? '✅ ${res.message}' : '❌ ${res.message}';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isBusyIcloud = false;
+        _icloudBannerIsError = true;
+        _icloudBanner = '❌ iCloud 拉取异常：$e';
+      });
+    }
+  }
+
+  Widget _buildDiagnosticBanner({
+    required ReaderPalette palette,
+    required String? text,
+    required bool isError,
+  }) {
+    if (text == null || text.trim().isEmpty) {
+      return const SizedBox.shrink();
+    }
+    const emerald = Color(0xFF10B981);
+    final tone = isError ? palette.danger : emerald;
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(top: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+      decoration: BoxDecoration(
+        color: tone.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: tone.withValues(alpha: 0.45)),
+      ),
+      child: SelectableText(
+        text,
+        style: TextStyle(
+          fontSize: 12.5,
+          height: 1.48,
+          fontWeight: FontWeight.w600,
+          color: isError
+              ? palette.danger
+              : (palette.isDark
+                  ? const Color(0xFF6EE7B7)
+                  : const Color(0xFF047857)),
+        ),
+      ),
+    );
   }
 
   Future<void> _pushEncryptedVault() async {
@@ -376,7 +646,13 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   @override
   Widget build(BuildContext context) {
     ref.listen<AppSettings>(settingsProvider, (prev, next) {
-      if (!_controllersHydrated &&
+      final cloudUpdated = prev != null &&
+          next.icloudAppliedMs > 0 &&
+          next.icloudAppliedMs != prev.icloudAppliedMs;
+      if (cloudUpdated) {
+        _hydrateControllersFromSettings(next, force: true);
+        _refreshIcloudStatus();
+      } else if (!_controllersHydrated &&
           (next.readwiseToken != null ||
               next.openaiApiKey != null ||
               next.ossBucket != null)) {
@@ -474,9 +750,157 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       ('deepseek-reasoner', 'DeepSeek-R1 (reasoner)'),
     ];
 
+    final isApple = IcloudConfigSyncService.instance.isApplePlatform;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        // Apple iCloud Bi-Directional Config Sync Card
+        if (isApple) ...[
+          ShadCard(
+            padding: const EdgeInsets.all(20),
+            title: Row(
+              children: [
+                Icon(LucideIcons.cloud, size: 18, color: palette.accent),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Apple iCloud 免密跨设备配置同步',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                ),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: (_icloudStatus?.isAvailable == true
+                            ? const Color(0xFF10B981)
+                            : palette.warning)
+                        .withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    _icloudStatus?.isAvailable == true
+                        ? '● iCloud 已就绪'
+                        : '○ 待连接 iCloud',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: _icloudStatus?.isAvailable == true
+                          ? (palette.isDark
+                              ? const Color(0xFF6EE7B7)
+                              : const Color(0xFF047857))
+                          : palette.warning,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            description: Text(
+              '在同一 Apple ID 下的 iPhone duo、iPad 与 Mac 间自动同步 Readwise Token、AI 模型配置、OSS 密钥与阅读外观（内置空值保护，绝不冲掉已有密钥）。',
+              style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.only(top: 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: palette.surfaceElevated.withValues(alpha: 0.6),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: palette.border),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '自动双向同步配置',
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: palette.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                settings.icloudLastSyncAt != null
+                                    ? '最近同步：${settings.icloudLastDevice ?? "Apple 设备"} · ${settings.icloudLastSyncAt!.replaceFirst("T", " ").split(".").first}'
+                                    : (_icloudStatus?.hasCloudSnapshot == true
+                                        ? '检测到云端已有配置快照（来源：${_icloudStatus?.cloudDeviceName ?? "Apple 设备"}）'
+                                        : '保存任意配置时自动推送到 iCloud，新设备启动自动拉取'),
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: palette.textMuted,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        ShadSwitch(
+                          value: settings.icloudSyncEnabled,
+                          onChanged: (val) {
+                            ref.read(settingsProvider.notifier).updateMap({
+                              'icloud_sync_enabled': val.toString(),
+                            });
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 8,
+                    children: [
+                      ShadButton.outline(
+                        size: ShadButtonSize.sm,
+                        enabled: !_isBusyIcloud,
+                        icon: _isBusyIcloud
+                            ? SizedBox(
+                                width: 13,
+                                height: 13,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: palette.accent,
+                                ),
+                              )
+                            : const Icon(LucideIcons.cloudUpload, size: 14),
+                        onPressed: _pushToIcloudManual,
+                        child: const Text('立即推送配置至 iCloud'),
+                      ),
+                      ShadButton.outline(
+                        size: ShadButtonSize.sm,
+                        enabled: !_isBusyIcloud,
+                        icon: const Icon(LucideIcons.cloudDownload, size: 14),
+                        onPressed: _pullFromIcloudManual,
+                        child: const Text('从 iCloud 拉取恢复'),
+                      ),
+                    ],
+                  ),
+                  _buildDiagnosticBanner(
+                    palette: palette,
+                    text: _icloudBanner,
+                    isError: _icloudBannerIsError,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+        ],
+
         ShadCard(
           padding: const EdgeInsets.all(22),
           title: Text(
@@ -493,14 +917,44 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           ),
           child: Padding(
             padding: const EdgeInsets.only(top: 14),
-            child: _buildLabeledInput(
-              palette: palette,
-              label: 'Readwise Access Token',
-              controller: _readwiseTokenCtrl,
-              placeholder: '粘贴来自 readwise.io/access_token 的密钥...',
-              obscureText: _obscureReadwise,
-              onToggleObscure: () =>
-                  setState(() => _obscureReadwise = !_obscureReadwise),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _buildLabeledInput(
+                  palette: palette,
+                  label: 'Readwise Access Token',
+                  controller: _readwiseTokenCtrl,
+                  placeholder: '粘贴来自 readwise.io/access_token 的密钥...',
+                  obscureText: _obscureReadwise,
+                  onToggleObscure: () =>
+                      setState(() => _obscureReadwise = !_obscureReadwise),
+                ),
+                const SizedBox(height: 12),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: ShadButton.outline(
+                    size: ShadButtonSize.sm,
+                    enabled: !_isTestingReadwise,
+                    icon: _isTestingReadwise
+                        ? SizedBox(
+                            width: 13,
+                            height: 13,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: palette.accent,
+                            ),
+                          )
+                        : const Icon(LucideIcons.circleCheck, size: 14),
+                    onPressed: _testReadwiseToken,
+                    child: Text(_isTestingReadwise ? '正在验证...' : '验证 Readwise Token'),
+                  ),
+                ),
+                _buildDiagnosticBanner(
+                  palette: palette,
+                  text: _readwiseTestBanner,
+                  isError: _readwiseTestIsError,
+                ),
+              ],
             ),
           ),
         ),
@@ -589,14 +1043,38 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                   }).toList(),
                 ),
                 const SizedBox(height: 20),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: ShadButton(
-                    enabled: !_isSavingApi,
-                    icon: const Icon(LucideIcons.save, size: 15),
-                    onPressed: _saveApiAndAiSettings,
-                    child: const Text('保存 API 与 AI 引擎配置'),
-                  ),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  alignment: WrapAlignment.end,
+                  children: [
+                    ShadButton.outline(
+                      enabled: !_isTestingAi,
+                      icon: _isTestingAi
+                          ? SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: palette.accent,
+                              ),
+                            )
+                          : const Icon(LucideIcons.zap, size: 15),
+                      onPressed: _testAiModelConnection,
+                      child: Text(_isTestingAi ? '正在探测模型...' : '测试 AI 模型连接'),
+                    ),
+                    ShadButton(
+                      enabled: !_isSavingApi,
+                      icon: const Icon(LucideIcons.save, size: 15),
+                      onPressed: _saveApiAndAiSettings,
+                      child: const Text('保存 API 与 AI 引擎配置'),
+                    ),
+                  ],
+                ),
+                _buildDiagnosticBanner(
+                  palette: palette,
+                  text: _aiTestBanner,
+                  isError: _aiTestIsError,
                 ),
               ],
             ),
@@ -841,13 +1319,37 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                   },
                 ),
                 const SizedBox(height: 18),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: ShadButton.outline(
-                    icon: const Icon(LucideIcons.save, size: 15),
-                    onPressed: () => _saveOssSettingsOnly(showToast: true),
-                    child: const Text('仅保存 OSS 参数至本地'),
-                  ),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  alignment: WrapAlignment.end,
+                  children: [
+                    ShadButton.outline(
+                      enabled: !_isTestingOss,
+                      icon: _isTestingOss
+                          ? SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: palette.accent,
+                              ),
+                            )
+                          : const Icon(LucideIcons.activity, size: 15),
+                      onPressed: _testOssConnection,
+                      child: Text(_isTestingOss ? '正在读写自检...' : '测试 OSS 读写连接'),
+                    ),
+                    ShadButton(
+                      icon: const Icon(LucideIcons.save, size: 15),
+                      onPressed: () => _saveOssSettingsOnly(showToast: true),
+                      child: const Text('保存 OSS 连接参数'),
+                    ),
+                  ],
+                ),
+                _buildDiagnosticBanner(
+                  palette: palette,
+                  text: _ossTestBanner,
+                  isError: _ossTestIsError,
                 ),
               ],
             ),

@@ -5,7 +5,7 @@ use crate::db::{
 use crate::html_ast::strip_llm_think_blocks;
 use crate::models::{Highlight, SubtitleSegment};
 use crate::oss_vault::build_http_client;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use chrono::Utc;
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -872,8 +872,215 @@ pub async fn fetch_official_daily_review(client: &Client, token: &str) -> Result
 }
 
 // ============================================================================
-// Streaming OpenAI / DeepSeek Client (with live <think> stripping & Cancellation)
+// Streaming OpenAI / DeepSeek / Compatible LLM Client
+// - Byte-safe UTF-8 SSE line buffering (zero split multi-byte CJK corruption)
+// - `Accept: text/event-stream` + `Accept-Encoding: identity` (prevents proxy gzip/chunked decode failures)
+// - Live `<think>` / `reasoning_content` handling for DeepSeek-R1 & reasoning models
+// - Automatic fallback to `"stream": false` if an upstream gateway/proxy mangles SSE chunks
 // ============================================================================
+
+pub fn resolve_chat_completions_endpoint(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "https://api.openai.com/v1/chat/completions".to_string();
+    }
+    if trimmed.ends_with("/chat/completions") {
+        return trimmed.to_string();
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        let path = parsed.path().trim_matches('/');
+        if path.is_empty() {
+            return format!("{trimmed}/v1/chat/completions");
+        }
+    }
+    format!("{trimmed}/chat/completions")
+}
+
+fn build_chat_request_body(
+    model: &str,
+    messages: &[Value],
+    max_tokens: u32,
+    stream: bool,
+) -> Value {
+    let m_low = model.trim().to_lowercase();
+    let uses_completion_tokens = m_low.starts_with("o1")
+        || m_low.starts_with("o3")
+        || m_low.starts_with("o4")
+        || m_low.starts_with("gpt-5");
+    if uses_completion_tokens {
+        json!({
+            "model": model.trim(),
+            "messages": messages,
+            "stream": stream,
+            "max_completion_tokens": max_tokens,
+        })
+    } else {
+        json!({
+            "model": model.trim(),
+            "messages": messages,
+            "stream": stream,
+            "max_tokens": max_tokens,
+            "temperature": 0.4,
+        })
+    }
+}
+
+fn handle_sse_line<F>(
+    line: &str,
+    raw_acc: &mut String,
+    saw_finish_reason: &mut bool,
+    emitted_thinking_placeholder: &mut bool,
+    on_chunk: &mut F,
+) -> Result<bool>
+where
+    F: FnMut(&str),
+{
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(':') {
+        return Ok(false);
+    }
+    if !trimmed.starts_with("data:") {
+        return Ok(false);
+    }
+    let data_part = trimmed.trim_start_matches("data:").trim();
+    if data_part == "[DONE]" {
+        return Ok(true);
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(data_part) {
+        if let Some(err_obj) = v.get("error") {
+            let msg = err_obj
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("流式响应返回异常");
+            return Err(anyhow!("AI 流式响应中断：{msg}"));
+        }
+        if let Some(choice0) = v
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+        {
+            if choice0
+                .get("finish_reason")
+                .and_then(|f| f.as_str())
+                .is_some()
+            {
+                *saw_finish_reason = true;
+            }
+            if let Some(delta_obj) = choice0.get("delta") {
+                if let Some(delta_txt) =
+                    delta_obj.get("content").and_then(extract_content_text)
+                {
+                    if !delta_txt.is_empty() {
+                        raw_acc.push_str(&delta_txt);
+                        let visible = strip_llm_think_blocks(raw_acc);
+                        if !visible.is_empty() {
+                            on_chunk(&visible);
+                        }
+                    }
+                } else if raw_acc.is_empty()
+                    && !*emitted_thinking_placeholder
+                    && delta_obj
+                        .get("reasoning_content")
+                        .and_then(|r| r.as_str())
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false)
+                {
+                    *emitted_thinking_placeholder = true;
+                    on_chunk("💭 正在深度思考与推演中...");
+                }
+            } else if let Some(msg_txt) = choice0
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(extract_content_text)
+            {
+                raw_acc.push_str(&msg_txt);
+                let visible = strip_llm_think_blocks(raw_acc);
+                if !visible.is_empty() {
+                    on_chunk(&visible);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn extract_content_text(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(arr) = val.as_array() {
+        let mut buf = String::new();
+        for item in arr {
+            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                buf.push_str(t);
+            }
+        }
+        if !buf.is_empty() {
+            return Some(buf);
+        }
+    }
+    None
+}
+
+async fn non_stream_openai_completion(
+    client: &Client,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    messages: &[Value],
+    max_tokens: u32,
+) -> Result<String> {
+    let body = build_chat_request_body(model, messages, max_tokens, false);
+    let resp = client
+        .post(endpoint)
+        .header("Authorization", format!("Bearer {}", api_key.trim()))
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| anyhow!("连接 AI 服务失败 ({endpoint})：{e:#}"))?;
+
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("AI 接口返回错误 ({code})：{err_body}"));
+    }
+
+    let raw_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| anyhow!("读取 AI 响应内容失败：{e:#}"))?;
+    let v: Value = serde_json::from_slice(&raw_bytes).map_err(|e| {
+        let preview = String::from_utf8_lossy(&raw_bytes)
+            .chars()
+            .take(240)
+            .collect::<String>();
+        anyhow!("解析 AI JSON 响应失败 ({e})，返回片段：{preview}")
+    })?;
+
+    if let Some(err_msg) = v
+        .get("error")
+        .and_then(|e| e.get("message").or(Some(e)))
+        .map(|m| m.to_string())
+    {
+        return Err(anyhow!("AI 服务端报错：{err_msg}"));
+    }
+
+    let content = v
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|c0| c0.get("message").or_else(|| c0.get("delta")))
+        .and_then(|m| m.get("content"))
+        .and_then(extract_content_text)
+        .unwrap_or_default();
+
+    let clean = strip_llm_think_blocks(&content);
+    if clean.is_empty() {
+        return Err(anyhow!("AI 未返回有效文本内容"));
+    }
+    Ok(clean)
+}
 
 pub async fn stream_openai_completion<F>(
     client: &Client,
@@ -888,59 +1095,147 @@ pub async fn stream_openai_completion<F>(
 where
     F: FnMut(&str),
 {
-    let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let resp = client
+    let clean_key = api_key.trim();
+    if clean_key.is_empty() || clean_key.contains('•') {
+        return Err(anyhow!("请先在系统设置中填写有效的 AI API Key"));
+    }
+    let endpoint = resolve_chat_completions_endpoint(base_url);
+    let req_body = build_chat_request_body(model, &messages, max_tokens, true);
+
+    let resp = match client
         .post(&endpoint)
-        .header("Authorization", format!("Bearer {}", api_key.trim()))
+        .header("Authorization", format!("Bearer {clean_key}"))
         .header("Content-Type", "application/json")
-        .json(&json!({
-            "model": model,
-            "messages": messages,
-            "stream": true,
-            "max_tokens": max_tokens,
-            "temperature": 0.4
-        }))
+        .header("Accept", "text/event-stream")
+        .header("Accept-Encoding", "identity")
+        .json(&req_body)
         .send()
         .await
-        .context("连接 AI 服务失败")?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return Err(anyhow!("连接 AI 服务失败 ({endpoint})：{e:#}"));
+        }
+    };
 
     if !resp.status().is_success() {
         let code = resp.status();
         let err_body = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("AI 接口返回错误 ({code}): {err_body}"));
+        // If model rejected `stream: true` specifically, try non-streaming fallback automatically
+        if code.as_u16() == 400 && err_body.to_lowercase().contains("stream") {
+            let fallback = non_stream_openai_completion(
+                client,
+                &endpoint,
+                clean_key,
+                model,
+                &messages,
+                max_tokens,
+            )
+            .await?;
+            on_chunk(&fallback);
+            return Ok(fallback);
+        }
+        return Err(anyhow!("AI 接口返回错误 ({code})：{err_body}"));
     }
 
     let mut raw_acc = String::new();
-    let mut line_buf = String::new();
+    let mut byte_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut full_raw_bytes: Vec<u8> = Vec::with_capacity(4096);
+    let mut saw_finish_reason = false;
+    let mut emitted_thinking_placeholder = false;
     let mut resp = resp;
 
-    while let Some(chunk) = resp.chunk().await? {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(anyhow!("AI 生成已取消"));
-        }
-        line_buf.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(nl_pos) = line_buf.find('\n') {
-            let line = line_buf[..nl_pos].trim().to_string();
-            line_buf.drain(..=nl_pos);
-            if line.is_empty() || !line.starts_with("data:") {
-                continue;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(anyhow!("AI 生成已取消"));
+                }
+                byte_buf.extend_from_slice(&chunk);
+                if full_raw_bytes.len() < 262_144 {
+                    full_raw_bytes.extend_from_slice(&chunk);
+                }
+                while let Some(nl_pos) = byte_buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = byte_buf.drain(..=nl_pos).collect();
+                    let line_str = String::from_utf8_lossy(&line_bytes);
+                    if handle_sse_line(
+                        &line_str,
+                        &mut raw_acc,
+                        &mut saw_finish_reason,
+                        &mut emitted_thinking_placeholder,
+                        &mut on_chunk,
+                    )? {
+                        let final_clean = strip_llm_think_blocks(&raw_acc);
+                        if !final_clean.is_empty() {
+                            return Ok(final_clean);
+                        }
+                    }
+                }
             }
-            let data_part = line.trim_start_matches("data:").trim();
-            if data_part == "[DONE]" {
+            Ok(None) => {
+                // Flush any trailing line without newline
+                if !byte_buf.is_empty() {
+                    let tail = String::from_utf8_lossy(&byte_buf).to_string();
+                    byte_buf.clear();
+                    let _ = handle_sse_line(
+                        &tail,
+                        &mut raw_acc,
+                        &mut saw_finish_reason,
+                        &mut emitted_thinking_placeholder,
+                        &mut on_chunk,
+                    )?;
+                }
                 break;
             }
-            if let Ok(v) = serde_json::from_str::<Value>(data_part) {
-                if let Some(delta) = v
-                    .get("choices")
-                    .and_then(|c| c.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|c0| c0.get("delta"))
-                    .and_then(|d| d.get("content"))
-                    .and_then(|t| t.as_str())
+            Err(stream_err) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(anyhow!("AI 生成已取消"));
+                }
+                // Case A: Proxy closed TCP stream abruptly right after finishing content!
+                let partial_clean = strip_llm_think_blocks(&raw_acc);
+                if !partial_clean.is_empty()
+                    && (saw_finish_reason || partial_clean.chars().count() >= 32)
                 {
-                    raw_acc.push_str(delta);
-                    let visible = strip_llm_think_blocks(&raw_acc);
-                    on_chunk(&visible);
+                    return Ok(partial_clean);
+                }
+                // Case B: Upstream gateway/proxy broke SSE chunked transfer before delivering content -> seamlessly fallback to non-streaming!
+                if partial_clean.is_empty() {
+                    if let Ok(fallback) = non_stream_openai_completion(
+                        client,
+                        &endpoint,
+                        clean_key,
+                        model,
+                        &messages,
+                        max_tokens,
+                    )
+                    .await
+                    {
+                        on_chunk(&fallback);
+                        return Ok(fallback);
+                    }
+                }
+                return Err(anyhow!(
+                    "流式读取中断 ({endpoint})：{stream_err:#}"
+                ));
+            }
+        }
+    }
+
+    // Also handle gateways that ignored `stream: true` and returned a single plain JSON object
+    if raw_acc.trim().is_empty() && !full_raw_bytes.is_empty() {
+        if let Ok(v) = serde_json::from_slice::<Value>(&full_raw_bytes) {
+            if let Some(txt) = v
+                .get("choices")
+                .and_then(|c| c.as_array())
+                .and_then(|a| a.first())
+                .and_then(|c0| c0.get("message"))
+                .and_then(|m| m.get("content"))
+                .and_then(extract_content_text)
+            {
+                let clean = strip_llm_think_blocks(&txt);
+                if !clean.is_empty() {
+                    on_chunk(&clean);
+                    return Ok(clean);
                 }
             }
         }
@@ -948,9 +1243,87 @@ where
 
     let final_clean = strip_llm_think_blocks(&raw_acc);
     if final_clean.is_empty() {
-        return Err(anyhow!("AI 未返回有效内容"));
+        let fallback = non_stream_openai_completion(
+            client,
+            &endpoint,
+            clean_key,
+            model,
+            &messages,
+            max_tokens,
+        )
+        .await?;
+        on_chunk(&fallback);
+        return Ok(fallback);
     }
     Ok(final_clean)
+}
+
+/// Diagnostic probe for Settings "测试 AI 模型连接" button.
+pub async fn test_ai_connection(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+) -> Result<Value> {
+    let started = std::time::Instant::now();
+    let endpoint = resolve_chat_completions_endpoint(base_url);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut first_token_ms: Option<u64> = None;
+
+    let reply = stream_openai_completion(
+        client,
+        base_url,
+        api_key,
+        model,
+        vec![json!({
+            "role": "user",
+            "content": "这是一次连通性自检，请仅用一句话简短回复：连接正常。"
+        })],
+        64,
+        cancel,
+        |_| {
+            if first_token_ms.is_none() {
+                first_token_ms = Some(started.elapsed().as_millis() as u64);
+            }
+        },
+    )
+    .await?;
+
+    let total_ms = started.elapsed().as_millis() as u64;
+    Ok(json!({
+        "ok": true,
+        "endpoint": endpoint,
+        "model": model.trim(),
+        "first_token_ms": first_token_ms.unwrap_or(total_ms),
+        "total_ms": total_ms,
+        "reply": reply.chars().take(120).collect::<String>(),
+    }))
+}
+
+/// Diagnostic probe for Settings "验证 Readwise Token" button (`GET /api/v2/auth/` -> 204 No Content).
+pub async fn test_readwise_token(client: &Client, token: &str) -> Result<Value> {
+    let clean = token.trim();
+    if clean.is_empty() || clean.contains('•') {
+        return Err(anyhow!("请先填写 Readwise Access Token"));
+    }
+    let started = std::time::Instant::now();
+    let resp = client
+        .get("https://readwise.io/api/v2/auth/")
+        .header("Authorization", format!("Token {clean}"))
+        .send()
+        .await
+        .map_err(|e| anyhow!("连接 Readwise 失败：{e:#}"))?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    if resp.status().as_u16() == 204 || resp.status().is_success() {
+        Ok(json!({
+            "ok": true,
+            "latency_ms": latency_ms,
+        }))
+    } else {
+        let code = resp.status();
+        let txt = resp.text().await.unwrap_or_default();
+        Err(anyhow!("Readwise Token 无效 ({code})：{txt}"))
+    }
 }
 
 // ============================================================================

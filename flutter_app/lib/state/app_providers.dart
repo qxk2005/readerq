@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
 import '../models/reader_models.dart';
+import '../services/icloud_config_sync_service.dart';
 import '../services/tts_audiobook_service.dart';
 import '../theme/reader_theme.dart';
 
@@ -127,21 +128,164 @@ final ttsControllerProvider = Provider<TtsAudiobookController>((ref) {
   return ctrl;
 });
 
-/// Application Settings & Theme State
+/// Application Settings & Theme State (with Apple iCloud Bi-Directional Non-Destructive Sync!)
 class SettingsNotifier extends StateNotifier<AppSettings> {
-  SettingsNotifier() : super(const AppSettings());
+  StreamSubscription<Map<String, dynamic>>? _icloudSub;
+  bool _initialCloudChecked = false;
+
+  SettingsNotifier() : super(const AppSettings()) {
+    final icloud = IcloudConfigSyncService.instance;
+    if (icloud.isApplePlatform) {
+      icloud.ensureInitialized();
+      _icloudSub = icloud.remoteEnvelopes.listen(_onRemoteIcloudEnvelope);
+    }
+  }
+
+  @override
+  void dispose() {
+    _icloudSub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _onRemoteIcloudEnvelope(Map<String, dynamic> envelope) async {
+    if (!ReaderQCoreBridge.instance.isInitialized) return;
+    if (!state.icloudSyncEnabled) return;
+    final updates = IcloudConfigSyncService.instance
+        .computeNonDestructiveMergeUpdates(local: state, envelope: envelope);
+    if (updates != null && updates.isNotEmpty) {
+      final raw =
+          await ReaderQCoreBridge.instance.call('save_settings', updates)
+              as Map<String, dynamic>;
+      if (mounted) {
+        state = AppSettings.fromJson(raw);
+      }
+    }
+  }
 
   Future<void> reload() async {
     if (!ReaderQCoreBridge.instance.isInitialized) return;
     final raw = await ReaderQCoreBridge.instance.call('get_settings')
         as Map<String, dynamic>;
     state = AppSettings.fromJson(raw);
+
+    if (!_initialCloudChecked && IcloudConfigSyncService.instance.isApplePlatform) {
+      _initialCloudChecked = true;
+      unawaited(_reconcileWithIcloudOnStartup());
+    }
   }
 
-  Future<void> updateMap(Map<String, String> updates) async {
-    final raw = await ReaderQCoreBridge.instance.call('save_settings', updates)
+  Future<void> _reconcileWithIcloudOnStartup() async {
+    if (!state.icloudSyncEnabled) return;
+    final icloud = IcloudConfigSyncService.instance;
+    final inspected = await icloud.inspectCloud();
+    if (!inspected.status.isAvailable) return;
+
+    if (inspected.envelope != null) {
+      final updates = icloud.computeNonDestructiveMergeUpdates(
+        local: state,
+        envelope: inspected.envelope!,
+      );
+      if (updates != null && updates.isNotEmpty) {
+        final raw =
+            await ReaderQCoreBridge.instance.call('save_settings', updates)
+                as Map<String, dynamic>;
+        if (mounted) {
+          state = AppSettings.fromJson(raw);
+        }
+      }
+    } else if (icloud.hasAnyLocalSecrets(state)) {
+      // Cloud is empty while this device is already configured -> auto-seed iCloud!
+      await pushToIcloudNow();
+    }
+  }
+
+  Future<void> updateMap(
+    Map<String, String> updates, {
+    bool syncToIcloud = true,
+  }) async {
+    final payload = Map<String, String>.from(updates);
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (syncToIcloud) {
+      payload['icloud_applied_ms'] = nowMs.toString();
+    }
+    final raw = await ReaderQCoreBridge.instance.call('save_settings', payload)
         as Map<String, dynamic>;
     state = AppSettings.fromJson(raw);
+
+    if (syncToIcloud &&
+        state.icloudSyncEnabled &&
+        IcloudConfigSyncService.instance.isApplePlatform) {
+      unawaited(pushToIcloudNow());
+    }
+  }
+
+  Future<({bool ok, String message})> pushToIcloudNow() async {
+    final res = await IcloudConfigSyncService.instance.pushSettingsToCloud(state);
+    if (!res.ok) {
+      return (ok: false, message: res.error ?? '推送至 iCloud 失败');
+    }
+    final meta = <String, String>{
+      if (res.updatedAtIso != null) 'icloud_last_sync_at': res.updatedAtIso!,
+      if (res.deviceName != null) 'icloud_last_device': res.deviceName!,
+      'icloud_applied_ms': DateTime.now().millisecondsSinceEpoch.toString(),
+    };
+    final raw = await ReaderQCoreBridge.instance.call('save_settings', meta)
+        as Map<String, dynamic>;
+    if (mounted) {
+      state = AppSettings.fromJson(raw);
+    }
+    return (
+      ok: true,
+      message: '已同步至 Apple iCloud（来源：${res.deviceName ?? "本机"}）',
+    );
+  }
+
+  Future<({bool ok, String message, int appliedFields})> pullFromIcloudNow({
+    bool force = true,
+  }) async {
+    final icloud = IcloudConfigSyncService.instance;
+    final inspected = await icloud.inspectCloud();
+    if (!inspected.status.isSupportedPlatform) {
+      return (
+        ok: false,
+        message: '当前平台不支持原生 iCloud，请使用阿里云 OSS 加密保险箱',
+        appliedFields: 0,
+      );
+    }
+    if (!inspected.status.isAvailable) {
+      return (
+        ok: false,
+        message: '未检测到系统 iCloud 登录状态，请在系统设置中登录 Apple ID 并开启 iCloud',
+        appliedFields: 0,
+      );
+    }
+    if (inspected.envelope == null) {
+      return (
+        ok: false,
+        message: 'iCloud 云端暂无已保存的 ReaderQ 配置快照，请先在已配置的设备上点击“推送至 iCloud”',
+        appliedFields: 0,
+      );
+    }
+
+    final updates = icloud.computeNonDestructiveMergeUpdates(
+      local: state,
+      envelope: inspected.envelope!,
+      force: force,
+    );
+    if (updates == null || updates.isEmpty) {
+      return (ok: true, message: '本地配置已是最新，无需覆盖', appliedFields: 0);
+    }
+    final raw = await ReaderQCoreBridge.instance.call('save_settings', updates)
+        as Map<String, dynamic>;
+    if (mounted) {
+      state = AppSettings.fromJson(raw);
+    }
+    final srcDev = (inspected.envelope!['device_name'] ?? 'Apple 设备').toString();
+    return (
+      ok: true,
+      message: '已从 iCloud（$srcDev）恢复并合并全套配置！',
+      appliedFields: updates.length,
+    );
   }
 
   Future<void> cycleTheme() async {
@@ -166,7 +310,15 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
 final settingsProvider =
     StateNotifierProvider<SettingsNotifier, AppSettings>((ref) {
   final notifier = SettingsNotifier();
-  ref.watch(coreBootstrapProvider).whenData((_) => notifier.reload());
+  ref.listen<AsyncValue<Map<String, dynamic>>>(
+    coreBootstrapProvider,
+    (_, next) {
+      if (next.hasValue) {
+        notifier.reload();
+      }
+    },
+    fireImmediately: true,
+  );
   return notifier;
 });
 

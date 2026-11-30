@@ -1484,6 +1484,22 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
             .get("tts_speed")
             .and_then(|s| s.parse().ok())
             .unwrap_or(1.0),
+        icloud_sync_enabled: map
+            .get("icloud_sync_enabled")
+            .map(|s| s != "false")
+            .unwrap_or(true),
+        icloud_last_sync_at: map
+            .get("icloud_last_sync_at")
+            .cloned()
+            .filter(|s| !s.is_empty()),
+        icloud_last_device: map
+            .get("icloud_last_device")
+            .cloned()
+            .filter(|s| !s.is_empty()),
+        icloud_applied_ms: map
+            .get("icloud_applied_ms")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
     })
 }
 

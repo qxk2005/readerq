@@ -275,4 +275,16 @@ pub struct AppSettings {
     pub tts_provider: String, // "system" | "openai"
     pub tts_voice: Option<String>,
     pub tts_speed: f64,
+    #[serde(default = "default_true_bool")]
+    pub icloud_sync_enabled: bool,
+    #[serde(default)]
+    pub icloud_last_sync_at: Option<String>,
+    #[serde(default)]
+    pub icloud_last_device: Option<String>,
+    #[serde(default)]
+    pub icloud_applied_ms: i64,
+}
+
+fn default_true_bool() -> bool {
+    true
 }

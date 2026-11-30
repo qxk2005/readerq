@@ -20,9 +20,22 @@ type HmacSha1 = Hmac<Sha1>;
 
 pub fn build_http_client() -> Result<Client> {
     Ok(Client::builder()
-        .timeout(Duration::from_secs(25))
-        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(35))
+        .connect_timeout(Duration::from_secs(12))
+        .tcp_keepalive(Duration::from_secs(30))
         .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .build()?)
+}
+
+/// Dedicated long-lived HTTP client for LLM SSE streaming & reasoning models (`DeepSeek-R1`, `GPT-5`, `Claude` etc.).
+/// Never aborts streaming bodies at 25s (`read_timeout = 90s` per chunk, total `timeout = 600s`)!
+pub fn build_ai_http_client() -> Result<Client> {
+    Ok(Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(90))
+        .timeout(Duration::from_secs(600))
+        .tcp_keepalive(Duration::from_secs(30))
+        .user_agent("ReaderQ/2.0 (Native Rust AI Engine)")
         .build()?)
 }
 
@@ -182,6 +195,108 @@ pub async fn oss_get_bytes(
         return Err(anyhow!("OSS 下载失败 ({status}): {text}"));
     }
     Ok(Some(resp.bytes().await?.to_vec()))
+}
+
+pub async fn oss_delete_object(
+    client: &Client,
+    cfg: &OssConfig,
+    object_key: &str,
+) -> Result<bool> {
+    let date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    let auth = sign_oss_v1(
+        "DELETE",
+        "",
+        &date,
+        &cfg.bucket,
+        object_key,
+        &cfg.access_key_id,
+        &cfg.access_key_secret,
+    )?;
+    let endpoint = oss_internal_endpoint(cfg, object_key);
+    let resp = client
+        .delete(&endpoint)
+        .header("Date", &date)
+        .header("Authorization", auth)
+        .send()
+        .await
+        .context("OSS DELETE network failure")?;
+    Ok(resp.status().is_success() || resp.status().as_u16() == 404)
+}
+
+/// Full closed-loop Aliyun OSS diagnostic test (`PUT` -> `GET` verify -> `DELETE` cleanup -> optional CNAME check).
+pub async fn test_oss_connection(client: &Client, cfg: &OssConfig) -> Result<serde_json::Value> {
+    let started = std::time::Instant::now();
+    let probe_key = format!(
+        "{}/_healthcheck/probe_{}.json",
+        cfg.path_prefix.trim_matches('/'),
+        Utc::now().timestamp_millis()
+    );
+    let expected_payload = serde_json::json!({
+        "probe": "readerq_oss_healthcheck",
+        "bucket": cfg.bucket,
+        "region": cfg.region,
+        "ts": Utc::now().to_rfc3339(),
+    })
+    .to_string();
+
+    let t_put = std::time::Instant::now();
+    let public_url = oss_put_bytes(
+        client,
+        cfg,
+        &probe_key,
+        "application/json",
+        expected_payload.as_bytes().to_vec(),
+    )
+    .await
+    .map_err(|e| anyhow!("第 1 步【签名写入 PUT】失败：{e:#}"))?;
+    let put_ms = t_put.elapsed().as_millis() as u64;
+
+    let t_get = std::time::Instant::now();
+    let fetched = oss_get_bytes(client, cfg, &probe_key)
+        .await
+        .map_err(|e| anyhow!("第 2 步【签名读取 GET】失败：{e:#}"))?
+        .ok_or_else(|| anyhow!("第 2 步【签名读取 GET】返回 404，未读回刚写入的探针对象"))?;
+    let get_ms = t_get.elapsed().as_millis() as u64;
+
+    if fetched != expected_payload.as_bytes() {
+        return Err(anyhow!("第 2 步【内容完整性校验】不一致"));
+    }
+
+    let mut custom_domain_note: Option<String> = None;
+    if let Some(ref domain) = cfg.custom_domain.as_ref().filter(|d| !d.trim().is_empty()) {
+        match client.head(&public_url).send().await {
+            Ok(r) => {
+                let code = r.status().as_u16();
+                if r.status().is_success() {
+                    custom_domain_note = Some(format!("自定义域名 {domain} 公网直连正常 (HTTP {code})"));
+                } else if code == 403 {
+                    custom_domain_note = Some(format!(
+                        "自定义域名 {domain} 解析可达 (HTTP 403 私有桶保护生效)"
+                    ));
+                } else {
+                    custom_domain_note = Some(format!("自定义域名 {domain} 返回 HTTP {code}"));
+                }
+            }
+            Err(e) => {
+                custom_domain_note = Some(format!("自定义域名 {domain} 访问异常：{e:#}"));
+            }
+        }
+    }
+
+    let cleaned = oss_delete_object(client, cfg, &probe_key).await.unwrap_or(false);
+    let total_ms = started.elapsed().as_millis() as u64;
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "bucket": cfg.bucket,
+        "region": cfg.region,
+        "endpoint": format!("https://{}.{}.aliyuncs.com", cfg.bucket, cfg.region.trim_end_matches(".aliyuncs.com")),
+        "put_ms": put_ms,
+        "get_ms": get_ms,
+        "total_ms": total_ms,
+        "cleaned": cleaned,
+        "custom_domain_note": custom_domain_note,
+    }))
 }
 
 // ============================================================================

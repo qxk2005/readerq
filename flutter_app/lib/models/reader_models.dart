@@ -651,6 +651,10 @@ class AppSettings {
   final int dailyReviewTarget;
   final String ttsProvider;
   final double ttsSpeed;
+  final bool icloudSyncEnabled;
+  final String? icloudLastSyncAt;
+  final String? icloudLastDevice;
+  final int icloudAppliedMs;
 
   const AppSettings({
     this.readwiseToken,
@@ -677,6 +681,10 @@ class AppSettings {
     this.dailyReviewTarget = 15,
     this.ttsProvider = 'system',
     this.ttsSpeed = 1.0,
+    this.icloudSyncEnabled = true,
+    this.icloudLastSyncAt,
+    this.icloudLastDevice,
+    this.icloudAppliedMs = 0,
   });
 
   factory AppSettings.fromJson(Map<String, dynamic> j) {
@@ -706,6 +714,10 @@ class AppSettings {
       dailyReviewTarget: (j['daily_review_target'] as num?)?.toInt() ?? 15,
       ttsProvider: (j['tts_provider'] as String?) ?? 'system',
       ttsSpeed: (j['tts_speed'] as num?)?.toDouble() ?? 1.0,
+      icloudSyncEnabled: j['icloud_sync_enabled'] != false,
+      icloudLastSyncAt: j['icloud_last_sync_at'] as String?,
+      icloudLastDevice: j['icloud_last_device'] as String?,
+      icloudAppliedMs: (j['icloud_applied_ms'] as num?)?.toInt() ?? 0,
     );
   }
 }

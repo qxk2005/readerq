@@ -639,9 +639,9 @@ async fn dispatch_async(
                 full_doc.meta.title, source_material
             );
 
-            let client = build_http_client()?;
+            let ai_client = oss_vault::build_ai_http_client()?;
             let md = sync_ai::stream_openai_completion(
-                &client,
+                &ai_client,
                 base_url,
                 api_key,
                 model,
@@ -662,7 +662,9 @@ async fn dispatch_async(
                 save_cold_asset(&conn, &doc_id, None, Some(&md), None)?;
             }
             if let Ok(cfg) = oss_config_from_settings(&settings) {
-                let _ = push_doc_assets_to_oss(&client, &cfg, &doc_id, Some(&md), None).await;
+                if let Ok(oss_client) = build_http_client() {
+                    let _ = push_doc_assets_to_oss(&oss_client, &cfg, &doc_id, Some(&md), None).await;
+                }
             }
             let conn = open_db(&db_path)?;
             Ok(serde_json::to_value(get_document_full(&conn, &doc_id)?)?)
@@ -710,7 +712,7 @@ async fn dispatch_async(
             msgs.extend(history);
             msgs.push(json!({ "role": "user", "content": question }));
 
-            let client = build_http_client()?;
+            let client = oss_vault::build_ai_http_client()?;
             let answer = sync_ai::stream_openai_completion(
                 &client,
                 base_url,
@@ -748,7 +750,7 @@ async fn dispatch_async(
                 .as_deref()
                 .unwrap_or("https://api.openai.com/v1");
             let model = settings.openai_model.as_deref().unwrap_or("gpt-4o-mini");
-            let client = build_http_client()?;
+            let client = oss_vault::build_ai_http_client()?;
 
             // Batch translate in chunks of 40 segments so max_tokens never truncates JSON!
             for chunk in segs.chunks_mut(40) {
@@ -791,9 +793,87 @@ async fn dispatch_async(
                 save_cold_asset(&conn, doc_id, None, None, Some(&segs))?;
             }
             if let Ok(cfg) = oss_config_from_settings(&settings) {
-                let _ = push_doc_assets_to_oss(&client, &cfg, doc_id, None, Some(&segs)).await;
+                if let Ok(oss_client) = build_http_client() {
+                    let _ = push_doc_assets_to_oss(&oss_client, &cfg, doc_id, None, Some(&segs)).await;
+                }
             }
             Ok(serde_json::to_value(&segs)?)
+        }
+        "test_ai_connection" => {
+            let api_key = payload
+                .get("api_key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let base_url = payload
+                .get("base_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("https://api.openai.com/v1");
+            let model = payload
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("gpt-4o-mini");
+            let client = oss_vault::build_ai_http_client()?;
+            sync_ai::test_ai_connection(&client, base_url, api_key, model).await
+        }
+        "test_readwise_token" => {
+            let token = payload
+                .get("token")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let client = build_http_client()?;
+            sync_ai::test_readwise_token(&client, token).await
+        }
+        "test_oss_connection" => {
+            let region = payload
+                .get("region")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| anyhow!("请先填写 OSS Region（如 oss-cn-hangzhou）"))?
+                .trim()
+                .to_string();
+            let bucket = payload
+                .get("bucket")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| anyhow!("请先填写 OSS Bucket 名称"))?
+                .trim()
+                .to_string();
+            let access_key_id = payload
+                .get("access_key_id")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty() && !v.contains('•'))
+                .ok_or_else(|| anyhow!("请先填写有效的 OSS AccessKey ID"))?
+                .trim()
+                .to_string();
+            let access_key_secret = payload
+                .get("access_key_secret")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty() && !v.contains('•'))
+                .ok_or_else(|| anyhow!("请先填写有效的 OSS AccessKey Secret"))?
+                .trim()
+                .to_string();
+            let custom_domain = payload
+                .get("custom_domain")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let path_prefix = payload
+                .get("path_prefix")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or("readerq")
+                .trim_matches('/')
+                .to_string();
+            let cfg = models::OssConfig {
+                region,
+                bucket,
+                access_key_id,
+                access_key_secret,
+                custom_domain,
+                path_prefix,
+            };
+            let client = build_http_client()?;
+            oss_vault::test_oss_connection(&client, &cfg).await
         }
         "sync_oss_cloud" => {
             let (settings, local_prof) = {
