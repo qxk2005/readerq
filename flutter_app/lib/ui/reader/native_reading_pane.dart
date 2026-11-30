@@ -9,6 +9,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../common/native_latex_math.dart';
+import '../common/tag_capsule_editor.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -376,19 +377,24 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
 
     final palette = ref.read(paletteProvider);
     final noteCtrl = TextEditingController();
-    final tagsCtrl = TextEditingController();
+    final tagCapsuleCtrl = TagCapsuleController();
+    final contextTags = <String>[
+      ...doc.meta.tags,
+      ...doc.highlights.expand((h) => h.tags),
+    ];
     String chosenColor = initialColor;
 
     final confirmed = await showShadDialog<bool>(
       context: context,
       builder: (ctx) {
+        final maxBodyH = MediaQuery.of(ctx).size.height * 0.54;
         return StatefulBuilder(
           builder: (ctx, setModalState) {
             return ShadDialog(
               title: const Text('创建精读划线与批注'),
               description: Text(
                 cleanQuote,
-                maxLines: 4,
+                maxLines: 3,
                 overflow: TextOverflow.ellipsis,
               ),
               actions: [
@@ -401,83 +407,87 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                   child: const Text('保存划线'),
                 ),
               ],
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '高亮配色',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: palette.textSecondary,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: maxBodyH.clamp(220.0, 480.0),
+                ),
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '高亮配色',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: palette.textSecondary,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 10,
-                      children: _highlightColors.map((c) {
-                        final selected = chosenColor == c.id;
-                        return GestureDetector(
-                          onTap: () => setModalState(() => chosenColor = c.id),
-                          child: Container(
-                            width: 28,
-                            height: 28,
-                            decoration: BoxDecoration(
-                              color: c.dotColor,
-                              shape: BoxShape.circle,
-                              border: Border.all(
-                                color: selected
-                                    ? palette.textPrimary
-                                    : Colors.transparent,
-                                width: 2.4,
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 10,
+                        children: _highlightColors.map((c) {
+                          final selected = chosenColor == c.id;
+                          return GestureDetector(
+                            onTap: () => setModalState(() => chosenColor = c.id),
+                            child: Container(
+                              width: 28,
+                              height: 28,
+                              decoration: BoxDecoration(
+                                color: c.dotColor,
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: selected
+                                      ? palette.textPrimary
+                                      : Colors.transparent,
+                                  width: 2.4,
+                                ),
                               ),
+                              child: selected
+                                  ? const Icon(
+                                      LucideIcons.check,
+                                      size: 14,
+                                      color: Colors.white,
+                                    )
+                                  : null,
                             ),
-                            child: selected
-                                ? const Icon(
-                                    LucideIcons.check,
-                                    size: 14,
-                                    color: Colors.white,
-                                  )
-                                : null,
-                          ),
-                        );
-                      }).toList(),
-                    ),
-                    const SizedBox(height: 14),
-                    Text(
-                      '批注思考（可选）',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: palette.textSecondary,
+                          );
+                        }).toList(),
                       ),
-                    ),
-                    const SizedBox(height: 6),
-                    ShadInput(
-                      controller: noteCtrl,
-                      minLines: 3,
-                      maxLines: 5,
-                      autofocus: true,
-                      placeholder: const Text('记录此刻的灵感、质疑或行动点...'),
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      '标签（逗号分隔，可选）',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: palette.textSecondary,
+                      const SizedBox(height: 14),
+                      Text(
+                        '批注思考（可选）',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: palette.textSecondary,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 6),
-                    ShadInput(
-                      controller: tagsCtrl,
-                      placeholder: const Text('例如：第一性原理, 架构设计'),
-                    ),
-                  ],
+                      const SizedBox(height: 6),
+                      ShadInput(
+                        controller: noteCtrl,
+                        minLines: 2,
+                        maxLines: 4,
+                        placeholder: const Text('记录此刻的灵感、质疑或行动点...'),
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        '标签胶囊（点选推荐、输入自动补全或回车新建）',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: palette.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      TagCapsuleEditor(
+                        controller: tagCapsuleCtrl,
+                        contextTags: contextTags,
+                      ),
+                    ],
+                  ),
                 ),
               ),
             );
@@ -487,13 +497,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     );
 
     final note = noteCtrl.text.trim();
-    final tags = tagsCtrl.text
-        .split(RegExp(r'[,，]'))
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
+    final tags = tagCapsuleCtrl.finalizeTags();
     noteCtrl.dispose();
-    tagsCtrl.dispose();
+    tagCapsuleCtrl.dispose();
 
     if (confirmed == true && mounted) {
       await _saveQuickHighlight(
@@ -505,6 +511,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         note: note,
         tags: tags,
       );
+      if (tags.isNotEmpty && mounted) {
+        ref.invalidate(tagStatsProvider);
+      }
     }
   }
 

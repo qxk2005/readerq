@@ -9,6 +9,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../models/reader_models.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
+import '../common/tag_capsule_editor.dart';
 
 /// Shared trigger allowing text-selection "AI 解释" in `NativeReadingPane`
 /// to dispatch a contextual prompt directly into GhostReader AI.
@@ -322,8 +323,13 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
     HighlightItem hl,
     ReaderPalette palette,
   ) async {
+    final openDocForContext = ref.read(activeDocumentProvider).doc;
     final noteCtrl = TextEditingController(text: hl.note);
-    final tagsCtrl = TextEditingController(text: hl.tags.join(', '));
+    final tagCapsuleCtrl = TagCapsuleController(initialTags: hl.tags);
+    final contextTags = <String>[
+      ...?openDocForContext?.meta.tags,
+      ...?openDocForContext?.highlights.expand((h) => h.tags),
+    ];
     String selectedColor = hl.color.isEmpty ? 'yellow' : hl.color;
 
     const colorChoices = [
@@ -338,6 +344,7 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
     final saved = await showShadDialog<bool>(
       context: context,
       builder: (ctx) {
+        final maxBodyH = MediaQuery.of(ctx).size.height * 0.54;
         return StatefulBuilder(
           builder: (ctx, setDialogState) {
             return ShadDialog(
@@ -357,87 +364,92 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
                   child: const Text('保存修改'),
                 ),
               ],
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '标记颜色',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: palette.textSecondary,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: maxBodyH.clamp(220.0, 480.0),
+                ),
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '标记颜色',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: palette.textSecondary,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 10,
-                      children: colorChoices.map((c) {
-                        final isSelected = selectedColor == c.$1;
-                        return Tooltip(
-                          message: c.$3,
-                          child: GestureDetector(
-                            onTap: () =>
-                                setDialogState(() => selectedColor = c.$1),
-                            child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 120),
-                              width: 28,
-                              height: 28,
-                              decoration: BoxDecoration(
-                                color: c.$2,
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: isSelected
-                                      ? palette.textPrimary
-                                      : Colors.transparent,
-                                  width: 2.4,
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 10,
+                        children: colorChoices.map((c) {
+                          final isSelected = selectedColor == c.$1;
+                          return Tooltip(
+                            message: c.$3,
+                            child: GestureDetector(
+                              onTap: () =>
+                                  setDialogState(() => selectedColor = c.$1),
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 120),
+                                width: 28,
+                                height: 28,
+                                decoration: BoxDecoration(
+                                  color: c.$2,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: isSelected
+                                        ? palette.textPrimary
+                                        : Colors.transparent,
+                                    width: 2.4,
+                                  ),
                                 ),
+                                child: isSelected
+                                    ? const Icon(
+                                        LucideIcons.check,
+                                        size: 14,
+                                        color: Colors.white,
+                                      )
+                                    : null,
                               ),
-                              child: isSelected
-                                  ? const Icon(
-                                      LucideIcons.check,
-                                      size: 14,
-                                      color: Colors.white,
-                                    )
-                                  : null,
                             ),
-                          ),
-                        );
-                      }).toList(),
-                    ),
-                    const SizedBox(height: 14),
-                    Text(
-                      '读书批注',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: palette.textSecondary,
+                          );
+                        }).toList(),
                       ),
-                    ),
-                    const SizedBox(height: 6),
-                    ShadInput(
-                      controller: noteCtrl,
-                      minLines: 3,
-                      maxLines: 5,
-                      placeholder: const Text('写下你的思考、联想或启发...'),
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      '标签（多个用英文或中文逗号分隔）',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: palette.textSecondary,
+                      const SizedBox(height: 14),
+                      Text(
+                        '读书批注',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: palette.textSecondary,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 6),
-                    ShadInput(
-                      controller: tagsCtrl,
-                      placeholder: const Text('例如：认知科学, 方法论, 待实践'),
-                    ),
-                  ],
+                      const SizedBox(height: 6),
+                      ShadInput(
+                        controller: noteCtrl,
+                        minLines: 2,
+                        maxLines: 4,
+                        placeholder: const Text('写下你的思考、联想或启发...'),
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        '标签胶囊（点选推荐、输入自动补全或回车新建）',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: palette.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      TagCapsuleEditor(
+                        controller: tagCapsuleCtrl,
+                        contextTags: contextTags,
+                      ),
+                    ],
+                  ),
                 ),
               ),
             );
@@ -447,13 +459,9 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
     );
 
     final newNote = noteCtrl.text.trim();
-    final newTags = tagsCtrl.text
-        .split(RegExp(r'[,，]'))
-        .map((s) => s.trim())
-        .where((s) => s.isNotEmpty)
-        .toList();
+    final newTags = tagCapsuleCtrl.finalizeTags();
     noteCtrl.dispose();
-    tagsCtrl.dispose();
+    tagCapsuleCtrl.dispose();
 
     if (saved != true || !mounted) return;
 
@@ -472,6 +480,9 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
         'color': selectedColor,
         'tags': newTags,
       });
+    }
+    if (mounted) {
+      ref.invalidate(tagStatsProvider);
     }
 
     if (_forceGlobalNotebook || openDoc == null) {
@@ -532,6 +543,8 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
     return ColoredBox(
       color: palette.sidebarBg,
       child: SafeArea(
+        left: widget.isSheet,
+        right: widget.isSheet,
         top: widget.isSheet,
         bottom: widget.isSheet,
         child: Column(

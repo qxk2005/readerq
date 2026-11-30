@@ -68,12 +68,25 @@ class _AdaptiveWorkspaceShellState
     super.dispose();
   }
 
+  void _dismissAnyModalRoutes() {
+    final rootNav = Navigator.maybeOf(context, rootNavigator: true);
+    if (rootNav != null && rootNav.canPop()) {
+      rootNav.popUntil((route) => route.isFirst);
+    }
+    final localNav = Navigator.maybeOf(context);
+    if (localNav != null && localNav != rootNav && localNav.canPop()) {
+      localNav.popUntil((route) => route.isFirst);
+    }
+  }
+
   void _handleDuoNativeCommand(DuoNativeCommand cmd) {
     if (!mounted) return;
     final duoState = ref.read(duoShellStateProvider);
 
     switch (cmd.action) {
       case 'select_tab':
+        // Always dismiss any floating dialog/sheet/overlay first so the 5 main tabs ALWAYS respond immediately!
+        _dismissAnyModalRoutes();
         final tab = (cmd.payload['tab'] ?? 'home').toString();
         final prevTab = ref.read(workspaceFilterProvider).navTab;
         _duoReadingOriginTab = (tab == 'settings') ? 'library' : tab;
@@ -102,7 +115,14 @@ class _AdaptiveWorkspaceShellState
         break;
 
       case 'back':
-        ref.read(activeDocumentProvider.notifier).selectDocument(null);
+        _dismissAnyModalRoutes();
+        if (!duoState.isUnfolded &&
+            ref.read(rightInspectorTabProvider) != null) {
+          ref.read(rightInspectorTabProvider.notifier).state = null;
+        } else {
+          ref.read(rightInspectorTabProvider.notifier).state = null;
+          ref.read(activeDocumentProvider.notifier).selectDocument(null);
+        }
         break;
 
       case 'toggle_left_page':
@@ -182,6 +202,7 @@ class _AdaptiveWorkspaceShellState
         break;
 
       case 'search':
+        _dismissAnyModalRoutes();
         final navTab = ref.read(workspaceFilterProvider).navTab;
         if (navTab != 'library') {
           ref
@@ -219,42 +240,14 @@ class _AdaptiveWorkspaceShellState
     required bool isUnfolded,
     bool closeAnyIfOpen = false,
   }) {
-    if (isUnfolded) {
-      // Presented inside the RIGHT reading half-screen so the LEFT origin list NEVER changes!
-      final cur = ref.read(rightInspectorTabProvider);
-      if (cur == tab || (closeAnyIfOpen && cur != null)) {
-        ref.read(rightInspectorTabProvider.notifier).state = null;
-      } else {
-        ref.read(rightInspectorTabProvider.notifier).state = tab;
-      }
-      return;
+    _dismissAnyModalRoutes();
+    // Both unfolded right-page AND folded outer cover screen switch cleanly in-place with zero modal sheets & zero blank margin!
+    final cur = ref.read(rightInspectorTabProvider);
+    if (cur == tab || (closeAnyIfOpen && cur != null)) {
+      ref.read(rightInspectorTabProvider.notifier).state = null;
+    } else {
+      ref.read(rightInspectorTabProvider.notifier).state = tab;
     }
-
-    // Outer cover screen (`466x678`): crisp bottom sheet avoiding right vertical bar
-    showShadSheet<void>(
-      context: context,
-      side: ShadSheetSide.bottom,
-      builder: (sheetCtx) {
-        final mq = MediaQuery.of(sheetCtx);
-        return Material(
-          color: Colors.transparent,
-          child: Padding(
-            padding: EdgeInsets.only(
-              left: mq.padding.left,
-              right: mq.padding.right,
-            ),
-            child: SizedBox(
-              width: mq.size.width,
-              height: mq.size.height * 0.86,
-              child: InspectorPanels(
-                initialTab: tab,
-                isSheet: true,
-              ),
-            ),
-          ),
-        );
-      },
-    );
   }
 
   /// Detect vertical hinge/fold (Surface Duo / OPPO Find N / Galaxy Fold / Foldable iPhone)
@@ -619,9 +612,13 @@ class _AdaptiveWorkspaceShellState
         !isIosDuoMode && size.width < 600 && verticalHinge == null;
 
     return PopScope(
-      canPop: activeDoc.selectedId == null,
+      canPop: activeDoc.selectedId == null &&
+          (!isIosDuoMode || rightTab == null),
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && activeDoc.selectedId != null) {
+        if (didPop) return;
+        if (isIosDuoMode && rightTab != null) {
+          ref.read(rightInspectorTabProvider.notifier).state = null;
+        } else if (activeDoc.selectedId != null) {
           ref.read(activeDocumentProvider.notifier).selectDocument(null);
         }
       },
@@ -659,6 +656,7 @@ class _AdaptiveWorkspaceShellState
                           palette: palette,
                           filter: filter,
                           activeDoc: activeDoc,
+                          rightTab: rightTab,
                           isTabletop: isTabletop,
                         ))
                   : isCompactPhone
@@ -737,21 +735,29 @@ class _AdaptiveWorkspaceShellState
 
   /// iPhone duo Outer Cover Screen (`466x678 pt`):
   /// Zero bottom bar, zero sticky top bar; right-hand Liquid Glass vertical bar handles all navigation!
+  /// `AI 导师 / 划线笔记 / 文章信息` switches in-place across 100% of available width with zero wasted margin.
   Widget _buildIosDuoOuterWorkspace({
     required ReaderPalette palette,
     required WorkspaceFilter filter,
     required ActiveDocumentState activeDoc,
+    required String? rightTab,
     required bool isTabletop,
   }) {
     return SafeArea(
       bottom: false,
       child: activeDoc.selectedId != null
-          ? NativeReadingPane(
-              key: _sharedDuoReaderKey,
-              hideTopToolbar: true,
-              isFoldableTabletop: isTabletop,
-              onBack: () =>
-                  ref.read(activeDocumentProvider.notifier).selectDocument(null),
+          ? _DuoBookRightReadingStage(
+              inspectorTab: rightTab,
+              onCloseInspector: () =>
+                  ref.read(rightInspectorTabProvider.notifier).state = null,
+              readerPage: NativeReadingPane(
+                key: _sharedDuoReaderKey,
+                hideTopToolbar: true,
+                isFoldableTabletop: isTabletop,
+                onBack: () => ref
+                    .read(activeDocumentProvider.notifier)
+                    .selectDocument(null),
+              ),
             )
           : switch (filter.navTab) {
               'home' => HomeFeedView(
