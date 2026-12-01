@@ -127,7 +127,6 @@ class _ApplePosterColorSpec {
   final Color blockBg;
   final Color eyebrowColor;
   final Color titleColor;
-  final Color summaryColor;
   final Color monogramColor;
 
   const _ApplePosterColorSpec({
@@ -136,7 +135,6 @@ class _ApplePosterColorSpec {
     required this.blockBg,
     required this.eyebrowColor,
     required this.titleColor,
-    required this.summaryColor,
     required this.monogramColor,
   });
 
@@ -150,7 +148,6 @@ class _ApplePosterColorSpec {
           blockBg: Color(0xFF156396),
           eyebrowColor: Color(0xFFD6ECFC),
           titleColor: Color(0xFFFFFFFF),
-          summaryColor: Color(0xFFE1F0FC),
           monogramColor: Color(0x44156396),
         );
       case 1:
@@ -161,7 +158,6 @@ class _ApplePosterColorSpec {
           blockBg: Color(0xFFF7BE2B),
           eyebrowColor: Color(0xFF6B4300),
           titleColor: Color(0xFF141414),
-          summaryColor: Color(0xFF332504),
           monogramColor: Color(0x38784D00),
         );
       case 2:
@@ -173,7 +169,6 @@ class _ApplePosterColorSpec {
                 blockBg: Color(0xFF171820),
                 eyebrowColor: Color(0xFFFB923C),
                 titleColor: Color(0xFFF5F5F7),
-                summaryColor: Color(0xFFA8A8B3),
                 monogramColor: Color(0x33FB923C),
               )
             : const _ApplePosterColorSpec(
@@ -182,7 +177,6 @@ class _ApplePosterColorSpec {
                 blockBg: Color(0xFFFCFBF8),
                 eyebrowColor: Color(0xFFC94A10),
                 titleColor: Color(0xFF1D1D1F),
-                summaryColor: Color(0xFF515154),
                 monogramColor: Color(0x2EC94A10),
               );
       case 3:
@@ -193,7 +187,6 @@ class _ApplePosterColorSpec {
           blockBg: Color(0xFF185845),
           eyebrowColor: Color(0xFFC7F4E4),
           titleColor: Color(0xFFFFFFFF),
-          summaryColor: Color(0xFFDCF7ED),
           monogramColor: Color(0x40185845),
         );
       case 4:
@@ -204,7 +197,6 @@ class _ApplePosterColorSpec {
           blockBg: Color(0xFF7B2739),
           eyebrowColor: Color(0xFFFCD6DF),
           titleColor: Color(0xFFFFFFFF),
-          summaryColor: Color(0xFFF6DFE5),
           monogramColor: Color(0x407B2739),
         );
       default:
@@ -215,7 +207,6 @@ class _ApplePosterColorSpec {
           blockBg: Color(0xFF26355D),
           eyebrowColor: Color(0xFFD4DFFA),
           titleColor: Color(0xFFFFFFFF),
-          summaryColor: Color(0xFFE0E8FC),
           monogramColor: Color(0x4026355D),
         );
     }
@@ -761,7 +752,7 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                             ),
                             const SizedBox(height: 10),
                             SizedBox(
-                              height: isNarrowPane ? 320 : 352,
+                              height: isNarrowPane ? 306 : 330,
                               child: ScrollConfiguration(
                                 behavior:
                                     ScrollConfiguration.of(context).copyWith(
@@ -843,7 +834,7 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                           crossAxisCount: columnCount,
                           mainAxisSpacing: gridGap,
                           crossAxisSpacing: gridGap,
-                          mainAxisExtent: isCompactGridCard ? 236 : 276,
+                          mainAxisExtent: isCompactGridCard ? 226 : 260,
                         ),
                         delegate: SliverChildBuilderDelegate(
                           (context, index) {
@@ -1013,11 +1004,6 @@ class _AppleHeroPosterCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final rawCover = doc.imageUrl?.trim() ?? '';
-    final summary = (doc.summary?.trim().isNotEmpty == true)
-        ? doc.summary!.trim()
-        : (doc.notes?.trim().isNotEmpty == true
-            ? doc.notes!.trim()
-            : '轻触展开 120Hz 沉浸精读与 AI 导师导读。');
     final eyebrow = _buildEditorialEyebrow(doc);
     final progress = doc.readingProgress.clamp(0.0, 1.0);
     const squircle = ContinuousRectangleBorder(
@@ -1058,9 +1044,9 @@ class _AppleHeroPosterCard extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  // Upper 53%: Clean Apple Showcase Visual (zero black corner stickers!)
+                  // Upper 58%: Enlarged Clean Apple Showcase Visual
                   Expanded(
-                    flex: 53,
+                    flex: 58,
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
@@ -1103,12 +1089,12 @@ class _AppleHeroPosterCard extends StatelessWidget {
                     ),
                   ),
 
-                  // Lower 47%: Bold Chromatic Apple Editorial Block
+                  // Lower 42%: Pure Editorial Title + Source Domain (zero messy excerpt)
                   Expanded(
-                    flex: 47,
+                    flex: 42,
                     child: Container(
                       color: colorSpec.blockBg,
-                      padding: const EdgeInsets.fromLTRB(20, 14, 18, 16),
+                      padding: const EdgeInsets.fromLTRB(20, 12, 18, 12),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -1152,29 +1138,33 @@ class _AppleHeroPosterCard extends StatelessWidget {
                             ],
                           ),
                           const SizedBox(height: 5),
-                          Text(
-                            doc.title,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 17,
-                              height: 1.26,
-                              letterSpacing: -0.25,
-                              fontWeight: FontWeight.w800,
-                              color: colorSpec.titleColor,
+                          Expanded(
+                            child: Align(
+                              alignment: Alignment.topLeft,
+                              child: Text(
+                                doc.title,
+                                maxLines: 3,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 16.2,
+                                  height: 1.25,
+                                  letterSpacing: -0.25,
+                                  fontWeight: FontWeight.w800,
+                                  color: colorSpec.titleColor,
+                                ),
+                              ),
                             ),
                           ),
-                          const SizedBox(height: 6),
-                          Expanded(
-                            child: Text(
-                              summary,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                height: 1.40,
-                                color: colorSpec.summaryColor,
-                              ),
+                          const SizedBox(height: 4),
+                          Text(
+                            doc.displayDomain,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.2,
+                              fontWeight: FontWeight.w600,
+                              color: colorSpec.eyebrowColor
+                                  .withValues(alpha: 0.86),
                             ),
                           ),
                         ],
@@ -1191,8 +1181,8 @@ class _AppleHeroPosterCard extends StatelessWidget {
   }
 }
 
-/// Borderless 22pt Squircle Frosted Alabaster/Dark Story Card for Multi-Column Gallery (`2~4 列`).
-/// Uses Apple Store terracotta/coral micro-eyebrow + clean bold title + whisper-quiet context menu.
+/// Borderless 22pt Squircle Frosted Alabaster/Dark Story Card for Multi-Column Gallery (`1~6 列`).
+/// Uses Apple Store terracotta/coral micro-eyebrow + up-to-3-line bold title + whisper-quiet context menu.
 class _AppleGridStoryCard extends StatelessWidget {
   final DocumentMeta doc;
   final bool isSelected;
@@ -1216,9 +1206,6 @@ class _AppleGridStoryCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final rawCover = doc.imageUrl?.trim() ?? '';
-    final summary = (doc.summary?.trim().isNotEmpty == true)
-        ? doc.summary!.trim()
-        : (doc.notes?.trim() ?? '');
     final eyebrow = _buildEditorialEyebrow(doc);
     final progress = doc.readingProgress.clamp(0.0, 1.0);
     final eyebrowTone = palette.isDark
@@ -1254,9 +1241,9 @@ class _AppleGridStoryCard extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  // Clean Rounded Top Visual
+                  // Enlarged Editorial Album Cover Visual (~52% card height)
                   SizedBox(
-                    height: compact ? 98 : 122,
+                    height: compact ? 112 : 136,
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
@@ -1301,14 +1288,14 @@ class _AppleGridStoryCard extends StatelessWidget {
                     ),
                   ),
 
-                  // Airy Editorial Copy
+                  // Crisp Editorial Title (up to 3 lines) + Bottom Source Domain
                   Expanded(
                     child: Padding(
                       padding: EdgeInsets.fromLTRB(
                         compact ? 12 : 15,
-                        compact ? 10 : 12,
+                        compact ? 9 : 11,
                         compact ? 12 : 15,
-                        compact ? 10 : 12,
+                        compact ? 9 : 10,
                       ),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1324,34 +1311,23 @@ class _AppleGridStoryCard extends StatelessWidget {
                             ),
                           ),
                           const SizedBox(height: 4),
-                          Text(
-                            doc.title,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: compact ? 13.8 : 15,
-                              height: 1.28,
-                              letterSpacing: -0.2,
-                              fontWeight: FontWeight.w700,
-                              color: palette.textPrimary,
-                            ),
-                          ),
-                          if (summary.isNotEmpty) ...[
-                            const SizedBox(height: 5),
-                            Expanded(
+                          Expanded(
+                            child: Align(
+                              alignment: Alignment.topLeft,
                               child: Text(
-                                summary,
-                                maxLines: compact ? 1 : 2,
+                                doc.title,
+                                maxLines: 3,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  fontSize: compact ? 11.8 : 12.4,
-                                  height: 1.38,
-                                  color: palette.textSecondary,
+                                  fontSize: compact ? 13.6 : 14.8,
+                                  height: 1.28,
+                                  letterSpacing: -0.2,
+                                  fontWeight: FontWeight.w700,
+                                  color: palette.textPrimary,
                                 ),
                               ),
                             ),
-                          ] else
-                            const Spacer(),
+                          ),
                           const SizedBox(height: 4),
                           Row(
                             children: [

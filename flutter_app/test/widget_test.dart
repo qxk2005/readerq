@@ -237,4 +237,90 @@ void main() {
     await tester.pump(const Duration(milliseconds: 200));
     expect(find.text('Q'), findsNothing);
   });
+
+  testWidgets(
+      'HomeFeedView & DocumentListPane omit messy summary excerpts while rendering 3-line titles cleanly',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1360, 1100);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final sampleDocs = List<DocumentMeta>.generate(
+      10,
+      (i) => DocumentMeta(
+        id: 'doc_$i',
+        sourceUrl: 'https://www.404media.co/article-$i',
+        title:
+            '第${i + 1}篇深度长标题测试：资深工程师为何也会用错 AI——从软件流水线转向设计与验证的完整中文导读',
+        author: 'Owen Zanzal',
+        category: 'article',
+        location: 'new',
+        wordCount: 3200,
+        readingTime: '4 mins',
+        summary:
+            'Wisereads 第168期独立中文阅读评论。原文: https://www.404media.co/manifestos-fear-and-loathing-$i',
+        notes: '截断备注噪声文本_$i',
+        readingProgress: i == 0 ? 0.35 : 0.0,
+        lastActivityAt: '2026-12-01T00:00:00Z',
+        highlightsCount: i == 0 ? 2 : 0,
+        hasBody: true,
+        hasBlog: false,
+        hasSubtitles: false,
+        tags: const ['AI架构'],
+      ),
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith((ref) async => const LibraryStats(
+                totalDocuments: 6,
+                totalHighlights: 2,
+                totalTags: 1,
+              )),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, sampleDocs),
+          ),
+        ],
+        child: const MediaQuery(
+          data: MediaQueryData(size: Size(1360, 900)),
+          child: ReaderQApp(),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    // Both 今日精选 Hero cards and 探索馆藏 Grid cards render titles without messy summary URLs
+    expect(find.text('今日精选'), findsOneWidget);
+    expect(find.text('探索馆藏'), findsOneWidget);
+    expect(find.textContaining('第1篇深度长标题测试'), findsOneWidget);
+    expect(find.textContaining('第7篇深度长标题测试'), findsOneWidget);
+    expect(find.textContaining('https://www.404media.co/manifestos'), findsNothing);
+    expect(find.textContaining('Wisereads 第168期独立中文阅读评论'), findsNothing);
+    expect(find.textContaining('截断备注噪声文本'), findsNothing);
+
+    // Switch to 文库 tab and verify _FullDocumentCard also omits messy summary excerpts
+    await tester.tap(find.text('文库').first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.textContaining('第1篇深度长标题测试'), findsWidgets);
+    expect(find.textContaining('https://www.404media.co/manifestos'), findsNothing);
+    expect(find.textContaining('Wisereads 第168期独立中文阅读评论'), findsNothing);
+  });
+}
+
+class _SeededDocumentListNotifier extends DocumentListNotifier {
+  _SeededDocumentListNotifier(super.ref, List<DocumentMeta> seeded) {
+    state = DocumentListState(
+      items: seeded,
+      isLoading: false,
+      hasMore: false,
+    );
+  }
+
+  @override
+  Future<void> refresh() async {}
 }

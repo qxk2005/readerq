@@ -722,9 +722,6 @@ class _FullDocumentCardState extends State<_FullDocumentCard> {
     final doc = widget.doc;
     final palette = widget.palette;
     final progress = doc.readingProgress.clamp(0.0, 1.0);
-    final summaryText = (doc.summary?.trim().isNotEmpty == true)
-        ? doc.summary!.trim()
-        : (doc.notes?.trim() ?? '');
 
     final metaParts = <String>[
       doc.displayDomain,
@@ -765,7 +762,7 @@ class _FullDocumentCardState extends State<_FullDocumentCard> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            // Title + unread dot
+                            // Title + unread dot (up to 3 lines, no messy summary excerpt)
                             Row(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
@@ -783,11 +780,11 @@ class _FullDocumentCardState extends State<_FullDocumentCard> {
                                 Expanded(
                                   child: Text(
                                     doc.title,
-                                    maxLines: 2,
+                                    maxLines: 3,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
                                       fontSize: 14.5,
-                                      height: 1.35,
+                                      height: 1.34,
                                       fontWeight: widget.isSelected
                                           ? FontWeight.w700
                                           : FontWeight.w600,
@@ -797,7 +794,7 @@ class _FullDocumentCardState extends State<_FullDocumentCard> {
                                 ),
                               ],
                             ),
-                            const SizedBox(height: 4),
+                            const SizedBox(height: 5),
                             Text(
                               metaParts.join(' · '),
                               maxLines: 1,
@@ -807,19 +804,6 @@ class _FullDocumentCardState extends State<_FullDocumentCard> {
                                 color: palette.textMuted,
                               ),
                             ),
-                            if (summaryText.isNotEmpty) ...[
-                              const SizedBox(height: 6),
-                              Text(
-                                summaryText,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  height: 1.42,
-                                  color: palette.textSecondary,
-                                ),
-                              ),
-                            ],
                           ],
                         ),
                       ),
@@ -827,7 +811,7 @@ class _FullDocumentCardState extends State<_FullDocumentCard> {
                       _DocumentThumbnail(
                         doc: doc,
                         palette: palette,
-                        size: 58,
+                        size: 62,
                       ),
                     ],
                   ),
