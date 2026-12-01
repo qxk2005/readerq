@@ -15,6 +15,7 @@ import '../../services/icloud_config_sync_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
+import '../video/video_studio_pane.dart';
 import 'ai_model_combobox.dart';
 
 class _MigrationReportData {
@@ -983,6 +984,82 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
               ],
             ),
           ),
+        ),
+        const SizedBox(height: 16),
+        Consumer(
+          builder: (context, wRef, _) {
+            final ytSignedIn = wRef.watch(youtubeAccountSignedInProvider);
+            return FrostedShadCard(
+              palette: palette,
+              padding: const EdgeInsets.all(22),
+              title: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'YouTube / 哔哩哔哩 会员免广告播放',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                  ),
+                  if (ytSignedIn)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 9, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF16A34A).withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: const Text(
+                        '✓ 已登录免广告',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF16A34A),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              description: Text(
+                '登录一次您的 Google / YouTube Premium 或哔哩哔哩大会员账号，本地安全沙盒持久保存登录态，阅读视频文章时自动享受无广告与高码率流畅观看。',
+                style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.only(top: 14),
+                child: Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    ShadButton(
+                      size: ShadButtonSize.sm,
+                      icon: const Icon(LucideIcons.tvMinimalPlay, size: 14),
+                      onPressed: () => showVideoAccountLoginSheet(
+                        context,
+                        wRef,
+                        initialProvider: 'youtube',
+                      ),
+                      child: Text(
+                        ytSignedIn ? '管理 YouTube 会员账号' : '登录 YouTube 会员账号',
+                      ),
+                    ),
+                    ShadButton.outline(
+                      size: ShadButtonSize.sm,
+                      icon: const Icon(LucideIcons.video, size: 14),
+                      onPressed: () => showVideoAccountLoginSheet(
+                        context,
+                        wRef,
+                        initialProvider: 'bilibili',
+                      ),
+                      child: const Text('登录哔哩哔哩大会员'),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
         ),
         const SizedBox(height: 16),
         FrostedShadCard(

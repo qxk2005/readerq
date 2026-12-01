@@ -12,6 +12,7 @@ import 'package:readerq/ui/common/masterpiece_glass.dart';
 import 'package:readerq/ui/common/native_latex_math.dart';
 import 'package:readerq/ui/reader/native_reading_pane.dart';
 import 'package:readerq/ui/settings/ai_model_combobox.dart';
+import 'package:readerq/ui/video/video_studio_pane.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
 
 void main() {
@@ -572,6 +573,127 @@ void main() {
     await tester.pump();
     expect(capturedRef.read(activeDocumentProvider).selectedId, isNull);
     expect(capturedRef.read(workspaceFilterProvider).navTab, equals('home'));
+  });
+
+  testWidgets(
+      'YouTube Video Article renders 16:9 Cinema Stage + clean transcript body (zero setup clutter) and supports Unfolded Fullscreen & timestamp seek',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(951, 669);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const ytMeta = DocumentMeta(
+      id: 'yt_notion_3',
+      url: 'https://www.youtube.com/watch?v=Notion3Demo',
+      sourceUrl: 'https://www.youtube.com/watch?v=Notion3Demo',
+      title: "Notion 3.0 Explained | Top Features & What's Coming Soon!",
+      author: 'The Organized Notebook',
+      siteName: 'youtube.com',
+      category: 'video',
+      location: 'new',
+      wordCount: 1800,
+      readingTime: '8 mins',
+      readingProgress: 0.12,
+      lastActivityAt: '2026-12-01T04:00:00Z',
+      highlightsCount: 0,
+      hasBody: true,
+      hasBlog: false,
+      hasSubtitles: false,
+      tags: ['youtube', 'notion'],
+    );
+
+    const transcriptLine = '在 02:15 处详细演示了 Notion 3.0 的多智能体数据库工作流与自动化触发器。';
+    final fullVideoDoc = DocumentFull(
+      meta: ytMeta,
+      plainText: transcriptLine,
+      blocks: const [
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: transcriptLine,
+          charStart: 0,
+          charEnd: transcriptLine.length,
+        ),
+      ],
+      blogBlocks: const [],
+      highlights: const [],
+    );
+
+    late WidgetRef capturedRef;
+
+    // 1. Unfolded `iPhone duo` Inner Screen (951x669): Left = 视频影院 (16:9) + Right = Full Transcript
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith((ref) async => const LibraryStats(
+                totalDocuments: 1,
+                totalHighlights: 0,
+                totalTags: 2,
+              )),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          duoShellStateProvider.overrideWith(
+            (ref) => const DuoShellState(
+              isVerticalBarActive: true,
+              verticalBarEdge: 'trailing',
+              isUnfolded: true,
+              sceneWidth: 951,
+              sceneHeight: 669,
+            ),
+          ),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, const [ytMeta]),
+          ),
+          activeDocumentProvider.overrideWith(
+            (ref) =>
+                _SeededActiveDocumentNotifier(ref, {'yt_notion_3': fullVideoDoc}),
+          ),
+        ],
+        child: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(951, 669),
+            padding: EdgeInsets.only(right: 74, bottom: 12),
+          ),
+          child: Consumer(
+            builder: (context, ref, _) {
+              capturedRef = ref;
+              return const ReaderQApp();
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    await capturedRef
+        .read(activeDocumentProvider.notifier)
+        .selectDocument('yt_notion_3');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Left page shows `视频影院` + exactly ONE `VideoCinemaPlayerCard` (no duplicate player on right!)
+    expect(find.text('视频影院'), findsOneWidget);
+    expect(find.byType(VideoCinemaPlayerCard), findsOneWidget);
+    // Right page shows real transcript text WITHOUT old clutter buttons!
+    expect(find.textContaining('Notion 3.0 的多智能体数据库工作流'), findsOneWidget);
+    expect(find.text('尚未加载视频时间轴字幕'), findsNothing);
+    expect(find.text('登录提取字幕凭证'), findsNothing);
+
+    // Tapping `大屏观影` expands to full-bleed inner-screen theater!
+    await tester.tap(find.text('大屏观影'));
+    await tester.pump();
+    expect(capturedRef.read(duoVideoFullscreenProvider), isTrue);
+    expect(find.text('退出大屏 · 返回正文伴读'), findsOneWidget);
+
+    // Exit fullscreen back to split companion + transcript view
+    await tester.tap(find.text('退出大屏 · 返回正文伴读'));
+    await tester.pump();
+    expect(capturedRef.read(duoVideoFullscreenProvider), isFalse);
+    expect(find.text('视频影院'), findsOneWidget);
+    expect(find.textContaining('Notion 3.0 的多智能体数据库工作流'), findsOneWidget);
+
+    // Clean up singleton video session at end of test
+    VideoPlayerCoordinator.instance.releaseIfNot(null);
   });
 }
 

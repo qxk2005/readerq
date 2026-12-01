@@ -36,12 +36,14 @@ class NativeReadingPane extends ConsumerStatefulWidget {
   final VoidCallback? onBack;
   final bool isFoldableTabletop;
   final bool hideTopToolbar;
+  final bool externalVideoStageHosted;
 
   const NativeReadingPane({
     super.key,
     this.onBack,
     this.isFoldableTabletop = false,
     this.hideTopToolbar = false,
+    this.externalVideoStageHosted = false,
   });
 
   @override
@@ -1071,7 +1073,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             ),
 
           // 3. Zero-Rebuild 120Hz Reading Progress Hairline
-          if (_viewMode == 'reader' && !doc.meta.isVideo)
+          if (_viewMode == 'reader')
             ValueListenableBuilder<double>(
               valueListenable: _readingProgressNotifier,
               builder: (_, prog, __) => LinearProgressIndicator(
@@ -1085,7 +1087,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             Divider(height: 1, thickness: 1, color: palette.border),
 
           // Point-to-Point Highlight Picker Guidance Banner
-          if (_isPickerMode && _viewMode == 'reader' && !doc.meta.isVideo)
+          if (_isPickerMode && _viewMode == 'reader')
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
               color: palette.accentSoft,
@@ -1200,7 +1202,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             ),
           ),
         ),
-        if (!doc.meta.isVideo && _viewMode == 'reader') ...[
+        if (_viewMode == 'reader') ...[
           const SizedBox(width: 8),
           InkWell(
             borderRadius: BorderRadius.circular(8),
@@ -1343,7 +1345,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     // Point-to-Point Highlight Picker Toggle (`点选划线` with active badge!)
-                    if (!doc.meta.isVideo && _viewMode == 'reader') ...[
+                    if (_viewMode == 'reader') ...[
                       Tooltip(
                         message: '首尾点选划线（告别手机拖拽滑脱）',
                         child: InkWell(
@@ -1622,6 +1624,14 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     }
   }
 
+  void _seekVideoForDoc(String docId, double seconds) {
+    ref.read(videoSeekRequestProvider.notifier).state = (
+      docId: docId,
+      seconds: seconds,
+      tick: DateTime.now().microsecondsSinceEpoch,
+    );
+  }
+
   Widget _buildMainContentArea({
     required DocumentFull doc,
     required ActiveDocumentState activeState,
@@ -1641,22 +1651,122 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       );
     }
 
-    // AI Deep Blog tab
+    // Video Articles: Crisp 16:9 Ad-Free Cinema Stage + Real Highlightable Article/Transcript Body!
+    if (doc.meta.isVideo) {
+      final isVideoFullscreen = ref.watch(duoVideoFullscreenProvider);
+      final showBilingualSubs =
+          ref.watch(videoShowBilingualSubtitlesProvider(doc.meta.id));
+
+      if (isVideoFullscreen && !widget.externalVideoStageHosted) {
+        return VideoCinemaPlayerCard(
+          key: ValueKey('video_fullscreen_${doc.meta.id}'),
+          doc: doc,
+          isFullScreenMode: true,
+        );
+      }
+
+      final Widget readingOrBlogBody = _viewMode == 'blog'
+          ? _buildAiBlogMode(
+              doc: doc,
+              activeState: activeState,
+              palette: palette,
+              settings: settings,
+            )
+          : (showBilingualSubs
+              ? VideoSubtitleCompanionDrawer(doc: doc)
+              : _buildNativeReaderMode(
+                  doc: doc,
+                  activeState: activeState,
+                  palette: palette,
+                  settings: settings,
+                  ttsCtrl: ttsCtrl,
+                ));
+
+      // On unfolded `iPhone duo` / Foldable inner screen, Left Companion Page hosts the live 16:9 Cinema Stage,
+      // so the Right Page dedicates 100% of its height to pure reading & highlighting!
+      if (widget.externalVideoStageHosted) {
+        return readingOrBlogBody;
+      }
+
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          // Desktop / iPad Landscape (>= 820dp): Left 16:9 Cinema + Summary, Right Full Reading Body
+          if (!widget.isFoldableTabletop && constraints.maxWidth >= 820) {
+            final leftW =
+                (constraints.maxWidth * 0.45).clamp(340.0, 560.0);
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Container(
+                  width: leftW,
+                  decoration: BoxDecoration(
+                    color: palette.surface,
+                    border: Border(
+                      right: BorderSide(color: palette.border),
+                    ),
+                  ),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        VideoCinemaPlayerCard(doc: doc),
+                        Padding(
+                          padding: const EdgeInsets.all(18),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                doc.meta.title,
+                                style: TextStyle(
+                                  fontSize: 17.5,
+                                  height: 1.35,
+                                  fontWeight: FontWeight.w800,
+                                  color: palette.textPrimary,
+                                ),
+                              ),
+                              if (doc.meta.summary?.trim().isNotEmpty ==
+                                  true) ...[
+                                const SizedBox(height: 10),
+                                Text(
+                                  doc.meta.summary!.trim(),
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    height: 1.55,
+                                    color: palette.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                Expanded(child: readingOrBlogBody),
+              ],
+            );
+          }
+
+          // Folded `iPhone duo` outer screen / Compact phone: Top 16:9 Cinema + Bottom Full Reading Body
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              VideoCinemaPlayerCard(doc: doc),
+              Expanded(child: readingOrBlogBody),
+            ],
+          );
+        },
+      );
+    }
+
+    // AI Deep Blog tab (regular articles)
     if (_viewMode == 'blog') {
       return _buildAiBlogMode(
         doc: doc,
         activeState: activeState,
         palette: palette,
         settings: settings,
-      );
-    }
-
-    // Video Studio delegation when `doc.meta.isVideo`
-    if (doc.meta.isVideo) {
-      return VideoStudioPane(
-        key: ValueKey('video_studio_${doc.meta.id}'),
-        doc: doc,
-        isTabletop: widget.isFoldableTabletop,
       );
     }
 
@@ -1823,6 +1933,10 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                                   imageBlock: imgBlock,
                                 );
                               },
+                              onSeekVideoTimestamp: doc.meta.isVideo
+                                  ? (secs) =>
+                                      _seekVideoForDoc(doc.meta.id, secs)
+                                  : null,
                             ),
                           ),
                         ),
@@ -2229,6 +2343,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                           imageBlock: imgBlock,
                         );
                       },
+                      onSeekVideoTimestamp: doc.meta.isVideo
+                          ? (secs) => _seekVideoForDoc(doc.meta.id, secs)
+                          : null,
                     ),
                   ),
                 ),
@@ -2542,6 +2659,7 @@ class _AstBlockRenderer extends StatelessWidget {
   final void Function(ArticleBlockModel block, Map<String, String> headers)
       onZoomImage;
   final void Function(ArticleBlockModel block) onUploadAndHighlightImage;
+  final void Function(double seconds)? onSeekVideoTimestamp;
 
   const _AstBlockRenderer({
     required this.block,
@@ -2555,7 +2673,70 @@ class _AstBlockRenderer extends StatelessWidget {
     required this.onTapExistingHighlight,
     required this.onZoomImage,
     required this.onUploadAndHighlightImage,
+    this.onSeekVideoTimestamp,
   });
+
+  static final RegExp _inlineTimecodeRegex = RegExp(
+    r'(\[|\()?\b(?:(\d{1,2}):)?(\d{1,2}):([0-5]\d)\b(\]|\))?',
+  );
+
+  static double? _parseLinkTimestampSeconds(String href) {
+    final uri = Uri.tryParse(href);
+    if (uri == null) return null;
+    final rawT = uri.queryParameters['t'] ?? uri.queryParameters['start'];
+    if (rawT == null || rawT.isEmpty) return null;
+    final direct = double.tryParse(rawT.replaceAll('s', ''));
+    if (direct != null && direct >= 0) return direct;
+    final hms = RegExp(r'(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)')
+        .firstMatch(rawT.toLowerCase());
+    if (hms != null) {
+      final h = int.tryParse(hms.group(1) ?? '0') ?? 0;
+      final m = int.tryParse(hms.group(2) ?? '0') ?? 0;
+      final s = int.tryParse(hms.group(3) ?? '0') ?? 0;
+      final total = h * 3600 + m * 60 + s;
+      if (total > 0 || rawT.startsWith('0')) return total.toDouble();
+    }
+    return null;
+  }
+
+  void _appendPlainOrTimestampSpans(
+    List<InlineSpan> target,
+    String text,
+    TextStyle style,
+  ) {
+    final seekCb = onSeekVideoTimestamp;
+    if (seekCb == null || text.length < 4 || !text.contains(':')) {
+      target.add(TextSpan(text: text, style: style));
+      return;
+    }
+    int cursor = 0;
+    for (final m in _inlineTimecodeRegex.allMatches(text)) {
+      if (m.start > cursor) {
+        target.add(TextSpan(text: text.substring(cursor, m.start), style: style));
+      }
+      final hrs = int.tryParse(m.group(2) ?? '0') ?? 0;
+      final mins = int.tryParse(m.group(3) ?? '0') ?? 0;
+      final secs = int.tryParse(m.group(4) ?? '0') ?? 0;
+      final totalSecs = (hrs * 3600 + mins * 60 + secs).toDouble();
+      final matchedStr = m.group(0)!;
+      target.add(
+        TextSpan(
+          text: matchedStr,
+          style: style.copyWith(
+            color: palette.accent,
+            fontWeight: FontWeight.w700,
+            decoration: TextDecoration.underline,
+            decorationColor: palette.accent.withValues(alpha: 0.45),
+          ),
+          recognizer: TapGestureRecognizer()..onTap = () => seekCb(totalSecs),
+        ),
+      );
+      cursor = m.end;
+    }
+    if (cursor < text.length) {
+      target.add(TextSpan(text: text.substring(cursor), style: style));
+    }
+  }
 
   static Map<String, String> buildRefererHeaders(
     String imgUrl,
@@ -2702,21 +2883,31 @@ class _AstBlockRenderer extends StatelessWidget {
           .toList();
 
       if (matching.isEmpty) {
-        inlineChildren.add(
-          TextSpan(
-            text: sp.text,
-            style: spanStyle,
-            recognizer: (sp.link != null && sp.link!.isNotEmpty)
-                ? (TapGestureRecognizer()
-                  ..onTap = () {
-                    final uri = Uri.tryParse(sp.link!);
-                    if (uri != null) {
-                      launchUrl(uri, mode: LaunchMode.externalApplication);
-                    }
-                  })
-                : null,
-          ),
-        );
+        if (sp.link != null && sp.link!.isNotEmpty) {
+          final linkStr = sp.link!;
+          final linkTime = onSeekVideoTimestamp != null
+              ? _parseLinkTimestampSeconds(linkStr)
+              : null;
+          inlineChildren.add(
+            TextSpan(
+              text: sp.text,
+              style: spanStyle,
+              recognizer: TapGestureRecognizer()
+                ..onTap = () {
+                  if (linkTime != null && onSeekVideoTimestamp != null) {
+                    onSeekVideoTimestamp!(linkTime);
+                    return;
+                  }
+                  final uri = Uri.tryParse(linkStr);
+                  if (uri != null) {
+                    launchUrl(uri, mode: LaunchMode.externalApplication);
+                  }
+                },
+            ),
+          );
+        } else {
+          _appendPlainOrTimestampSpans(inlineChildren, sp.text, spanStyle);
+        }
         continue;
       }
 
@@ -2756,7 +2947,7 @@ class _AstBlockRenderer extends StatelessWidget {
             ),
           );
         } else {
-          inlineChildren.add(TextSpan(text: subText, style: spanStyle));
+          _appendPlainOrTimestampSpans(inlineChildren, subText, spanStyle);
         }
       }
     }
@@ -4170,7 +4361,9 @@ class _EmptyBlocksBookFallback extends StatelessWidget {
         child: Text(
           doc.meta.summary?.trim().isNotEmpty == true
               ? doc.meta.summary!.trim()
-              : '当前条目暂无离线正文，可切换至「原网页视图」直接浏览源网页。',
+              : (doc.meta.isVideo
+                  ? 'Readwise 尚未生成该视频的文字文稿，您可在视频窗口直接观看，或切换至「AI 深度博客」生成结构化导读。'
+                  : '当前条目暂无离线正文，可切换至「原网页视图」直接浏览源网页。'),
           textAlign: TextAlign.center,
           style: TextStyle(
             fontSize: 14,

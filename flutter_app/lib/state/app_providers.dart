@@ -10,6 +10,7 @@ import '../services/icloud_config_sync_service.dart';
 import '../services/ios_widget_bridge_service.dart';
 import '../services/tts_audiobook_service.dart';
 import '../theme/reader_theme.dart';
+import '../ui/video/video_studio_pane.dart';
 
 class WorkspaceFilter {
   final String navTab; // home | library | zen | review | highlights | settings
@@ -749,8 +750,11 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
     // Flush any pending reading progress from the previously open article immediately!
     if (state.selectedId != null && state.selectedId != docId) {
       unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
+      _ref.read(duoVideoFullscreenProvider.notifier).state = false;
     }
+    VideoPlayerCoordinator.instance.releaseIfNot(docId);
     if (docId == null || docId.isEmpty) {
+      _ref.read(duoVideoFullscreenProvider.notifier).state = false;
       state = const ActiveDocumentState();
       return;
     }

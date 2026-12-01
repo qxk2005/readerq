@@ -22,6 +22,7 @@ import '../reader/inspector_panels.dart';
 import '../reader/native_reading_pane.dart';
 import '../review/daily_review_view.dart';
 import '../settings/settings_view.dart';
+import '../video/video_studio_pane.dart';
 import '../zen/zen_read_view.dart';
 
 int _colorToArgb32(Color c) {
@@ -213,6 +214,24 @@ class _AdaptiveWorkspaceShellState
 
       case 'toggle_picker_mode':
         ref.read(duoReaderPickerModeProvider.notifier).update((v) => !v);
+        break;
+
+      case 'toggle_video_fullscreen':
+        ref.read(duoVideoFullscreenProvider.notifier).update((v) => !v);
+        break;
+
+      case 'video_login':
+        final curDoc = ref.read(activeDocumentProvider).doc;
+        final provider = curDoc != null
+            ? VideoEmbedSpec.parse(curDoc.meta).provider
+            : 'youtube';
+        unawaited(
+          showVideoAccountLoginSheet(
+            context,
+            ref,
+            initialProvider: provider,
+          ),
+        );
         break;
 
       case 'set_theme':
@@ -987,6 +1006,26 @@ class _AdaptiveWorkspaceShellState
     }
 
     final hasOpenArticle = activeDoc.selectedId != null;
+    final isVideoFullscreen = ref.watch(duoVideoFullscreenProvider) &&
+        (activeDoc.doc?.meta.isVideo == true);
+    if (isVideoFullscreen && activeDoc.doc != null) {
+      return ColoredBox(
+        color: Colors.black,
+        child: SafeArea(
+          bottom: false,
+          child: VideoCinemaPlayerCard(
+            doc: activeDoc.doc!,
+            isFullScreenMode: true,
+          ),
+        ),
+      );
+    }
+
+    final companionMode = ref.watch(duoCompanionModeProvider);
+    final leftHostsLiveVideo = (activeDoc.doc?.meta.isVideo == true) &&
+        !leftPageCollapsed &&
+        companionMode == 'cover';
+
     final allowRightTransparentGlass =
         !hasOpenArticle && settings.isWallpaperEnabled;
 
@@ -1005,6 +1044,7 @@ class _AdaptiveWorkspaceShellState
           key: ValueKey('duo_inner_reader_${activeDoc.selectedId ?? "none"}'),
           hideTopToolbar: true,
           isFoldableTabletop: isTabletop,
+          externalVideoStageHosted: leftHostsLiveVideo,
         ),
       ),
     );
@@ -1350,6 +1390,24 @@ class _AdaptiveWorkspaceShellState
 
     final companionPage = const DuoArticleCompanionPane();
     final hasOpenArticle = activeDoc.selectedId != null;
+    final isVideoFullscreen = ref.watch(duoVideoFullscreenProvider) &&
+        (activeDoc.doc?.meta.isVideo == true);
+    if (isVideoFullscreen && activeDoc.doc != null) {
+      return ColoredBox(
+        color: Colors.black,
+        child: SafeArea(
+          bottom: false,
+          child: VideoCinemaPlayerCard(
+            doc: activeDoc.doc!,
+            isFullScreenMode: true,
+          ),
+        ),
+      );
+    }
+
+    final companionMode = ref.watch(duoCompanionModeProvider);
+    final leftHostsLiveVideo =
+        (activeDoc.doc?.meta.isVideo == true) && companionMode == 'cover';
     final allowRightTransparentGlass =
         !hasOpenArticle && settings.isWallpaperEnabled;
 
@@ -1367,6 +1425,7 @@ class _AdaptiveWorkspaceShellState
         readerPage: NativeReadingPane(
           key: ValueKey('foldable_reader_${activeDoc.selectedId ?? "none"}'),
           isFoldableTabletop: isTabletop,
+          externalVideoStageHosted: leftHostsLiveVideo,
           onBack: hasOpenArticle
               ? () =>
                    ref.read(activeDocumentProvider.notifier).selectDocument(null)

@@ -9,6 +9,7 @@ import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
 import '../common/tag_capsule_editor.dart';
 import '../library/document_list_pane.dart';
+import '../video/video_studio_pane.dart';
 
 Map<String, String> _coverRefererHeaders(String url, String? sourceUrl) {
   final lower = url.toLowerCase();
@@ -305,8 +306,10 @@ class _DuoArticleCompanionPaneState
                   child: Row(
                     children: [
                       _buildModeSegment(
-                        label: '本文封面',
-                        icon: LucideIcons.bookMarked,
+                        label: doc?.meta.isVideo == true ? '视频影院' : '本文封面',
+                        icon: doc?.meta.isVideo == true
+                            ? LucideIcons.clapperboard
+                            : LucideIcons.bookMarked,
                         selected: mode == 'cover',
                         palette: palette,
                         onTap: () => ref
@@ -449,25 +452,27 @@ class _DuoArticleCompanionPaneState
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // 1. Cover Art or Classical Book Jacket
+            // 1. Live 16:9 Cinema Stage (for Video Articles on Unfolded Inner Screen!) or Editorial Cover Art
             ClipRRect(
               borderRadius: BorderRadius.circular(16),
-              child: coverUrl.isNotEmpty
-                  ? ConstrainedBox(
-                      constraints: const BoxConstraints(
-                        minHeight: 150,
-                        maxHeight: 215,
-                      ),
-                      child: CachedNetworkImage(
-                        imageUrl: coverUrl,
-                        httpHeaders: headers,
-                        fit: BoxFit.cover,
-                        width: double.infinity,
-                        errorWidget: (_, __, ___) =>
-                            _buildTypographicJacket(meta, palette),
-                      ),
-                    )
-                  : _buildTypographicJacket(meta, palette),
+              child: meta.isVideo
+                  ? VideoCinemaPlayerCard(doc: doc)
+                  : (coverUrl.isNotEmpty
+                      ? ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minHeight: 150,
+                            maxHeight: 215,
+                          ),
+                          child: CachedNetworkImage(
+                            imageUrl: coverUrl,
+                            httpHeaders: headers,
+                            fit: BoxFit.cover,
+                            width: double.infinity,
+                            errorWidget: (_, __, ___) =>
+                                _buildTypographicJacket(meta, palette),
+                          ),
+                        )
+                      : _buildTypographicJacket(meta, palette)),
             ),
 
             const SizedBox(height: 14),

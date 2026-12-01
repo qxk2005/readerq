@@ -760,7 +760,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
         DuoShellBridge.shared.sendCommand("toggle_notebook")
       },
     ]
-    if !isVideo && viewMode == "reader" {
+    if viewMode == "reader" {
       quickTools.append(
         UIAction(
           title: isPickerMode ? "退出点选划线" : "开启点选划线",
@@ -768,6 +768,24 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
           state: isPickerMode ? .on : .off
         ) { _ in
           DuoShellBridge.shared.sendCommand("toggle_picker_mode")
+        }
+      )
+    }
+    if isVideo {
+      quickTools.append(
+        UIAction(
+          title: "大屏全屏观影",
+          image: UIImage(systemName: "arrow.up.left.and.arrow.down.right")
+        ) { _ in
+          DuoShellBridge.shared.sendCommand("toggle_video_fullscreen")
+        }
+      )
+      quickTools.append(
+        UIAction(
+          title: "YouTube 会员免广告登录",
+          image: UIImage(systemName: "person.badge.key")
+        ) { _ in
+          DuoShellBridge.shared.sendCommand("video_login")
         }
       )
     }
@@ -779,7 +797,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
       options: .displayInline,
       children: [
         UIAction(
-          title: isVideo ? "视频双语工作台" : "原文精读",
+          title: isVideo ? "视频与正文精读" : "原文精读",
           image: UIImage(systemName: isVideo ? "video" : "book"),
           state: viewMode == "reader" ? .on : .off
         ) { _ in

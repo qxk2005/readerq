@@ -23,6 +23,8 @@ dependencies:
   flutter_tts: ^4.2.0
   audio_session: ^0.1.21
   webview_flutter: ^4.10.0
+  webview_flutter_wkwebview: ^3.15.0
+  webview_flutter_android: ^4.0.0
   url_launcher: ^6.3.1
   file_picker: ^8.1.7
   share_plus: ^10.1.4
