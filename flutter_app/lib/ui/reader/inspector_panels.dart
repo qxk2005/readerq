@@ -11,6 +11,7 @@ import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/native_markdown_view.dart';
 import '../common/tag_capsule_editor.dart';
+import 'duo_article_companion_cover.dart';
 
 /// Shared trigger allowing text-selection "AI 解释" in `NativeReadingPane`
 /// to dispatch a contextual prompt directly into GhostReader AI.
@@ -637,38 +638,41 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
                   ),
                   if (widget.onClose != null) ...[
                     const SizedBox(width: 8),
-                    InkWell(
-                      borderRadius: BorderRadius.circular(8),
-                      onTap: widget.onClose,
-                      child: Container(
-                        height: 34,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        decoration: BoxDecoration(
-                          color: palette.accentSoft,
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(
-                            color: palette.accent.withValues(alpha: 0.35),
-                          ),
-                        ),
-                        alignment: Alignment.center,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              LucideIcons.bookOpen,
-                              size: 13.5,
-                              color: palette.accent,
+                    Material(
+                      color: Colors.transparent,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: widget.onClose,
+                        child: Container(
+                          height: 36,
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          decoration: BoxDecoration(
+                            color: palette.accentSoft,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: palette.accent.withValues(alpha: 0.35),
                             ),
-                            const SizedBox(width: 5),
-                            Text(
-                              '返回正文',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
+                          ),
+                          alignment: Alignment.center,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                LucideIcons.bookOpen,
+                                size: 13.5,
                                 color: palette.accent,
                               ),
-                            ),
-                          ],
+                              const SizedBox(width: 5),
+                              Text(
+                                '返回正文',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: palette.accent,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -745,13 +749,170 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        Text(
-          meta.title,
-          style: TextStyle(
-            fontSize: 16,
-            height: 1.4,
-            fontWeight: FontWeight.w700,
-            color: palette.textPrimary,
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Text(
+                meta.title,
+                style: TextStyle(
+                  fontSize: 16,
+                  height: 1.4,
+                  fontWeight: FontWeight.w700,
+                  color: palette.textPrimary,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            ShadButton.outline(
+              size: ShadButtonSize.sm,
+              onPressed: () => showDocumentMetadataEditorDialog(
+                context: context,
+                ref: ref,
+                meta: meta,
+                palette: palette,
+              ),
+              icon: const Padding(
+                padding: EdgeInsets.only(right: 4),
+                child: Icon(LucideIcons.pencil, size: 12.5),
+              ),
+              child: const Text('编辑元数据'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+
+        // Interactive Document Tags Card (always visible even when 0 tags!)
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: palette.surface,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: palette.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(LucideIcons.tags, size: 13.5, color: palette.accent),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '本文标签',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                  ),
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => showDocumentMetadataEditorDialog(
+                      context: context,
+                      ref: ref,
+                      meta: meta,
+                      palette: palette,
+                      focusTagsInitially: true,
+                    ),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: palette.accentSoft,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            LucideIcons.plus,
+                            size: 11.5,
+                            color: palette.accent,
+                          ),
+                          const SizedBox(width: 3),
+                          Text(
+                            '加标签',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: palette.accent,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              if (meta.tags.isEmpty)
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => showDocumentMetadataEditorDialog(
+                    context: context,
+                    ref: ref,
+                    meta: meta,
+                    palette: palette,
+                    focusTagsInitially: true,
+                  ),
+                  child: Text(
+                    '暂未给本文打标签，点击此处添加 #标签...',
+                    style: TextStyle(fontSize: 12, color: palette.textMuted),
+                  ),
+                )
+              else
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: meta.tags.map((t) {
+                    return Container(
+                      padding: const EdgeInsets.fromLTRB(9, 4, 6, 4),
+                      decoration: BoxDecoration(
+                        color: palette.accentSoft,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: palette.accent.withValues(alpha: 0.32),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '#$t',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: palette.accent,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () {
+                              final next = meta.tags
+                                  .where((e) =>
+                                      e.toLowerCase() != t.toLowerCase())
+                                  .toList();
+                              ref
+                                  .read(activeDocumentProvider.notifier)
+                                  .updateDocumentMetadata(tags: next);
+                            },
+                            child: Icon(
+                              LucideIcons.x,
+                              size: 11.5,
+                              color: palette.accent.withValues(alpha: 0.8),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }).toList(),
+                ),
+            ],
           ),
         ),
         const SizedBox(height: 12),
@@ -882,31 +1043,6 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
                 ),
               ],
             ),
-          ),
-        ],
-
-        // Tags
-        if (meta.tags.isNotEmpty) ...[
-          const SizedBox(height: 14),
-          Text(
-            '文档标签',
-            style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
-              color: palette.textSecondary,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: meta.tags
-                .map(
-                  (t) => ShadBadge.secondary(
-                    child: Text('#$t', style: const TextStyle(fontSize: 11.5)),
-                  ),
-                )
-                .toList(),
           ),
         ],
 
@@ -1510,14 +1646,22 @@ class _InspectorHighlightCard extends StatelessWidget {
                       ),
                       const SizedBox(height: 5),
                     ],
-                    SelectableText(
-                      hl.text,
-                      style: TextStyle(
-                        fontSize: 13,
-                        height: 1.5,
-                        color: palette.textPrimary,
+                    if (hl.text.contains('!['))
+                      NativeMarkdownView(
+                        markdown: hl.text,
+                        palette: palette,
+                        baseFontSize: 13,
+                        lineHeight: 1.5,
+                      )
+                    else
+                      SelectableText(
+                        hl.text,
+                        style: TextStyle(
+                          fontSize: 13,
+                          height: 1.5,
+                          color: palette.textPrimary,
+                        ),
                       ),
-                    ),
                     if (hl.note.trim().isNotEmpty) ...[
                       const SizedBox(height: 8),
                       Container(

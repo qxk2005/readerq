@@ -201,11 +201,33 @@ final class DuoPassThroughSlotViewController: UIViewController {
 /// passes 100% of content-stage touches straight down to the permanent `FlutterViewController` at `z = 0`!
 @available(iOS 27.1, *)
 final class DuoChromeOverlayView: UIView {
+  weak var chromeTabController: ReaderQDuoTabBarController?
+
   override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
     guard let hit = super.hitTest(point, with: event) else { return nil }
     if hit === self || hit is DuoPassThroughSlotView {
       return nil
     }
+
+    // When no native popup menu is presented, strictly confine hit-testing to the physical
+    // Liquid Glass Vertical Bar strip (~78pt) so invisible UINavigationBar containers across
+    // the top of the screen NEVER swallow Flutter taps (such as `返回正文` at top-right)!
+    if let ctrl = chromeTabController, ctrl.presentedViewController == nil {
+      let edge = ctrl.traitCollection.verticalBarEdge
+      let slotInsets = ctrl.activeSlotViewController?.view.safeAreaInsets ?? .zero
+      if edge == .trailing {
+        let barZone = max(84.0, slotInsets.right + 6.0)
+        if point.x < bounds.width - barZone {
+          return nil
+        }
+      } else if edge == .leading {
+        let barZone = max(84.0, slotInsets.left + 6.0)
+        if point.x > barZone {
+          return nil
+        }
+      }
+    }
+
     var cursor: UIView? = hit
     while let v = cursor, v !== self {
       if v is UIControl || v is UITabBar || v is UINavigationBar || v is UIToolbar {
@@ -261,6 +283,7 @@ final class ReaderQDuoHostViewController: UIViewController {
     flutterVC.didMove(toParent: self)
 
     // Layer 1: Pass-through iOS 27 Liquid Glass Vertical Bar Chrome
+    overlayContainer.chromeTabController = chromeTabController
     overlayContainer.frame = view.bounds
     overlayContainer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     overlayContainer.backgroundColor = .clear
@@ -287,15 +310,19 @@ final class ReaderQDuoHostViewController: UIViewController {
   }
 
   func syncSafeAreaToFlutter() {
-    guard let activeSlot = chromeTabController.activeSlotViewController else { return }
-    let slotInsets = activeSlot.view.safeAreaInsets
+    let edge = chromeTabController.traitCollection.verticalBarEdge
+    let slotInsets = chromeTabController.activeSlotViewController?.view.safeAreaInsets ?? .zero
     let baseInsets = view.safeAreaInsets
-    // Forward ONLY horizontal vertical-bar insets (`left` / `right`) — never leak UINavigationBar's top inset!
+    // Enforce a 76pt floor on the active vertical-bar edge so mid-unfold transitions NEVER drop
+    // Flutter's `MediaQuery.padding` to 0 and text NEVER slides beneath the vertical bar!
+    let minBarInset: CGFloat = 76.0
+    let targetLeft: CGFloat = (edge == .leading) ? max(minBarInset, slotInsets.left) : max(0, slotInsets.left)
+    let targetRight: CGFloat = (edge == .trailing) ? max(minBarInset, slotInsets.right) : max(0, slotInsets.right)
     let extra = UIEdgeInsets(
       top: 0,
-      left: max(0, slotInsets.left - baseInsets.left),
+      left: max(0, targetLeft - baseInsets.left),
       bottom: 0,
-      right: max(0, slotInsets.right - baseInsets.right)
+      right: max(0, targetRight - baseInsets.right)
     )
     if flutterVC.additionalSafeAreaInsets != extra {
       flutterVC.additionalSafeAreaInsets = extra
@@ -427,6 +454,16 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     if nowUnfolded != isUnfoldedState {
       isUnfoldedState = nowUnfolded
       rebuildVerticalBarItems(force: true)
+      // Re-sync metrics & safe area after fold/unfold animation settles so Flutter viewport never desyncs!
+      for delay in [0.05, 0.16] {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+          guard let self = self else { return }
+          self.syncTabBarVisibility(animated: false)
+          self.reportMetricsIfChanged()
+          self.hostOwner?.syncSafeAreaToFlutter()
+          self.hostOwner?.flutterVC.view.setNeedsLayout()
+        }
+      }
     }
     // Always re-assert tab bar visibility on every layout/keyboard/dialog pass so UIKit NEVER unhides the 5 buttons!
     syncTabBarVisibility(animated: false)
@@ -615,17 +652,17 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
   }
 
   private func buildReadingOverflowMenu() -> UIMenu {
-    // 1. Audio & Annotation Quick Group (prominent at top of menu — replaces squeezed overflow icons!)
+    // 1. Audio & Annotation Quick Group (pure Chinese labels — zero English or +/- suffixes!)
     var quickTools: [UIMenuElement] = [
       UIAction(
-        title: isTtsPlaying ? "暂停正在朗读 (TTS)" : "开启语音听书 (TTS)",
+        title: isTtsPlaying ? "暂停语音朗读" : "开启语音听书",
         image: UIImage(systemName: isTtsPlaying ? "pause.circle.fill" : "headphones"),
         state: isTtsPlaying ? .on : .off
       ) { _ in
         DuoShellBridge.shared.sendCommand("toggle_tts")
       },
       UIAction(
-        title: inspectorTab == "notebook" ? "收起划线笔记本" : "查看本文划线笔记",
+        title: inspectorTab == "notebook" ? "收起划线笔记" : "查看划线笔记",
         image: UIImage(systemName: "highlighter"),
         state: inspectorTab == "notebook" ? .on : .off
       ) { _ in
@@ -635,7 +672,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     if !isVideo && viewMode == "reader" {
       quickTools.append(
         UIAction(
-          title: isPickerMode ? "退出段落点选划线" : "开启段落点选划线",
+          title: isPickerMode ? "退出点选划线" : "开启点选划线",
           image: UIImage(systemName: "pencil.and.outline"),
           state: isPickerMode ? .on : .off
         ) { _ in
@@ -658,7 +695,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
           DuoShellBridge.shared.sendCommand("set_view_mode", extra: ["mode": "reader"])
         },
         UIAction(
-          title: hasBlog ? "AI 深度博客（已就绪）" : "AI 深度博客",
+          title: hasBlog ? "深度解读博客（已就绪）" : "深度解读博客",
           image: UIImage(systemName: "sparkles"),
           state: viewMode == "blog" ? .on : .off
         ) { _ in
@@ -695,39 +732,39 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
       }
     )
 
-    // 4. Font Size Group
+    // 4. Font Size Group (no A+ / A- suffixes)
     let fontGroup = UIMenu(
       title: "字号调节",
       options: .displayInline,
       children: [
-        UIAction(title: "增大正文字号 (A+)", image: UIImage(systemName: "textformat.size.larger")) { _ in
+        UIAction(title: "增大正文字号", image: UIImage(systemName: "textformat.size.larger")) { _ in
           DuoShellBridge.shared.sendCommand("adjust_font", extra: ["delta": 1.0])
         },
-        UIAction(title: "减小正文字号 (A-)", image: UIImage(systemName: "textformat.size.smaller")) { _ in
+        UIAction(title: "减小正文字号", image: UIImage(systemName: "textformat.size.smaller")) { _ in
           DuoShellBridge.shared.sendCommand("adjust_font", extra: ["delta": -1.0])
         },
       ]
     )
 
-    // 5. Document Triage & Global Sync Group
+    // 5. Document Triage & Global Sync Group (pure Chinese, zero English or (+) suffixes)
     let triageGroup = UIMenu(
       title: "流转与同步",
       options: .displayInline,
       children: [
-        UIAction(title: "移至稍后读 (Later)", image: UIImage(systemName: "clock")) { _ in
-          DuoShellBridge.shared.sendCommand("move_doc", extra: ["location": "later"])
-        },
-        UIAction(title: "归档本文 (Archive)", image: UIImage(systemName: "archivebox")) { _ in
-          DuoShellBridge.shared.sendCommand("move_doc", extra: ["location": "archive"])
-        },
-        UIAction(title: "查看文章元数据", image: UIImage(systemName: "info.circle")) { _ in
+        UIAction(title: "文章信息与标签", image: UIImage(systemName: "tag")) { _ in
           DuoShellBridge.shared.sendCommand("toggle_info")
         },
-        UIAction(title: "收录新网页或视频 (+)", image: UIImage(systemName: "plus.circle")) { _ in
+        UIAction(title: "移至稍后读", image: UIImage(systemName: "clock")) { _ in
+          DuoShellBridge.shared.sendCommand("move_doc", extra: ["location": "later"])
+        },
+        UIAction(title: "归档本文", image: UIImage(systemName: "archivebox")) { _ in
+          DuoShellBridge.shared.sendCommand("move_doc", extra: ["location": "archive"])
+        },
+        UIAction(title: "收录新网页或视频", image: UIImage(systemName: "plus.circle")) { _ in
           DuoShellBridge.shared.sendCommand("add_url")
         },
         UIAction(
-          title: isSyncing ? "取消正在进行的同步" : "立即同步 Readwise",
+          title: isSyncing ? "取消正在同步" : "立即同步文库",
           image: UIImage(systemName: isSyncing ? "stop.circle" : "arrow.trianglehead.2.clockwise")
         ) { _ in
           DuoShellBridge.shared.sendCommand("sync")
@@ -736,7 +773,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
           title: "关闭当前文章",
           image: UIImage(systemName: "xmark.circle")
         ) { _ in
-          DuoShellBridge.shared.sendCommand("back")
+          DuoShellBridge.shared.sendCommand("close_article")
         },
       ]
     )

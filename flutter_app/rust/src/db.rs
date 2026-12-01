@@ -1343,6 +1343,186 @@ pub fn update_reading_progress(conn: &Connection, doc_id: &str, progress: f64) -
     Ok(())
 }
 
+pub fn update_document_metadata(
+    conn: &mut Connection,
+    id: &str,
+    title: Option<&str>,
+    author: Option<&str>,
+    summary: Option<&str>,
+    notes: Option<&str>,
+    tags: Option<&[String]>,
+) -> Result<DocumentMeta> {
+    let existing = conn
+        .query_row(
+            "SELECT id, url, source_url, title, author, source, category, location,
+                    site_name, word_count, reading_time, created_at, updated_at,
+                    published_date, summary, notes, image_url, parent_id,
+                    reading_progress, last_activity_at, highlights_count,
+                    has_body, has_blog, has_subtitles, tags_csv
+             FROM documents_meta WHERE id = ?1",
+            params![id],
+            row_to_doc_meta,
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("未找到对应文章: {id}"))?;
+
+    let final_title = match title.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => t.to_string(),
+        None => existing.title.clone(),
+    };
+    let final_author = match author {
+        Some(a) => {
+            let trimmed = a.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => existing.author.clone(),
+    };
+    let final_summary = match summary {
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => existing.summary.clone(),
+    };
+    let final_notes = match notes {
+        Some(n) => {
+            let trimmed = n.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => existing.notes.clone(),
+    };
+    let final_tags: Vec<String> = match tags {
+        Some(list) => {
+            let mut deduped: Vec<String> = Vec::new();
+            for raw in list {
+                let clean = raw.trim().trim_start_matches('#').trim();
+                if !clean.is_empty()
+                    && !deduped.iter().any(|e| e.eq_ignore_ascii_case(clean))
+                {
+                    deduped.push(clean.to_string());
+                }
+            }
+            deduped
+        }
+        None => existing.tags.clone(),
+    };
+
+    let tags_csv = final_tags.join("\t");
+    let tags_space = final_tags.join(" ");
+    let now = Utc::now().to_rfc3339();
+
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE documents_meta
+         SET title = ?2,
+             author = ?3,
+             summary = ?4,
+             notes = ?5,
+             tags_csv = ?6,
+             updated_at = ?7,
+             last_activity_at = ?7
+         WHERE id = ?1",
+        params![
+            id,
+            final_title,
+            final_author,
+            final_summary,
+            final_notes,
+            tags_csv,
+            now
+        ],
+    )?;
+
+    tx.execute("DELETE FROM documents_fts WHERE doc_id = ?1", params![id])?;
+    tx.execute(
+        "INSERT INTO documents_fts (doc_id, title, author, summary, notes, tags_text)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            id,
+            final_title,
+            final_author.as_deref().unwrap_or(""),
+            final_summary.as_deref().unwrap_or(""),
+            final_notes.as_deref().unwrap_or(""),
+            tags_space
+        ],
+    )?;
+
+    tx.execute("DELETE FROM document_tags WHERE document_id = ?1", params![id])?;
+    for t in &final_tags {
+        let key = t.to_lowercase();
+        tx.execute(
+            "INSERT OR REPLACE INTO tags (key, name) VALUES (?1, ?2)",
+            params![key, t],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO document_tags (document_id, tag_key, used_at) VALUES (?1, ?2, ?3)",
+            params![id, key, now],
+        )?;
+    }
+
+    let mut rw_payload = serde_json::Map::new();
+    if title.is_some() {
+        rw_payload.insert("title".to_string(), Value::String(final_title.clone()));
+    }
+    if author.is_some() {
+        rw_payload.insert(
+            "author".to_string(),
+            Value::String(final_author.clone().unwrap_or_default()),
+        );
+    }
+    if summary.is_some() {
+        rw_payload.insert(
+            "summary".to_string(),
+            Value::String(final_summary.clone().unwrap_or_default()),
+        );
+    }
+    if notes.is_some() {
+        rw_payload.insert(
+            "notes".to_string(),
+            Value::String(final_notes.clone().unwrap_or_default()),
+        );
+    }
+    if tags.is_some() {
+        rw_payload.insert(
+            "tags".to_string(),
+            Value::Array(final_tags.iter().cloned().map(Value::String).collect()),
+        );
+    }
+
+    if !rw_payload.is_empty() {
+        tx.execute(
+            "INSERT INTO outbox_mutations (entity_type, entity_id, action, payload_json, created_at)
+             VALUES ('document', ?1, 'update', ?2, ?3)",
+            params![id, Value::Object(rw_payload).to_string(), now],
+        )?;
+    }
+    tx.commit()?;
+
+    conn.query_row(
+        "SELECT id, url, source_url, title, author, source, category, location,
+                site_name, word_count, reading_time, created_at, updated_at,
+                published_date, summary, notes, image_url, parent_id,
+                reading_progress, last_activity_at, highlights_count,
+                has_body, has_blog, has_subtitles, tags_csv
+         FROM documents_meta WHERE id = ?1",
+        params![id],
+        row_to_doc_meta,
+    )
+    .map_err(Into::into)
+}
+
 pub fn move_documents(conn: &mut Connection, ids: &[String], location: &str) -> Result<usize> {
     let tx = conn.transaction()?;
     let now = Utc::now().to_rfc3339();

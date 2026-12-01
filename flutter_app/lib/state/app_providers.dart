@@ -388,6 +388,8 @@ final rightInspectorTabProvider = StateProvider<String?>((ref) => null);
 /// iPhone duo (`iPhone19,4`) specialized continuity & vertical-bar shared state
 final lastReadDocumentIdProvider = StateProvider<String?>((ref) => null);
 final duoLeftPageCollapsedProvider = StateProvider<bool>((ref) => false);
+/// `'cover'` (Editorial Book Cover Poster, default) | `'list'` (Standard Compact Document List)
+final duoCompanionModeProvider = StateProvider<String>((ref) => 'cover');
 final duoReaderViewModeProvider = StateProvider<String>((ref) => 'reader');
 final duoReaderPickerModeProvider = StateProvider<bool>((ref) => false);
 final duoSearchFocusTickProvider = StateProvider<int>((ref) => 0);
@@ -552,6 +554,14 @@ class DocumentListNotifier extends StateNotifier<DocumentListState> {
           .map((d) => d.id == docId && progress > d.readingProgress
               ? d.copyWith(readingProgress: progress)
               : d)
+          .toList(),
+    );
+  }
+
+  void replaceDocumentMetaOptimistic(DocumentMeta updated) {
+    state = state.copyWith(
+      items: state.items
+          .map((d) => d.id == updated.id ? updated : d)
           .toList(),
     );
   }
@@ -815,6 +825,42 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
       ),
     );
     _ref.read(libraryRefreshTickProvider.notifier).state++;
+  }
+
+  Future<DocumentMeta?> updateDocumentMetadata({
+    String? title,
+    String? author,
+    String? summary,
+    String? notes,
+    List<String>? tags,
+  }) async {
+    final d = state.doc;
+    if (d == null) return null;
+    final payload = <String, dynamic>{'id': d.meta.id};
+    if (title != null) payload['title'] = title;
+    if (author != null) payload['author'] = author;
+    if (summary != null) payload['summary'] = summary;
+    if (notes != null) payload['notes'] = notes;
+    if (tags != null) payload['tags'] = tags;
+
+    final raw = await ReaderQCoreBridge.instance.call(
+      'update_document_metadata',
+      payload,
+    ) as Map<String, dynamic>;
+    final updatedMeta = DocumentMeta.fromJson(raw);
+    if (state.doc?.meta.id == updatedMeta.id) {
+      state = state.copyWith(doc: state.doc!.copyWith(meta: updatedMeta));
+    }
+    _ref
+        .read(documentListProvider.notifier)
+        .replaceDocumentMetaOptimistic(updatedMeta);
+    _ref.invalidate(tagStatsProvider);
+    unawaited(() async {
+      try {
+        await ReaderQCoreBridge.instance.invokeStream('flush_outbox').result;
+      } catch (_) {}
+    }());
+    return updatedMeta;
   }
 
   void clearJumpOffset() {

@@ -1,3 +1,5 @@
+const Object _metaSentinel = Object();
+
 class DocumentMeta {
   final String id;
   final String? url;
@@ -68,6 +70,10 @@ class DocumentMeta {
   }
 
   DocumentMeta copyWith({
+    String? title,
+    Object? author = _metaSentinel,
+    Object? summary = _metaSentinel,
+    Object? notes = _metaSentinel,
     String? location,
     double? readingProgress,
     int? highlightsCount,
@@ -80,8 +86,8 @@ class DocumentMeta {
       id: id,
       url: url,
       sourceUrl: sourceUrl,
-      title: title,
-      author: author,
+      title: title ?? this.title,
+      author: identical(author, _metaSentinel) ? this.author : author as String?,
       source: source,
       category: category,
       location: location ?? this.location,
@@ -91,8 +97,10 @@ class DocumentMeta {
       createdAt: createdAt,
       updatedAt: updatedAt,
       publishedDate: publishedDate,
-      summary: summary,
-      notes: notes,
+      summary: identical(summary, _metaSentinel)
+          ? this.summary
+          : summary as String?,
+      notes: identical(notes, _metaSentinel) ? this.notes : notes as String?,
       imageUrl: imageUrl,
       readingProgress: readingProgress ?? this.readingProgress,
       lastActivityAt: lastActivityAt,

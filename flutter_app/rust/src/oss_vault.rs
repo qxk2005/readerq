@@ -781,11 +781,19 @@ pub async fn fetch_anti_hotlink_image(
             .unwrap_or_else(|| format!("{}://{}/", parsed.scheme(), parsed.host_str().unwrap_or("")))
     };
 
+    let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
     let resp = client
         .get(&resolved)
-        .header("Referer", referer)
+        .header("User-Agent", ua)
+        .header("Referer", &referer)
         .send()
         .await?;
+    let resp = if resp.status().as_u16() == 403 || resp.status().as_u16() == 401 {
+        // Signed S3 / Cloudflare assets sometimes reject foreign Referer; retry cleanly without Referer!
+        client.get(&resolved).header("User-Agent", ua).send().await?
+    } else {
+        resp
+    };
     if !resp.status().is_success() {
         return Err(anyhow!("图片拉取失败: HTTP {}", resp.status()));
     }
@@ -804,8 +812,28 @@ pub async fn upload_highlight_image_to_oss(
     doc_id: &str,
     image_url: &str,
     source_url: Option<&str>,
+    preloaded_bytes_b64: Option<&str>,
 ) -> Result<String> {
-    let (bytes, ct) = fetch_anti_hotlink_image(client, image_url, source_url).await?;
+    let (bytes, ct) = if let Some(b64) = preloaded_bytes_b64.filter(|s| !s.trim().is_empty()) {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .context("解码本地缓存图片失败")?;
+        let lower = image_url.to_lowercase();
+        let guessed_ct = if lower.contains(".png") {
+            "image/png"
+        } else if lower.contains(".webp") {
+            "image/webp"
+        } else if lower.contains(".gif") {
+            "image/gif"
+        } else if lower.contains(".svg") {
+            "image/svg+xml"
+        } else {
+            "image/jpeg"
+        };
+        (decoded, guessed_ct.to_string())
+    } else {
+        fetch_anti_hotlink_image(client, image_url, source_url).await?
+    };
     let ext = if ct.contains("png") {
         "png"
     } else if ct.contains("webp") {

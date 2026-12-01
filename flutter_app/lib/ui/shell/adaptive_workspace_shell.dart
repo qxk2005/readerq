@@ -16,6 +16,7 @@ import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
 import '../home/home_feed_view.dart';
 import '../library/document_list_pane.dart';
+import '../reader/duo_article_companion_cover.dart';
 import '../reader/inspector_panels.dart';
 import '../reader/native_reading_pane.dart';
 import '../review/daily_review_view.dart';
@@ -50,7 +51,6 @@ class _AdaptiveWorkspaceShellState
   final GlobalKey _sharedDuoLibraryKey = GlobalKey();
   final GlobalKey _sharedDuoZenKey = GlobalKey();
   final GlobalKey _sharedDuoReviewKey = GlobalKey();
-  String _duoReadingOriginTab = 'home';
   StreamSubscription<DuoNativeCommand>? _duoCommandSub;
   String? _autoPreloadedFilterKey;
 
@@ -91,7 +91,6 @@ class _AdaptiveWorkspaceShellState
         _dismissAnyModalRoutes();
         final tab = (cmd.payload['tab'] ?? 'home').toString();
         final prevTab = ref.read(workspaceFilterProvider).navTab;
-        _duoReadingOriginTab = (tab == 'settings') ? 'library' : tab;
         ref
             .read(workspaceFilterProvider.notifier)
             .update((s) => s.copyWith(navTab: tab));
@@ -118,13 +117,17 @@ class _AdaptiveWorkspaceShellState
 
       case 'back':
         _dismissAnyModalRoutes();
-        if (!duoState.isUnfolded &&
-            ref.read(rightInspectorTabProvider) != null) {
+        if (ref.read(rightInspectorTabProvider) != null) {
           ref.read(rightInspectorTabProvider.notifier).state = null;
         } else {
-          ref.read(rightInspectorTabProvider.notifier).state = null;
           ref.read(activeDocumentProvider.notifier).selectDocument(null);
         }
+        break;
+
+      case 'close_article':
+        _dismissAnyModalRoutes();
+        ref.read(rightInspectorTabProvider.notifier).state = null;
+        ref.read(activeDocumentProvider.notifier).selectDocument(null);
         break;
 
       case 'toggle_left_page':
@@ -425,10 +428,8 @@ class _AdaptiveWorkspaceShellState
       (prev, next) {
         if (prev == null && next != null) {
           final curNav = ref.read(workspaceFilterProvider).navTab;
-          _duoReadingOriginTab =
-              (curNav == 'settings' || curNav == 'highlights')
-                  ? 'library'
-                  : curNav;
+          ref.read(duoCompanionModeProvider.notifier).state =
+              curNav == 'library' ? 'list' : 'cover';
         } else if (next == null) {
           if (ref.read(rightInspectorTabProvider) != null) {
             ref.read(rightInspectorTabProvider.notifier).state = null;
@@ -528,8 +529,6 @@ class _AdaptiveWorkspaceShellState
   void _selectMainWorkspaceTab(String tab) {
     _dismissAnyModalRoutes();
     final prevTab = ref.read(workspaceFilterProvider).navTab;
-    _duoReadingOriginTab =
-        (tab == 'settings' || tab == 'highlights') ? 'library' : tab;
     ref
         .read(workspaceFilterProvider.notifier)
         .update((s) => s.copyWith(navTab: tab));
@@ -830,7 +829,7 @@ class _AdaptiveWorkspaceShellState
                   onCloseInspector: () =>
                       ref.read(rightInspectorTabProvider.notifier).state = null,
                   readerPage: NativeReadingPane(
-                    key: _sharedDuoReaderKey,
+                    key: ValueKey('duo_outer_reader_${activeDoc.selectedId}'),
                     hideTopToolbar: true,
                     isFoldableTabletop: isTabletop,
                     onBack: () => ref
@@ -843,7 +842,6 @@ class _AdaptiveWorkspaceShellState
                       key: _sharedDuoHomeKey,
                       compactTopPadding: true,
                       onOpenDocument: (d) {
-                        _duoReadingOriginTab = 'home';
                         ref
                             .read(activeDocumentProvider.notifier)
                             .selectDocument(d.id);
@@ -852,7 +850,6 @@ class _AdaptiveWorkspaceShellState
                   'library' => DocumentListPane(
                       key: _sharedDuoLibraryKey,
                       onDocumentSelected: (d) {
-                        _duoReadingOriginTab = 'library';
                         ref
                             .read(activeDocumentProvider.notifier)
                             .selectDocument(d.id);
@@ -862,7 +859,6 @@ class _AdaptiveWorkspaceShellState
                       key: _sharedDuoZenKey,
                       preferMainWorkspaceOnOpen: true,
                       onOpenDocument: (d) {
-                        _duoReadingOriginTab = 'zen';
                         ref
                             .read(activeDocumentProvider.notifier)
                             .selectDocument(d.id);
@@ -871,7 +867,6 @@ class _AdaptiveWorkspaceShellState
                   'review' => DailyReviewView(
                       key: _sharedDuoReviewKey,
                       onJumpToDocument: (docId, offset) {
-                        _duoReadingOriginTab = 'review';
                         ref
                             .read(activeDocumentProvider.notifier)
                             .selectDocument(docId, jumpToOffset: offset);
@@ -882,7 +877,6 @@ class _AdaptiveWorkspaceShellState
                   _ => DocumentListPane(
                       key: _sharedDuoLibraryKey,
                       onDocumentSelected: (d) {
-                        _duoReadingOriginTab = 'library';
                         ref
                             .read(activeDocumentProvider.notifier)
                             .selectDocument(d.id);
@@ -925,7 +919,6 @@ class _AdaptiveWorkspaceShellState
               key: _sharedDuoHomeKey,
               compactTopPadding: true,
               onOpenDocument: (d) {
-                _duoReadingOriginTab = 'home';
                 ref.read(activeDocumentProvider.notifier).selectDocument(d.id);
               },
             ),
@@ -933,14 +926,12 @@ class _AdaptiveWorkspaceShellState
               key: _sharedDuoZenKey,
               preferMainWorkspaceOnOpen: true,
               onOpenDocument: (d) {
-                _duoReadingOriginTab = 'zen';
                 ref.read(activeDocumentProvider.notifier).selectDocument(d.id);
               },
             ),
           'review' => DailyReviewView(
               key: _sharedDuoReviewKey,
               onJumpToDocument: (docId, offset) {
-                _duoReadingOriginTab = 'review';
                 ref
                     .read(activeDocumentProvider.notifier)
                     .selectDocument(docId, jumpToOffset: offset);
@@ -957,7 +948,7 @@ class _AdaptiveWorkspaceShellState
       onCloseInspector: () =>
           ref.read(rightInspectorTabProvider.notifier).state = null,
       readerPage: NativeReadingPane(
-        key: _sharedDuoReaderKey,
+        key: ValueKey('duo_inner_reader_${activeDoc.selectedId ?? "none"}'),
         hideTopToolbar: true,
         isFoldableTabletop: isTabletop,
       ),
@@ -966,26 +957,18 @@ class _AdaptiveWorkspaceShellState
     if (leftPageCollapsed) {
       return ColoredBox(
         color: palette.background,
-        child: SafeArea(
-          bottom: false,
-          child: rightBookPage,
+        child: ClipRect(
+          child: RepaintBoundary(
+            child: SafeArea(
+              bottom: false,
+              child: rightBookPage,
+            ),
+          ),
         ),
       );
     }
 
-    final originTab = (activeDoc.selectedId != null)
-        ? _duoReadingOriginTab
-        : ((filter.navTab == 'settings' || filter.navTab == 'highlights')
-            ? 'library'
-            : filter.navTab);
-
-    final companionPage = _DuoBookOriginListPage(
-      originTab: originTab,
-      homeKey: _sharedDuoHomeKey,
-      libraryKey: _sharedDuoLibraryKey,
-      zenKey: _sharedDuoZenKey,
-      reviewKey: _sharedDuoReviewKey,
-    );
+    final companionPage = const DuoArticleCompanionPane();
 
     final gutterWidth =
         hinge != null ? hinge.bounds.width.clamp(10.0, 28.0) : 14.0;
@@ -1003,12 +986,12 @@ class _AdaptiveWorkspaceShellState
     return LayoutBuilder(
       builder: (context, fullConstraints) {
         final fullSceneW = fullConstraints.maxWidth;
-        final availW =
-            (fullSceneW - mq.padding.left - mq.padding.right).clamp(320.0, fullSceneW);
+        final availW = (fullSceneW - mq.padding.left - mq.padding.right)
+            .clamp(320.0, fullSceneW);
         final physicalFoldCenterX =
             hinge?.bounds.center.dx ?? (fullSceneW * 0.5);
         final minCompanion = (availW * 0.34).clamp(220.0, 280.0);
-        final maxCompanion = (availW * 0.58).clamp(minCompanion, 520.0);
+        final maxCompanion = (availW * 0.54).clamp(minCompanion, 480.0);
 
         // If user rotates 180° left-handed (`isLeading`), mirror so Reader stays next to the thumb's vertical bar!
         if (duoState.isLeading) {
@@ -1018,30 +1001,49 @@ class _AdaptiveWorkspaceShellState
                   gutterWidth * 0.5 -
                   _duoSplitDelta)
               .clamp(minCompanion, maxCompanion);
-          final readerEdgeX =
-              fullSceneW - mq.padding.right - rightCompanionWidth - gutterWidth * 0.5;
-          return Stack(
-            fit: StackFit.expand,
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // Left pure reading paper sheet (extends beneath leading vertical bar)
-              Positioned(
-                left: 0,
-                top: 0,
-                bottom: 0,
-                width: readerEdgeX.clamp(0.0, fullSceneW),
-                child: ColoredBox(color: palette.background),
+              Expanded(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: palette.background,
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(
+                          alpha: palette.isDark ? 0.34 : 0.12,
+                        ),
+                        blurRadius: 16,
+                        offset: const Offset(4, 0),
+                      ),
+                    ],
+                  ),
+                  child: ClipRect(
+                    child: RepaintBoundary(
+                      child: Padding(
+                        padding: EdgeInsets.only(
+                          top: mq.padding.top,
+                          left: mq.padding.left,
+                        ),
+                        child: rightBookPage,
+                      ),
+                    ),
+                  ),
+                ),
               ),
-              SafeArea(
-                bottom: false,
-                child: Row(
-                  children: [
-                    Expanded(child: rightBookPage),
-                    foldCreaseGutter,
-                    SizedBox(
-                      width: rightCompanionWidth,
+              foldCreaseGutter,
+              SizedBox(
+                width: rightCompanionWidth + mq.padding.right,
+                child: ClipRect(
+                  child: RepaintBoundary(
+                    child: Padding(
+                      padding: EdgeInsets.only(
+                        top: mq.padding.top,
+                        right: mq.padding.right,
+                      ),
                       child: companionPage,
                     ),
-                  ],
+                  ),
                 ),
               ),
             ],
@@ -1053,18 +1055,26 @@ class _AdaptiveWorkspaceShellState
                 gutterWidth * 0.5 +
                 _duoSplitDelta)
             .clamp(minCompanion, maxCompanion);
-        final rightPaperStartX =
-            mq.padding.left + naturalLeftPageWidth + gutterWidth * 0.5;
 
-        return Stack(
-          fit: StackFit.expand,
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // Right pure reading paper sheet (starts at book crease and extends beneath trailing vertical bar!)
-            Positioned(
-              left: rightPaperStartX.clamp(0.0, fullSceneW),
-              right: 0,
-              top: 0,
-              bottom: 0,
+            SizedBox(
+              width: mq.padding.left + naturalLeftPageWidth,
+              child: ClipRect(
+                child: RepaintBoundary(
+                  child: Padding(
+                    padding: EdgeInsets.only(
+                      top: mq.padding.top,
+                      left: mq.padding.left,
+                    ),
+                    child: companionPage,
+                  ),
+                ),
+              ),
+            ),
+            foldCreaseGutter,
+            Expanded(
               child: DecoratedBox(
                 decoration: BoxDecoration(
                   color: palette.background,
@@ -1078,19 +1088,17 @@ class _AdaptiveWorkspaceShellState
                     ),
                   ],
                 ),
-              ),
-            ),
-            SafeArea(
-              bottom: false,
-              child: Row(
-                children: [
-                  SizedBox(
-                    width: naturalLeftPageWidth,
-                    child: companionPage,
+                child: ClipRect(
+                  child: RepaintBoundary(
+                    child: Padding(
+                      padding: EdgeInsets.only(
+                        top: mq.padding.top,
+                        right: mq.padding.right,
+                      ),
+                      child: rightBookPage,
+                    ),
                   ),
-                  foldCreaseGutter,
-                  Expanded(child: rightBookPage),
-                ],
+                ),
               ),
             ),
           ],
@@ -1136,14 +1144,12 @@ class _AdaptiveWorkspaceShellState
         'home' => HomeFeedView(
             key: _sharedDuoHomeKey,
             onOpenDocument: (d) {
-              _duoReadingOriginTab = 'home';
               ref.read(activeDocumentProvider.notifier).selectDocument(d.id);
             },
           ),
         'library' => DocumentListPane(
             key: _sharedDuoLibraryKey,
             onDocumentSelected: (d) {
-              _duoReadingOriginTab = 'library';
               ref.read(activeDocumentProvider.notifier).selectDocument(d.id);
             },
           ),
@@ -1151,14 +1157,12 @@ class _AdaptiveWorkspaceShellState
             key: _sharedDuoZenKey,
             preferMainWorkspaceOnOpen: true,
             onOpenDocument: (d) {
-              _duoReadingOriginTab = 'zen';
               ref.read(activeDocumentProvider.notifier).selectDocument(d.id);
             },
           ),
         'review' => DailyReviewView(
             key: _sharedDuoReviewKey,
             onJumpToDocument: (docId, offset) {
-              _duoReadingOriginTab = 'review';
               ref
                   .read(activeDocumentProvider.notifier)
                   .selectDocument(docId, jumpToOffset: offset);
@@ -1169,7 +1173,6 @@ class _AdaptiveWorkspaceShellState
         _ => HomeFeedView(
             key: _sharedDuoHomeKey,
             onOpenDocument: (d) {
-              _duoReadingOriginTab = 'home';
               ref.read(activeDocumentProvider.notifier).selectDocument(d.id);
             },
           ),
@@ -1217,7 +1220,6 @@ class _AdaptiveWorkspaceShellState
                 'home' => HomeFeedView(
                     key: _sharedDuoHomeKey,
                     onOpenDocument: (d) {
-                      _duoReadingOriginTab = 'home';
                       ref
                           .read(activeDocumentProvider.notifier)
                           .selectDocument(d.id);
@@ -1227,7 +1229,6 @@ class _AdaptiveWorkspaceShellState
                     key: _sharedDuoZenKey,
                     preferMainWorkspaceOnOpen: true,
                     onOpenDocument: (d) {
-                      _duoReadingOriginTab = 'zen';
                       ref
                           .read(activeDocumentProvider.notifier)
                           .selectDocument(d.id);
@@ -1236,7 +1237,6 @@ class _AdaptiveWorkspaceShellState
                 'review' => DailyReviewView(
                     key: _sharedDuoReviewKey,
                     onJumpToDocument: (docId, offset) {
-                      _duoReadingOriginTab = 'review';
                       ref
                           .read(activeDocumentProvider.notifier)
                           .selectDocument(docId, jumpToOffset: offset);
@@ -1251,19 +1251,7 @@ class _AdaptiveWorkspaceShellState
       );
     }
 
-    final originTab = (activeDoc.selectedId != null)
-        ? _duoReadingOriginTab
-        : ((filter.navTab == 'settings' || filter.navTab == 'highlights')
-            ? 'library'
-            : filter.navTab);
-
-    final companionPage = _DuoBookOriginListPage(
-      originTab: originTab,
-      homeKey: _sharedDuoHomeKey,
-      libraryKey: _sharedDuoLibraryKey,
-      zenKey: _sharedDuoZenKey,
-      reviewKey: _sharedDuoReviewKey,
-    );
+    final companionPage = const DuoArticleCompanionPane();
 
     final rightBookPage = _DuoBookRightReadingStage(
       palette: palette,
@@ -1271,7 +1259,7 @@ class _AdaptiveWorkspaceShellState
       onCloseInspector: () =>
           ref.read(rightInspectorTabProvider.notifier).state = null,
       readerPage: NativeReadingPane(
-        key: _sharedDuoReaderKey,
+        key: ValueKey('foldable_reader_${activeDoc.selectedId ?? "none"}'),
         isFoldableTabletop: isTabletop,
         onBack: activeDoc.selectedId != null
             ? () =>
@@ -1608,53 +1596,6 @@ class _AdaptiveWorkspaceShellState
         ],
       ),
     );
-  }
-}
-
-/// Left origin list page on unfolded iPhone duo (`951x669`):
-/// Strictly preserves the exact list/view & scroll position the user entered reading from (`发现` / `文库` / `禅读` / `回顾`)!
-class _DuoBookOriginListPage extends ConsumerWidget {
-  final String originTab;
-  final GlobalKey homeKey;
-  final GlobalKey libraryKey;
-  final GlobalKey zenKey;
-  final GlobalKey reviewKey;
-
-  const _DuoBookOriginListPage({
-    required this.originTab,
-    required this.homeKey,
-    required this.libraryKey,
-    required this.zenKey,
-    required this.reviewKey,
-  });
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    return switch (originTab) {
-      'home' => HomeFeedView(
-          key: homeKey,
-          compactTopPadding: true,
-          onOpenDocument: (d) =>
-              ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
-        ),
-      'zen' => ZenReadView(
-          key: zenKey,
-          preferMainWorkspaceOnOpen: true,
-          onOpenDocument: (d) =>
-              ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
-        ),
-      'review' => DailyReviewView(
-          key: reviewKey,
-          onJumpToDocument: (docId, offset) => ref
-              .read(activeDocumentProvider.notifier)
-              .selectDocument(docId, jumpToOffset: offset),
-        ),
-      _ => DocumentListPane(
-          key: libraryKey,
-          onDocumentSelected: (d) =>
-              ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
-        ),
-    };
   }
 }
 

@@ -70,6 +70,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   String _activeSelectionText = '';
   bool _isPickerMode = false;
   int? _pickerStartBlockIdx;
+  final Set<String> _uploadingImageSrcs = <String>{};
+  String? _restoredScrollDocId;
+  static final Map<String, double> _liveScrollRatioByDocId = <String, double>{};
 
   static const List<({String id, Color dotColor, String label})>
       _highlightColors = [
@@ -111,6 +114,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     final rawRatio =
         maxExtent <= 10 ? 1.0 : (pos.pixels / maxExtent).clamp(0.0, 1.0);
     _readingProgressNotifier.value = rawRatio;
+    _liveScrollRatioByDocId[doc.meta.id] = rawRatio;
 
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final shouldPersist = (nowMs - _lastProgressSyncEpochMs >= 800 ||
@@ -153,14 +157,42 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     final nextId = doc?.meta.id;
     if (nextId == _currentDocId) return;
     _currentDocId = nextId;
-    _viewMode = 'reader';
+    _viewMode = ref.read(duoReaderViewModeProvider);
+    _isPickerMode = ref.read(duoReaderPickerModeProvider);
     _pickerStartBlockIdx = null;
     _activeSelectionText = '';
     _flashingBlockIndex = null;
-    final initProg = (doc?.meta.readingProgress ?? 0.0).clamp(0.0, 1.0);
-    _highestSyncedProgress = initProg;
+    final cachedLive = nextId != null ? _liveScrollRatioByDocId[nextId] : null;
+    final initProg =
+        (cachedLive ?? doc?.meta.readingProgress ?? 0.0).clamp(0.0, 1.0);
+    _highestSyncedProgress = (doc?.meta.readingProgress ?? 0.0).clamp(0.0, 1.0);
     _readingProgressNotifier.value = initProg;
-    if (_readerScrollController.hasClients) {
+
+    if (doc != null &&
+        nextId != null &&
+        nextId != _restoredScrollDocId &&
+        doc.blocks.isNotEmpty &&
+        initProg > 0.03 &&
+        initProg < 0.99) {
+      _restoredScrollDocId = nextId;
+      final approxBlockIdx =
+          ((doc.blocks.length - 1) * initProg).round().clamp(0, doc.blocks.length - 1);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (ref.read(activeDocumentProvider).pendingJumpHighlightCharOffset !=
+            null) {
+          return;
+        }
+        if (_readerListController.isAttached &&
+            _readerScrollController.hasClients) {
+          _readerListController.jumpToItem(
+            index: approxBlockIdx + 1,
+            scrollController: _readerScrollController,
+            alignment: 0.12,
+          );
+        }
+      });
+    } else if (_readerScrollController.hasClients) {
       _readerScrollController.jumpTo(0);
     }
   }
@@ -222,17 +254,240 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     ref.read(rightInspectorTabProvider.notifier).state = 'ai';
   }
 
-  ({int? start, int? end}) _locateSubstringOffsets(
-    String plainText,
-    String snippet,
-  ) {
+  /// Resolves a drag-selected text snippet across multiple AST blocks AND automatically
+  /// detects any interleaved `image` blocks (`文字 + 图 + 文字`)!
+  ({
+    int? start,
+    int? end,
+    int? firstBlockIdx,
+    int? lastBlockIdx,
+    List<ArticleBlockModel> interleavedImages,
+  }) _resolveSelectionAcrossBlocks(DocumentFull doc, String snippet) {
     final clean = snippet.trim();
-    if (clean.isEmpty || plainText.isEmpty) return (start: null, end: null);
-    final idx = plainText.indexOf(clean);
-    if (idx >= 0) {
-      return (start: idx, end: idx + clean.length);
+    if (clean.isEmpty) {
+      return (
+        start: null,
+        end: null,
+        firstBlockIdx: null,
+        lastBlockIdx: null,
+        interleavedImages: const [],
+      );
     }
-    return (start: null, end: null);
+
+    // Build normalized selectable stream over non-image text blocks so interleaved `\uFFFC` image
+    // placeholders or multi-paragraph line breaks never break substring matching!
+    final normStream = StringBuffer();
+    final charToDocOffset = <int>[];
+    final charToBlockIdx = <int>[];
+    bool prevWasSpace = true;
+
+    for (var bIdx = 0; bIdx < doc.blocks.length; bIdx++) {
+      final b = doc.blocks[bIdx];
+      if (b.kind == 'image' || b.kind == 'divider') continue;
+      final blockText = b.readableSentence;
+      if (blockText.trim().isEmpty) continue;
+
+      if (normStream.isNotEmpty && !prevWasSpace) {
+        normStream.write(' ');
+        charToDocOffset.add(b.charStart);
+        charToBlockIdx.add(bIdx);
+        prevWasSpace = true;
+      }
+
+      for (var i = 0; i < blockText.length; i++) {
+        final cu = blockText.codeUnitAt(i);
+        final isWs = cu == 0x20 || cu == 0x0A || cu == 0x0D || cu == 0x09 || cu == 0x00A0;
+        final int docOff = (b.charStart + i)
+            .clamp(b.charStart, math.max(b.charStart, b.charEnd))
+            .toInt();
+        if (isWs) {
+          if (!prevWasSpace) {
+            normStream.write(' ');
+            charToDocOffset.add(docOff);
+            charToBlockIdx.add(bIdx);
+            prevWasSpace = true;
+          }
+        } else {
+          normStream.writeCharCode(cu);
+          charToDocOffset.add(docOff);
+          charToBlockIdx.add(bIdx);
+          prevWasSpace = false;
+        }
+      }
+    }
+
+    final normQuery = clean.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final fullNorm = normStream.toString();
+    final matchIdx = fullNorm.indexOf(normQuery);
+
+    if (matchIdx >= 0 && matchIdx + normQuery.length <= charToDocOffset.length) {
+      final endStreamIdx = matchIdx + normQuery.length - 1;
+      final firstB = charToBlockIdx[matchIdx];
+      final lastB = charToBlockIdx[endStreamIdx];
+      final startOff = charToDocOffset[matchIdx];
+      final int endOff = (charToDocOffset[endStreamIdx] + 1)
+          .clamp(startOff + 1, math.max(startOff + 1, doc.blocks[lastB].charEnd))
+          .toInt();
+
+      final imagesBetween = <ArticleBlockModel>[];
+      for (var k = firstB; k <= lastB; k++) {
+        if (doc.blocks[k].kind == 'image' && doc.blocks[k].src.trim().isNotEmpty) {
+          imagesBetween.add(doc.blocks[k]);
+        }
+      }
+      return (
+        start: startOff,
+        end: endOff,
+        firstBlockIdx: firstB,
+        lastBlockIdx: lastB,
+        interleavedImages: imagesBetween,
+      );
+    }
+
+    final directIdx = doc.plainText.indexOf(clean);
+    if (directIdx >= 0) {
+      return (
+        start: directIdx,
+        end: directIdx + clean.length,
+        firstBlockIdx: null,
+        lastBlockIdx: null,
+        interleavedImages: const [],
+      );
+    }
+    return (
+      start: null,
+      end: null,
+      firstBlockIdx: null,
+      lastBlockIdx: null,
+      interleavedImages: const [],
+    );
+  }
+
+  Future<({String url, bool uploadedToOss, String? errorMessage})>
+      _uploadSingleImageToOssIfConfigured({
+    required DocumentFull doc,
+    required String imageUrl,
+  }) async {
+    final settings = ref.read(settingsProvider);
+    final hasOss = settings.ossBucket != null &&
+        settings.ossBucket!.trim().isNotEmpty &&
+        settings.ossAccessKeyId != null &&
+        settings.ossAccessKeyId!.trim().isNotEmpty;
+    if (!hasOss) {
+      return (url: imageUrl, uploadedToOss: false, errorMessage: null);
+    }
+    try {
+      final task = ReaderQCoreBridge.instance.invokeStream(
+        'upload_highlight_image',
+        {
+          'doc_id': doc.meta.id,
+          'image_url': imageUrl,
+          'source_url': doc.meta.sourceUrl ?? doc.meta.url,
+        },
+      );
+      final res = await task.result as Map<String, dynamic>?;
+      final ossUrl = res?['oss_url']?.toString().trim() ?? '';
+      if (ossUrl.isNotEmpty) {
+        return (url: ossUrl, uploadedToOss: true, errorMessage: null);
+      }
+      return (url: imageUrl, uploadedToOss: false, errorMessage: 'OSS 返回空链接');
+    } catch (e) {
+      return (url: imageUrl, uploadedToOss: false, errorMessage: e.toString());
+    }
+  }
+
+  /// Builds rich Markdown combining partial/full text blocks + uploaded OSS image URLs across `[firstBlockIdx..lastBlockIdx]`.
+  Future<String> _assembleMixedTextAndImageMarkdown({
+    required DocumentFull doc,
+    required int firstBlockIdx,
+    required int lastBlockIdx,
+    required int startOffset,
+    required int endOffset,
+  }) async {
+    final parts = <String>[];
+    for (var idx = firstBlockIdx; idx <= lastBlockIdx; idx++) {
+      final b = doc.blocks[idx];
+      if (b.kind == 'divider') continue;
+      if (b.kind == 'image') {
+        if (b.src.trim().isEmpty) continue;
+        final up = await _uploadSingleImageToOssIfConfigured(
+          doc: doc,
+          imageUrl: b.src,
+        );
+        final altClean = b.alt.trim();
+        parts.add('![$altClean](${up.url})');
+        continue;
+      }
+
+      final rawTxt = b.readableSentence;
+      if (rawTxt.trim().isEmpty) continue;
+      final localStart = (startOffset - b.charStart).clamp(0, rawTxt.length);
+      final localEnd = (endOffset - b.charStart).clamp(0, rawTxt.length);
+      if (localEnd > localStart) {
+        final slice = rawTxt.substring(localStart, localEnd).trim();
+        if (slice.isNotEmpty) parts.add(slice);
+      } else {
+        parts.add(rawTxt.trim());
+      }
+    }
+    return parts.join('\n\n');
+  }
+
+  Future<void> _handleSelectionHighlight({
+    required DocumentFull doc,
+    required String rawSelectedText,
+    required bool openAnnotationDialog,
+    String color = 'yellow',
+  }) async {
+    final clean = rawSelectedText.trim();
+    if (clean.isEmpty) return;
+
+    final resolved = _resolveSelectionAcrossBlocks(doc, clean);
+    String finalQuote = clean;
+
+    if (resolved.interleavedImages.isNotEmpty &&
+        resolved.firstBlockIdx != null &&
+        resolved.lastBlockIdx != null &&
+        resolved.start != null &&
+        resolved.end != null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '正在转存选区内的 ${resolved.interleavedImages.length} 张图片并合成图文高亮...',
+            ),
+            duration: const Duration(milliseconds: 1500),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+      finalQuote = await _assembleMixedTextAndImageMarkdown(
+        doc: doc,
+        firstBlockIdx: resolved.firstBlockIdx!,
+        lastBlockIdx: resolved.lastBlockIdx!,
+        startOffset: resolved.start!,
+        endOffset: resolved.end!,
+      );
+    }
+
+    if (!mounted) return;
+    if (openAnnotationDialog) {
+      await _showCreateHighlightDialog(
+        doc: doc,
+        quoteText: finalQuote,
+        startOffset: resolved.start,
+        endOffset: resolved.end,
+        initialColor: color,
+      );
+    } else {
+      await _saveQuickHighlight(
+        doc: doc,
+        text: finalQuote,
+        color: color,
+        startOffset: resolved.start,
+        endOffset: resolved.end,
+      );
+    }
   }
 
   Future<void> _saveQuickHighlight({
@@ -247,8 +502,14 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     final clean = text.trim();
     if (clean.isEmpty) return;
     final resolved = (startOffset != null && endOffset != null)
-        ? (start: startOffset, end: endOffset)
-        : _locateSubstringOffsets(doc.plainText, clean);
+        ? (
+            start: startOffset,
+            end: math.max(endOffset, startOffset + 1),
+          )
+        : () {
+            final r = _resolveSelectionAcrossBlocks(doc, clean);
+            return (start: r.start, end: r.end);
+          }();
 
     await ref.read(activeDocumentProvider.notifier).createHighlight(
           text: clean,
@@ -260,9 +521,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         );
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('已保存划线笔记'),
-        duration: Duration(milliseconds: 1200),
+      SnackBar(
+        content: Text(clean.contains('![') ? '已保存图文摘录与划线笔记' : '已保存划线笔记'),
+        duration: const Duration(milliseconds: 1200),
         behavior: SnackBarBehavior.floating,
       ),
     );
@@ -274,32 +535,39 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     int? startOffset,
     int? endOffset,
     String initialColor = 'yellow',
+    String initialNote = '',
+    String? subtitleHint,
   }) async {
     final cleanQuote = quoteText.trim();
     if (cleanQuote.isEmpty) return;
 
     final palette = ref.read(paletteProvider);
-    final noteCtrl = TextEditingController();
+    final noteCtrl = TextEditingController(text: initialNote);
     final tagCapsuleCtrl = TagCapsuleController();
     final contextTags = <String>[
       ...doc.meta.tags,
       ...doc.highlights.expand((h) => h.tags),
     ];
     String chosenColor = initialColor;
+    final hasEmbeddedImage = cleanQuote.contains('![');
 
     final confirmed = await showShadDialog<bool>(
       context: context,
       builder: (ctx) {
-        final maxBodyH = MediaQuery.of(ctx).size.height * 0.54;
+        final maxBodyH = MediaQuery.of(ctx).size.height * 0.60;
         return StatefulBuilder(
           builder: (ctx, setModalState) {
             return ShadDialog(
-              title: const Text('创建精读划线与批注'),
-              description: Text(
-                cleanQuote,
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-              ),
+              title: Text(hasEmbeddedImage ? '创建图文摘录与批注' : '创建精读划线与批注'),
+              description: subtitleHint != null
+                  ? Text(subtitleHint)
+                  : (hasEmbeddedImage
+                      ? null
+                      : Text(
+                          cleanQuote,
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                        )),
               actions: [
                 ShadButton.outline(
                   onPressed: () => Navigator.of(ctx).pop(false),
@@ -312,7 +580,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
               ],
               child: ConstrainedBox(
                 constraints: BoxConstraints(
-                  maxHeight: maxBodyH.clamp(220.0, 480.0),
+                  maxHeight: maxBodyH.clamp(240.0, 520.0),
                 ),
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.symmetric(vertical: 8),
@@ -320,6 +588,27 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      if (hasEmbeddedImage) ...[
+                        Container(
+                          width: double.infinity,
+                          constraints: const BoxConstraints(maxHeight: 200),
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: palette.surfaceElevated.withValues(alpha: 0.65),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: palette.border),
+                          ),
+                          child: SingleChildScrollView(
+                            child: NativeMarkdownView(
+                              markdown: cleanQuote,
+                              palette: palette,
+                              baseFontSize: 12.5,
+                              selectable: false,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                      ],
                       Text(
                         '高亮配色',
                         style: TextStyle(
@@ -421,8 +710,10 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   }
 
   /// Point-to-Point Highlight Picker tap handler:
-  /// 1st tap marks start anchor block; 2nd tap marks end anchor block and opens Highlight Creator dialog!
-  void _handlePickerBlockTap(DocumentFull doc, int tappedBlockIndex) {
+  /// 1st tap marks start anchor block; 2nd tap marks end anchor block, uploads any interleaved images to OSS,
+  /// and opens the Highlight Creator dialog with live Markdown/image preview!
+  Future<void> _handlePickerBlockTap(
+      DocumentFull doc, int tappedBlockIndex) async {
     if (!_isPickerMode) return;
     if (tappedBlockIndex < 0 || tappedBlockIndex >= doc.blocks.length) return;
 
@@ -434,28 +725,37 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     final firstIdx = math.min(_pickerStartBlockIdx!, tappedBlockIndex);
     final lastIdx = math.max(_pickerStartBlockIdx!, tappedBlockIndex);
     final startOffset = doc.blocks[firstIdx].charStart;
-    final endOffset = doc.blocks[lastIdx].charEnd;
-
-    String extracted = '';
-    if (doc.plainText.isNotEmpty &&
-        startOffset >= 0 &&
-        endOffset > startOffset &&
-        endOffset <= doc.plainText.length) {
-      extracted = doc.plainText.substring(startOffset, endOffset).trim();
-    }
-    if (extracted.isEmpty) {
-      extracted = doc.blocks
-          .sublist(firstIdx, lastIdx + 1)
-          .map((b) => b.readableSentence.trim())
-          .where((s) => s.isNotEmpty)
-          .join('\n\n');
-    }
+    final endOffset =
+        math.max(doc.blocks[lastIdx].charEnd, startOffset + 1);
 
     setState(() => _pickerStartBlockIdx = null);
-    if (extracted.isNotEmpty) {
-      _showCreateHighlightDialog(
+
+    final hasAnyImage = doc.blocks
+        .sublist(firstIdx, lastIdx + 1)
+        .any((b) => b.kind == 'image' && b.src.trim().isNotEmpty);
+    if (hasAnyImage && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('正在转存区间图片至图床并生成图文摘录预览...'),
+          duration: Duration(milliseconds: 1500),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
+
+    final extracted = await _assembleMixedTextAndImageMarkdown(
+      doc: doc,
+      firstBlockIdx: firstIdx,
+      lastBlockIdx: lastIdx,
+      startOffset: startOffset,
+      endOffset: endOffset,
+    );
+
+    if (!mounted) return;
+    if (extracted.trim().isNotEmpty) {
+      await _showCreateHighlightDialog(
         doc: doc,
-        quoteText: extracted,
+        quoteText: extracted.trim(),
         startOffset: startOffset,
         endOffset: endOffset,
       );
@@ -466,54 +766,39 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     required DocumentFull doc,
     required ArticleBlockModel imageBlock,
   }) async {
-    final palette = ref.read(paletteProvider);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: const Text('正在上传图片至阿里云 OSS 图床并创建图文摘录...'),
-        duration: const Duration(seconds: 2),
-        behavior: SnackBarBehavior.floating,
-        backgroundColor: palette.surfaceElevated,
-      ),
+    if (imageBlock.src.trim().isEmpty ||
+        _uploadingImageSrcs.contains(imageBlock.src)) {
+      return;
+    }
+    HapticFeedback.lightImpact();
+    setState(() => _uploadingImageSrcs.add(imageBlock.src));
+
+    final up = await _uploadSingleImageToOssIfConfigured(
+      doc: doc,
+      imageUrl: imageBlock.src,
     );
 
-    String finalUrl = imageBlock.src;
-    String statusHint = '已上传至 OSS 图床并保存图文摘录';
-    try {
-      final task = ReaderQCoreBridge.instance.invokeStream(
-        'upload_highlight_image',
-        {
-          'doc_id': doc.meta.id,
-          'image_url': imageBlock.src,
-          'source_url': doc.meta.sourceUrl ?? doc.meta.url,
-        },
-      );
-      final res = await task.result as Map<String, dynamic>?;
-      final ossUrl = res?['oss_url']?.toString() ?? '';
-      if (ossUrl.isNotEmpty) {
-        finalUrl = ossUrl;
-      }
-    } catch (e) {
-      statusHint = '尚未配置 OSS 图床，已使用原始图片链接创建摘录';
+    if (mounted) {
+      setState(() => _uploadingImageSrcs.remove(imageBlock.src));
     }
-
-    final mdText = imageBlock.alt.trim().isNotEmpty
-        ? '![${imageBlock.alt.trim()}]($finalUrl)\n${imageBlock.alt.trim()}'
-        : '![]($finalUrl)';
-
-    await ref.read(activeDocumentProvider.notifier).createHighlight(
-          text: mdText,
-          note: imageBlock.alt.trim(),
-          color: 'blue',
-          locationStart: imageBlock.charStart,
-          locationEnd: imageBlock.charEnd,
-        );
-
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(statusHint),
-        behavior: SnackBarBehavior.floating,
-      ),
+
+    final altClean = imageBlock.alt.trim();
+    final mdText = '![$altClean](${up.url})';
+    final hint = up.uploadedToOss
+        ? '✅ 图片已成功转存至阿里云 OSS 图床，可补充读书批注与 #标签'
+        : (up.errorMessage != null
+            ? '⚠️ OSS 图床转存未成功（${up.errorMessage}），已使用原图地址生成摘录'
+            : '尚未配置阿里云 OSS 图床，已使用原图地址生成摘录');
+
+    await _showCreateHighlightDialog(
+      doc: doc,
+      quoteText: mdText,
+      startOffset: imageBlock.charStart,
+      endOffset: math.max(imageBlock.charEnd, imageBlock.charStart + 1),
+      initialColor: 'blue',
+      initialNote: altClean,
+      subtitleHint: hint,
     );
   }
 
@@ -1451,6 +1736,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                             child: _AstBlockRenderer(
                               block: block,
                               highlights: doc.highlights,
+                              uploadingImageSrcs: _uploadingImageSrcs,
                               sourceUrl: doc.meta.sourceUrl ?? doc.meta.url,
                               palette: palette,
                               settings: settings,
@@ -1508,13 +1794,22 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             final text = _activeSelectionText;
             selectableRegionState.hideToolbar();
             selectableRegionState.clearSelection();
-            _saveQuickHighlight(doc: doc, text: text, color: colorId);
+            _handleSelectionHighlight(
+              doc: doc,
+              rawSelectedText: text,
+              openAnnotationDialog: false,
+              color: colorId,
+            );
           },
           onAnnotateHighlight: () {
             final text = _activeSelectionText;
             selectableRegionState.hideToolbar();
             selectableRegionState.clearSelection();
-            _showCreateHighlightDialog(doc: doc, quoteText: text);
+            _handleSelectionHighlight(
+              doc: doc,
+              rawSelectedText: text,
+              openAnnotationDialog: true,
+            );
           },
           onAskAi: () {
             final text = _activeSelectionText;
@@ -1903,6 +2198,7 @@ TextStyle _resolveBodyTextStyle(ReaderPalette palette, AppSettings settings) {
 class _AstBlockRenderer extends StatelessWidget {
   final ArticleBlockModel block;
   final List<HighlightItem> highlights;
+  final Set<String> uploadingImageSrcs;
   final String? sourceUrl;
   final ReaderPalette palette;
   final AppSettings settings;
@@ -1914,6 +2210,7 @@ class _AstBlockRenderer extends StatelessWidget {
   const _AstBlockRenderer({
     required this.block,
     required this.highlights,
+    this.uploadingImageSrcs = const {},
     required this.sourceUrl,
     required this.palette,
     required this.settings,
@@ -2260,12 +2557,37 @@ class _AstBlockRenderer extends StatelessWidget {
       case 'image':
         if (block.src.trim().isEmpty) return const SizedBox.shrink();
         final headers = buildRefererHeaders(block.src, sourceUrl);
+        HighlightItem? matchedImageHl;
+        for (final hl in highlights) {
+          final s = hl.locationStart;
+          final e = hl.locationEnd;
+          if (s != null && e != null && e > s) {
+            if (block.charEnd > block.charStart) {
+              if (s < block.charEnd && e > block.charStart) {
+                matchedImageHl = hl;
+                break;
+              }
+            } else if (s < block.charStart && e > block.charStart) {
+              matchedImageHl = hl;
+              break;
+            }
+          }
+          if (hl.text.contains(block.src)) {
+            matchedImageHl = hl;
+            break;
+          }
+        }
         return _AstImageCard(
           block: block,
           headers: headers,
           palette: palette,
+          activeHighlight: matchedImageHl,
+          isUploading: uploadingImageSrcs.contains(block.src),
           onZoom: () => onZoomImage(block, headers),
           onUploadAndHighlight: () => onUploadAndHighlightImage(block),
+          onTapHighlightBadge: matchedImageHl != null
+              ? () => onTapExistingHighlight(matchedImageHl!)
+              : null,
         );
 
       case 'paragraph':
@@ -2486,102 +2808,190 @@ class _AstImageCard extends StatelessWidget {
   final ArticleBlockModel block;
   final Map<String, String> headers;
   final ReaderPalette palette;
+  final HighlightItem? activeHighlight;
+  final bool isUploading;
   final VoidCallback onZoom;
   final VoidCallback onUploadAndHighlight;
+  final VoidCallback? onTapHighlightBadge;
 
   const _AstImageCard({
     required this.block,
     required this.headers,
     required this.palette,
+    this.activeHighlight,
+    this.isUploading = false,
     required this.onZoom,
     required this.onUploadAndHighlight,
+    this.onTapHighlightBadge,
   });
+
+  Color _resolveHighlightBorderColor(String colorName) {
+    return switch (colorName) {
+      'green' => const Color(0xFF10B981),
+      'blue' => const Color(0xFF3B82F6),
+      'purple' => const Color(0xFFA855F7),
+      'red' || 'pink' => const Color(0xFFF43F5E),
+      'orange' => const Color(0xFFF97316),
+      _ => const Color(0xFFEAB308),
+    };
+  }
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: [
-        ClipRRect(
-          borderRadius: BorderRadius.circular(11),
-          child: Stack(
-            children: [
-              GestureDetector(
-                onTap: onZoom,
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 540),
-                  child: CachedNetworkImage(
-                    imageUrl: block.src,
-                    httpHeaders: headers,
-                    fit: BoxFit.contain,
-                    placeholder: (_, __) => Container(
-                      height: 180,
-                      width: double.infinity,
-                      color: palette.surfaceElevated,
-                      alignment: Alignment.center,
-                      child: SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: palette.accent,
+    final hl = activeHighlight;
+    final hlBorderCol =
+        hl != null ? _resolveHighlightBorderColor(hl.color) : null;
+
+    return SelectionContainer.disabled(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          AnimatedContainer(
+            duration: const Duration(milliseconds: 200),
+            padding: hlBorderCol != null
+                ? const EdgeInsets.all(3)
+                : EdgeInsets.zero,
+            decoration: hlBorderCol != null
+                ? BoxDecoration(
+                    color: hlBorderCol.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: hlBorderCol, width: 2.4),
+                  )
+                : null,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(11),
+              child: Stack(
+                children: [
+                  GestureDetector(
+                    onTap: onZoom,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 540),
+                      child: CachedNetworkImage(
+                        imageUrl: block.src,
+                        httpHeaders: headers,
+                        fit: BoxFit.contain,
+                        placeholder: (_, __) => Container(
+                          height: 180,
+                          width: double.infinity,
+                          color: palette.surfaceElevated,
+                          alignment: Alignment.center,
+                          child: SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: palette.accent,
+                            ),
+                          ),
                         ),
-                      ),
-                    ),
-                    errorWidget: (_, __, ___) => Container(
-                      height: 110,
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(16),
-                      color: palette.surfaceElevated,
-                      alignment: Alignment.center,
-                      child: Text(
-                        '图片加载失败：${block.alt.isNotEmpty ? block.alt : block.src}',
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: palette.textMuted,
+                        errorWidget: (_, __, ___) => Container(
+                          height: 110,
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(16),
+                          color: palette.surfaceElevated,
+                          alignment: Alignment.center,
+                          child: Text(
+                            '图片加载失败：${block.alt.isNotEmpty ? block.alt : block.src}',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: palette.textMuted,
+                            ),
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ),
-              ),
-              Positioned(
-                right: 8,
-                bottom: 8,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _ImageActionPill(
-                      icon: LucideIcons.zoomIn,
-                      label: '放大',
-                      onTap: onZoom,
+                  if (hl != null && hlBorderCol != null)
+                    Positioned(
+                      left: 10,
+                      top: 10,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: onTapHighlightBadge,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: hlBorderCol,
+                            borderRadius: BorderRadius.circular(999),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.28),
+                                blurRadius: 8,
+                                offset: const Offset(0, 2),
+                              ),
+                            ],
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                LucideIcons.check,
+                                size: 12,
+                                color: Colors.white,
+                              ),
+                              SizedBox(width: 4),
+                              Text(
+                                '已摘录 · 查看批注',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
-                    const SizedBox(width: 6),
-                    _ImageActionPill(
-                      icon: LucideIcons.cloudUpload,
-                      label: '上传图床并摘录',
-                      onTap: onUploadAndHighlight,
+                  Positioned(
+                    left: 10,
+                    right: 12,
+                    bottom: 10,
+                    child: Align(
+                      alignment: Alignment.bottomRight,
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          _ImageActionPill(
+                            icon: LucideIcons.zoomIn,
+                            label: '放大',
+                            onTap: onZoom,
+                          ),
+                          _ImageActionPill(
+                            icon: LucideIcons.cloudUpload,
+                            label: isUploading
+                                ? '正在上传图床...'
+                                : (hl != null ? '再次上传摘录' : '上传图床并摘录'),
+                            isBusy: isUploading,
+                            onTap: onUploadAndHighlight,
+                          ),
+                        ],
+                      ),
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
-            ],
-          ),
-        ),
-        if (block.alt.trim().isNotEmpty) ...[
-          const SizedBox(height: 6),
-          Text(
-            block.alt.trim(),
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontSize: 12.5,
-              color: palette.textMuted,
             ),
           ),
+          if (block.alt.trim().isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              block.alt.trim(),
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 12.5,
+                color: palette.textMuted,
+              ),
+            ),
+          ],
         ],
-      ],
+      ),
     );
   }
 }
@@ -2589,39 +2999,62 @@ class _AstImageCard extends StatelessWidget {
 class _ImageActionPill extends StatelessWidget {
   final IconData icon;
   final String label;
+  final bool isBusy;
   final VoidCallback onTap;
 
   const _ImageActionPill({
     required this.icon,
     required this.label,
+    this.isBusy = false,
     required this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: Colors.black.withValues(alpha: 0.66),
-      borderRadius: BorderRadius.circular(7),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(7),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, size: 12, color: Colors.white),
-              const SizedBox(width: 4),
-              Text(
-                label,
-                style: const TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: isBusy ? null : onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.74),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: Colors.white.withValues(alpha: 0.22),
+            width: 0.85,
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.25),
+              blurRadius: 8,
+              offset: const Offset(0, 2),
+            ),
+          ],
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (isBusy)
+              const SizedBox(
+                width: 12,
+                height: 12,
+                child: CircularProgressIndicator(
+                  strokeWidth: 1.8,
                   color: Colors.white,
                 ),
+              )
+            else
+              Icon(icon, size: 12.5, color: Colors.white),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: Colors.white,
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );

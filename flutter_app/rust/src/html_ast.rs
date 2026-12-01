@@ -290,11 +290,13 @@ pub fn parse_html_to_blocks(raw_html: &str, base_url: Option<&str>) -> (String, 
                                 let resolved = resolve_image_url(raw_src, base_url);
                                 if !resolved.is_empty() {
                                     let alt = img.value().attr("alt").unwrap_or("").to_string();
+                                    let (img_start, img_end) =
+                                        push_plain(plain_buf, cursor, "\u{FFFC}");
                                     blocks.push(ArticleBlock::Image {
                                         src: resolved,
                                         alt,
-                                        char_start: *cursor,
-                                        char_end: *cursor,
+                                        char_start: img_start,
+                                        char_end: img_end,
                                     });
                                 }
                             }
@@ -420,11 +422,13 @@ pub fn parse_html_to_blocks(raw_html: &str, base_url: Option<&str>) -> (String, 
                             let resolved = resolve_image_url(raw_src, base_url);
                             if !resolved.is_empty() {
                                 let alt = el.attr("alt").unwrap_or("").to_string();
+                                let (img_start, img_end) =
+                                    push_plain(plain_buf, cursor, "\u{FFFC}");
                                 blocks.push(ArticleBlock::Image {
                                     src: resolved,
                                     alt,
-                                    char_start: *cursor,
-                                    char_end: *cursor,
+                                    char_start: img_start,
+                                    char_end: img_end,
                                 });
                             }
                         }
@@ -853,11 +857,13 @@ pub fn parse_markdown_to_blocks(md: &str, base_url: Option<&str>) -> (String, Ve
             if cap.get(0).unwrap().as_str() == trimmed {
                 let alt = cap.get(1).unwrap().as_str().to_string();
                 let src = resolve_image_url(cap.get(2).unwrap().as_str(), base_url);
+                let (img_start, img_end) =
+                    push_md_text(&mut plain_buf, &mut cursor, "\u{FFFC}");
                 blocks.push(ArticleBlock::Image {
                     src,
                     alt,
-                    char_start: cursor,
-                    char_end: cursor,
+                    char_start: img_start,
+                    char_end: img_end,
                 });
                 i += 1;
                 continue;

@@ -1,3 +1,4 @@
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -204,6 +205,13 @@ class NativeMarkdownView extends StatelessWidget {
           ),
         );
 
+      case _ImageMdBlock(:final alt, :final url):
+        return _MarkdownInlineImageCard(
+          alt: alt,
+          url: url,
+          palette: palette,
+        );
+
       case _TableBlock(:final headers, :final rows):
         return SingleChildScrollView(
           scrollDirection: Axis.horizontal,
@@ -277,6 +285,7 @@ class NativeMarkdownView extends StatelessWidget {
   // ---------------------------------------------------------------------------
 
   static final RegExp _headingRe = RegExp(r'^\s{0,3}(#{1,6})\s+(.+?)\s*$');
+  static final RegExp _imgLineRe = RegExp(r'^\s*!\[([^\]]*)\]\(([^)\s]+)\)\s*$');
   static final RegExp _hrRe = RegExp(r'^\s{0,3}(?:-\s*){3,}$|^\s{0,3}(?:\*\s*){3,}$|^\s{0,3}(?:_\s*){3,}$');
   static final RegExp _fenceRe = RegExp(r'^\s{0,3}(```+|~~~+)\s*([^\s`~]*)\s*$');
   static final RegExp _ulRe = RegExp(r'^(\s*)[-*+•]\s+(.+)$');
@@ -370,6 +379,19 @@ class NativeMarkdownView extends StatelessWidget {
           _HeadingBlock(
             level: hMatch.group(1)!.length,
             text: hMatch.group(2)!,
+          ),
+        );
+        i++;
+        continue;
+      }
+
+      // 4.5. Standalone image (`![alt](url)`)
+      final imgMatch = _imgLineRe.firstMatch(line);
+      if (imgMatch != null) {
+        blocks.add(
+          _ImageMdBlock(
+            alt: imgMatch.group(1)?.trim() ?? '',
+            url: imgMatch.group(2)!.trim(),
           ),
         );
         i++;
@@ -748,6 +770,134 @@ class _TableBlock extends _MdBlock {
   final List<String> headers;
   final List<List<String>> rows;
   const _TableBlock({required this.headers, required this.rows});
+}
+
+class _ImageMdBlock extends _MdBlock {
+  final String alt;
+  final String url;
+  const _ImageMdBlock({required this.alt, required this.url});
+}
+
+class _MarkdownInlineImageCard extends StatelessWidget {
+  final String alt;
+  final String url;
+  final ReaderPalette palette;
+
+  const _MarkdownInlineImageCard({
+    required this.alt,
+    required this.url,
+    required this.palette,
+  });
+
+  static Map<String, String> _refererHeaders(String rawUrl) {
+    final lower = rawUrl.toLowerCase();
+    if (lower.contains('qpic.cn') || lower.contains('qq.com')) {
+      return const {'Referer': 'https://mp.weixin.qq.com/'};
+    }
+    if (lower.contains('zhimg.com') || lower.contains('zhihu.com')) {
+      return const {'Referer': 'https://www.zhihu.com/'};
+    }
+    if (lower.contains('hdslb.com') || lower.contains('bilibili.com')) {
+      return const {'Referer': 'https://www.bilibili.com/'};
+    }
+    return const {};
+  }
+
+  void _openZoom(BuildContext context, Map<String, String> headers) {
+    showDialog<void>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.86),
+      builder: (ctx) => Stack(
+        children: [
+          Positioned.fill(
+            child: GestureDetector(
+              onTap: () => Navigator.of(ctx).pop(),
+              child: InteractiveViewer(
+                minScale: 0.6,
+                maxScale: 4.5,
+                child: Center(
+                  child: CachedNetworkImage(
+                    imageUrl: url,
+                    httpHeaders: headers,
+                    fit: BoxFit.contain,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            top: 24,
+            right: 24,
+            child: ShadButton.secondary(
+              width: 36,
+              height: 36,
+              padding: EdgeInsets.zero,
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Icon(LucideIcons.x, size: 16),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final headers = _refererHeaders(url);
+    return SelectionContainer.disabled(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          GestureDetector(
+            onTap: () => _openZoom(context, headers),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 280),
+                child: CachedNetworkImage(
+                  imageUrl: url,
+                  httpHeaders: headers,
+                  fit: BoxFit.contain,
+                  placeholder: (_, __) => Container(
+                    height: 110,
+                    width: double.infinity,
+                    color: palette.surfaceElevated,
+                    alignment: Alignment.center,
+                    child: SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: palette.accent,
+                      ),
+                    ),
+                  ),
+                  errorWidget: (_, __, ___) => Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: palette.surfaceElevated,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      alt.isNotEmpty ? '[图片] $alt' : url,
+                      style: TextStyle(fontSize: 12, color: palette.textMuted),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          if (alt.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Text(
+              alt,
+              style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 }
 
 class _CodeBlockCard extends StatefulWidget {

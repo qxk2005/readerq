@@ -264,6 +264,29 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
             Ok(ok_json(n))
         }
         "empty_trash" => Ok(ok_json(empty_trash(&mut conn)?)),
+        "update_document_metadata" => {
+            let id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing document id"))?;
+            let title = payload.get("title").and_then(|v| v.as_str());
+            let author = payload.get("author").and_then(|v| v.as_str());
+            let summary = payload.get("summary").and_then(|v| v.as_str());
+            let notes = payload.get("notes").and_then(|v| v.as_str());
+            let tags: Option<Vec<String>> = payload
+                .get("tags")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let updated = crate::db::update_document_metadata(
+                &mut conn,
+                id,
+                title,
+                author,
+                summary,
+                notes,
+                tags.as_deref(),
+            )?;
+            Ok(ok_json(updated))
+        }
         "create_highlight" => {
             let doc_id = payload
                 .get("document_id")
@@ -332,18 +355,38 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                 .unwrap_or_default();
             let now = chrono::Utc::now().to_rfc3339();
 
-            let existing: Option<(String, Option<String>)> = conn
+            let existing: Option<(String, Option<String>, String)> = conn
                 .query_row(
-                    "SELECT document_id, readwise_highlight_id FROM highlights WHERE id = ?1",
+                    "SELECT document_id, readwise_highlight_id, text FROM highlights WHERE id = ?1",
                     params![hl_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .ok();
             conn.execute(
                 "UPDATE highlights SET note = ?2, color = ?3, tags_csv = ?4, updated_at = ?5 WHERE id = ?1",
                 params![hl_id, note, color, tags.join("\t"), now],
             )?;
-            if let Some((doc_id, rw_id)) = existing {
+            conn.execute("DELETE FROM highlight_tags WHERE highlight_id = ?1", params![hl_id])?;
+            for t in &tags {
+                let clean = t.trim().trim_start_matches('#').trim();
+                let key = clean.to_lowercase();
+                if !key.is_empty() {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO tags (key, name) VALUES (?1, ?2)",
+                        params![key, clean],
+                    )?;
+                    conn.execute(
+                        "INSERT OR IGNORE INTO highlight_tags (highlight_id, tag_key, used_at) VALUES (?1, ?2, ?3)",
+                        params![hl_id, key, now],
+                    )?;
+                }
+            }
+            if let Some((doc_id, rw_id, hl_text)) = existing {
+                let _ = conn.execute("DELETE FROM highlights_fts WHERE hl_id = ?1", params![hl_id]);
+                let _ = conn.execute(
+                    "INSERT INTO highlights_fts (hl_id, doc_id, text, note, tags_text) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![hl_id, doc_id, hl_text, note, tags.join(" ")],
+                );
                 if let Some(rid) = rw_id {
                     crate::db::enqueue_outbox_mutation(
                         &conn,
@@ -966,15 +1009,31 @@ async fn dispatch_async(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow!("缺少图片地址"))?;
             let src_url = payload.get("source_url").and_then(|v| v.as_str());
+            let bytes_b64 = payload.get("image_bytes_b64").and_then(|v| v.as_str());
             let settings = {
                 let conn = open_db(&db_path)?;
                 get_settings(&conn)?
             };
             let cfg = oss_config_from_settings(&settings)?;
             let client = build_http_client()?;
-            let oss_url =
-                upload_highlight_image_to_oss(&client, &cfg, doc_id, img_url, src_url).await?;
+            let oss_url = upload_highlight_image_to_oss(
+                &client, &cfg, doc_id, img_url, src_url, bytes_b64,
+            )
+            .await?;
             Ok(json!({ "oss_url": oss_url }))
+        }
+        "flush_outbox" => {
+            let settings = {
+                let conn = open_db(&db_path)?;
+                get_settings(&conn)?
+            };
+            if let Some(token) = settings.readwise_token.as_deref().filter(|t| !t.trim().is_empty()) {
+                let client = build_http_client()?;
+                let flushed = sync_ai::flush_outbox_mutations(&db_path, &client, token).await?;
+                Ok(json!({ "flushed": flushed }))
+            } else {
+                Ok(json!({ "flushed": 0 }))
+            }
         }
         "fetch_official_review" => {
             let settings = {
@@ -1124,6 +1183,72 @@ mod tests {
         println!("Tag stats ({} tags) took {tags_ms} ms", tags.len());
         assert!(!tags.is_empty());
 
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn test_document_metadata_update_and_image_ast_spans() {
+        let html = r#"<p>第一段文字</p><img src="https://example.com/a.png" alt="示意图"/><p>第二段文字</p>"#;
+        let (_plain, blocks) = html_ast::parse_html_to_blocks(html, Some("https://example.com"));
+        assert_eq!(blocks.len(), 3);
+        if let models::ArticleBlock::Image {
+            char_start,
+            char_end,
+            ..
+        } = &blocks[1]
+        {
+            assert!(char_end > char_start, "Image block must have non-zero span");
+        } else {
+            panic!("Expected image block at index 1");
+        }
+
+        let tmp_db = std::env::temp_dir().join(format!(
+            "readerq_meta_update_test_{}.db",
+            rand::random::<u64>()
+        ));
+        let mut conn = db::open_db(&tmp_db).unwrap();
+        db::upsert_documents_batch(
+            &mut conn,
+            &[db::DocumentInput {
+                id: "doc_meta_1".to_string(),
+                title: Some("旧标题".to_string()),
+                location: Some("new".to_string()),
+                category: Some("article".to_string()),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        let tags = vec!["#AI智能体".to_string(), "架构设计".to_string()];
+        let updated = db::update_document_metadata(
+            &mut conn,
+            "doc_meta_1",
+            Some("新标题"),
+            Some("Owen Zanzal"),
+            Some("更新后的摘要"),
+            Some("整篇全局笔记"),
+            Some(&tags),
+        )
+        .unwrap();
+        assert_eq!(updated.title, "新标题");
+        assert_eq!(updated.author.as_deref(), Some("Owen Zanzal"));
+        assert_eq!(updated.tags, vec!["AI智能体".to_string(), "架构设计".to_string()]);
+
+        let by_tag = db::query_documents(
+            &conn,
+            &models::DocumentQuery {
+                location: None,
+                category: None,
+                tag: Some("ai智能体".to_string()),
+                search: None,
+                prioritize_inbox: Some(true),
+                only_with_highlights: None,
+                limit: Some(20),
+                offset: Some(0),
+            },
+        )
+        .unwrap();
+        assert_eq!(by_tag.len(), 1);
         let _ = std::fs::remove_file(&tmp_db);
     }
 }

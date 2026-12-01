@@ -10,6 +10,7 @@ import '../../models/reader_models.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
+import '../common/native_markdown_view.dart';
 
 /// Official Readwise + Local Rust FSRS v4.5 Dual-Engine Daily Review:
 /// - UTC+8 Accurate Streak Days (`🔥 连续打卡`), Best Streak, Today Progress, 100k+ Total Highlights, Due FSRS count
@@ -845,16 +846,23 @@ class _DailyReviewViewState extends ConsumerState<DailyReviewView> {
                         left: BorderSide(color: hlColor, width: 4),
                       ),
                     ),
-                    child: SelectableText(
-                      card.text,
-                      style: TextStyle(
-                        fontSize: settings.fontSize + 1.5,
-                        height: 1.72,
-                        fontWeight: FontWeight.w500,
-                        color: palette.textPrimary,
-                        fontFamily: fontFam,
-                      ),
-                    ),
+                    child: card.text.contains('![')
+                        ? NativeMarkdownView(
+                            markdown: card.text,
+                            palette: palette,
+                            baseFontSize: settings.fontSize + 1.0,
+                            lineHeight: 1.68,
+                          )
+                        : SelectableText(
+                            card.text,
+                            style: TextStyle(
+                              fontSize: settings.fontSize + 1.5,
+                              height: 1.72,
+                              fontWeight: FontWeight.w500,
+                              color: palette.textPrimary,
+                              fontFamily: fontFam,
+                            ),
+                          ),
                   ),
 
                   const SizedBox(height: 20),
