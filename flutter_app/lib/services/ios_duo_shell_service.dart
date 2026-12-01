@@ -201,6 +201,23 @@ class IosDuoShellService {
       );
     } catch (_) {}
   }
+
+  /// Drains any cold-start `readerq://` deep-link URL queued by `SceneDelegate` before Flutter booted,
+  /// and marks the Dart workspace ready to receive live `onNativeCommand` deep links immediately.
+  Future<void> consumePendingDeepLink() async {
+    if (!isSupportedPlatform) return;
+    try {
+      final raw = await _channel
+          .invokeMapMethod<dynamic, dynamic>('consumePendingDeepLink');
+      if (raw != null) {
+        final map = Map<String, dynamic>.from(raw);
+        final action = (map['action'] ?? '').toString();
+        if (action.isNotEmpty) {
+          _commandController.add(DuoNativeCommand(action, map));
+        }
+      }
+    } catch (_) {}
+  }
 }
 
 final duoShellStateProvider = Provider<DuoShellState>((ref) {

@@ -1031,6 +1031,64 @@ pub async fn fetch_and_cache_single_doc_body(
         .and_then(|v| v.as_array())
         .and_then(|arr| arr.first());
 
+    // Ensure `documents_meta` exists even if opened via iOS Widget deep-link before full sync!
+    if let Some(it) = item {
+        let mut conn = open_db(db_path)?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM documents_meta WHERE id = ?1",
+                params![doc_id],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        if !exists {
+            let tags = it
+                .get("tags")
+                .map(crate::db::extract_tags_from_value)
+                .unwrap_or_default();
+            let _ = upsert_documents_batch(
+                &mut conn,
+                &[DocumentInput {
+                    id: doc_id.to_string(),
+                    url: it.get("url").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    source_url: it
+                        .get("source_url")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    title: it.get("title").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    author: it.get("author").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    source: it.get("source").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    category: it.get("category").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    location: it.get("location").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    site_name: it.get("site_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    word_count: it.get("word_count").and_then(|v| v.as_i64()),
+                    reading_time: it
+                        .get("reading_time")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    created_at: it.get("created_at").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    updated_at: it.get("updated_at").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    published_date: it
+                        .get("published_date")
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(|s| s.to_string())
+                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                        }),
+                    saved_at: it.get("saved_at").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    summary: it.get("summary").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    notes: it.get("notes").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    image_url: it.get("image_url").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    parent_id: it.get("parent_id").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    reading_progress: it.get("reading_progress").and_then(|v| v.as_f64()),
+                    html_content: None,
+                    blog_markdown: None,
+                    tags,
+                }],
+            );
+        }
+    }
+
     let mut html = item
         .and_then(|i| i.get("html_content").or_else(|| i.get("content")))
         .and_then(|v| v.as_str())

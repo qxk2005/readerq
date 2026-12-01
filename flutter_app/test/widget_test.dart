@@ -61,6 +61,13 @@ void main() {
         .invokeStream('sync_realtime_state')
         .result as Map<String, dynamic>;
     expect(rtRes['updated_docs'], equals(0));
+
+    // Verify NYT Newspaper Widget briefing snapshot endpoint over live Rust FFI
+    final widgetBriefing = await ReaderQCoreBridge.instance
+        .call('get_widget_briefing') as Map<String, dynamic>;
+    expect(widgetBriefing['theme'], equals('light'));
+    expect(widgetBriefing['reading_items'], isA<List>());
+    expect(widgetBriefing['latest_items'], isA<List>());
   });
 
   test('AiModelCatalogHelper filters non-chat models and groups model families',

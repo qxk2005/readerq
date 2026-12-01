@@ -10,6 +10,7 @@ import 'package:readerq_ffi/readerq_ffi.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../models/reader_models.dart';
 import '../../services/ios_duo_shell_service.dart';
+import '../../services/ios_widget_bridge_service.dart';
 import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
@@ -54,6 +55,7 @@ class _AdaptiveWorkspaceShellState
   StreamSubscription<DuoNativeCommand>? _duoCommandSub;
   AppLifecycleListener? _lifecycleListener;
   bool _didInitialDeltaSync = false;
+  bool _didBootWidgetAndDeepLink = false;
 
   bool get _isMacOS => !kIsWeb && Platform.isMacOS;
 
@@ -65,10 +67,14 @@ class _AdaptiveWorkspaceShellState
         IosDuoShellService.instance.commands.listen(_handleDuoNativeCommand);
     _lifecycleListener = AppLifecycleListener(
       onResume: () => unawaited(_runSilentRealtimeSync()),
-      onInactive: () =>
-          unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow()),
-      onPause: () =>
-          unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow()),
+      onInactive: () {
+        unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
+        unawaited(IosWidgetBridgeService.instance.refreshNow());
+      },
+      onPause: () {
+        unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
+        unawaited(IosWidgetBridgeService.instance.refreshNow());
+      },
     );
   }
 
@@ -111,6 +117,19 @@ class _AdaptiveWorkspaceShellState
     final duoState = ref.read(duoShellStateProvider);
 
     switch (cmd.action) {
+      case 'open_doc':
+        _dismissAnyModalRoutes();
+        final docId = (cmd.payload['id'] ?? '').toString().trim();
+        if (docId.isNotEmpty) {
+          ref.read(rightInspectorTabProvider.notifier).state = null;
+          ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
+          ref.read(duoCompanionModeProvider.notifier).state = 'cover';
+          unawaited(
+            ref.read(activeDocumentProvider.notifier).selectDocument(docId),
+          );
+        }
+        break;
+
       case 'select_tab':
         // Always dismiss any floating dialog/sheet/overlay first so the 5 main tabs ALWAYS respond immediately!
         _dismissAnyModalRoutes();
@@ -601,6 +620,15 @@ class _AdaptiveWorkspaceShellState
     required bool duoPickerMode,
     required bool duoLeftCollapsed,
   }) {
+    if (!_didBootWidgetAndDeepLink) {
+      _didBootWidgetAndDeepLink = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        unawaited(IosDuoShellService.instance.consumePendingDeepLink());
+        IosWidgetBridgeService.instance.scheduleRefresh();
+      });
+    }
+
     final hasReadwiseToken = (settings.readwiseToken ?? '').trim().isNotEmpty;
     if (!_didInitialDeltaSync &&
         hasReadwiseToken &&

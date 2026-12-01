@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
 import '../models/reader_models.dart';
 import '../services/icloud_config_sync_service.dart';
+import '../services/ios_widget_bridge_service.dart';
 import '../services/tts_audiobook_service.dart';
 import '../theme/reader_theme.dart';
 
@@ -258,6 +259,9 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
     final raw = await ReaderQCoreBridge.instance.call('save_settings', payload)
         as Map<String, dynamic>;
     state = AppSettings.fromJson(raw);
+    if (updates.containsKey('theme') || updates.containsKey('readwise_token')) {
+      unawaited(IosWidgetBridgeService.instance.refreshNow());
+    }
 
     if (syncToIcloud &&
         state.icloudSyncEnabled &&
@@ -446,6 +450,7 @@ class RealtimeSyncCoordinator {
         _pendingReflush = false;
         await ReaderQCoreBridge.instance.invokeStream('flush_outbox').result;
       } while (_pendingReflush);
+      IosWidgetBridgeService.instance.scheduleRefresh();
     } catch (_) {
       // Offline mutations remain safely persisted in SQLite `outbox_mutations` for next retry
     } finally {
@@ -469,6 +474,7 @@ class RealtimeSyncCoordinator {
       final raw = await ReaderQCoreBridge.instance
           .invokeStream('sync_realtime_state')
           .result as Map<String, dynamic>?;
+      IosWidgetBridgeService.instance.scheduleRefresh();
       return (raw?['updated_docs'] as num?)?.toInt() ?? 0;
     } catch (_) {
       return 0;
@@ -628,6 +634,7 @@ class DocumentListNotifier extends StateNotifier<DocumentListState> {
     }
     _ref.read(libraryRefreshTickProvider.notifier).state++;
     unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
+    unawaited(IosWidgetBridgeService.instance.refreshNow());
   }
 
   Future<int> emptyAllTrash() async {
@@ -886,6 +893,7 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
     );
     _ref.read(libraryRefreshTickProvider.notifier).state++;
     unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
+    unawaited(IosWidgetBridgeService.instance.refreshNow());
   }
 
   Future<void> updateHighlight({
@@ -926,6 +934,7 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
     );
     _ref.read(libraryRefreshTickProvider.notifier).state++;
     unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
+    unawaited(IosWidgetBridgeService.instance.refreshNow());
   }
 
   void setLocalMetaLocation(String targetLocation) {
@@ -1062,6 +1071,7 @@ class SyncController extends StateNotifier<SyncProgressState> {
         lastResultSummary: '已同步 $docsN 篇文档 / $hlsN 条高亮',
       );
       _ref.read(libraryRefreshTickProvider.notifier).state++;
+      unawaited(IosWidgetBridgeService.instance.refreshNow());
     } catch (e) {
       state = SyncProgressState(
         isSyncing: false,

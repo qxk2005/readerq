@@ -184,6 +184,11 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
         "get_library_stats" => {
             return with_read_conn(db_path, |conn| Ok(ok_json(get_library_stats(conn)?)));
         }
+        "get_widget_briefing" => {
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(crate::db::get_widget_briefing(conn)?))
+            });
+        }
         "get_tag_stats" => {
             return with_read_conn(db_path, |conn| Ok(ok_json(get_tag_stats(conn)?)));
         }

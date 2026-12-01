@@ -2131,3 +2131,99 @@ pub fn migrate_legacy_db(conn: &mut Connection, legacy_path: &Path) -> Result<Mi
 
     Ok(report)
 }
+
+/// Sub-millisecond snapshot builder for the iOS "读客日报 · ReaderQ" NYT-style Home Screen Widget:
+/// Extracts active theme, Readwise token, live counts, up to 6 in-progress articles (`0.02 <= progress < 0.96`),
+/// and up to 10 latest unread articles (deduplicated against in-progress items).
+pub fn get_widget_briefing(conn: &Connection) -> Result<serde_json::Value> {
+    let settings = get_settings(conn)?;
+
+    let in_progress_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM documents_meta
+             WHERE parent_id IS NULL AND title != ''
+               AND location NOT IN ('trash', 'archive')
+               AND reading_progress >= 0.02 AND reading_progress < 0.96",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let inbox_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM documents_meta
+             WHERE parent_id IS NULL AND title != ''
+               AND location IN ('new', 'later', 'feed')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let select_cols = "SELECT id, url, source_url, title, author, source, category, location,
+                              site_name, word_count, reading_time, created_at, updated_at,
+                              published_date, summary, notes, image_url, parent_id,
+                              reading_progress, last_activity_at, highlights_count,
+                              has_body, has_blog, has_subtitles, tags_csv
+                       FROM documents_meta";
+
+    let mut reading_stmt = conn.prepare(&format!(
+        "{select_cols}
+         WHERE parent_id IS NULL AND title != ''
+           AND location NOT IN ('trash', 'archive')
+           AND reading_progress >= 0.02 AND reading_progress < 0.96
+         ORDER BY last_activity_at DESC
+         LIMIT 6"
+    ))?;
+    let reading_docs: Vec<DocumentMeta> = reading_stmt
+        .query_map([], row_to_doc_meta)?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    let seen_ids: HashSet<String> = reading_docs.iter().map(|d| d.id.clone()).collect();
+
+    let mut latest_stmt = conn.prepare(&format!(
+        "{select_cols}
+         WHERE parent_id IS NULL AND title != ''
+           AND location NOT IN ('trash', 'archive')
+         ORDER BY COALESCE(created_at, last_activity_at) DESC, last_activity_at DESC
+         LIMIT 16"
+    ))?;
+    let latest_docs: Vec<DocumentMeta> = latest_stmt
+        .query_map([], row_to_doc_meta)?
+        .filter_map(|r| r.ok())
+        .filter(|d| !seen_ids.contains(&d.id))
+        .take(10)
+        .collect();
+
+    fn doc_to_widget_json(d: &DocumentMeta) -> serde_json::Value {
+        serde_json::json!({
+            "id": d.id,
+            "title": d.title,
+            "author": d.author,
+            "site_name": d.site_name,
+            "source_url": d.source_url.as_ref().or(d.url.as_ref()),
+            "image_url": d.image_url,
+            "reading_time": d.reading_time,
+            "word_count": d.word_count,
+            "reading_progress": d.reading_progress,
+            "location": d.location,
+            "category": d.category,
+            "highlights_count": d.highlights_count,
+            "published_at": d.published_date.as_ref().or(d.created_at.as_ref()),
+            "summary": d.summary.as_deref().map(|s| s.chars().take(140).collect::<String>()),
+        })
+    }
+
+    let reading_json: Vec<serde_json::Value> = reading_docs.iter().map(doc_to_widget_json).collect();
+    let latest_json: Vec<serde_json::Value> = latest_docs.iter().map(doc_to_widget_json).collect();
+
+    Ok(serde_json::json!({
+        "generated_at_epoch": Utc::now().timestamp(),
+        "theme": settings.theme,
+        "readwise_token": settings.readwise_token,
+        "in_progress_count": in_progress_count,
+        "inbox_count": inbox_count,
+        "reading_items": reading_json,
+        "latest_items": latest_json,
+    }))
+}
