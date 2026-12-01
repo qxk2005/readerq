@@ -1,11 +1,10 @@
 import Foundation
-import ImageIO
 import Security
 import SwiftUI
 import UIKit
 import WidgetKit
 
-// MARK: - Shared Snapshot Models (`group.ai.qiuyang.readerq`)
+// MARK: - Shared Snapshot Models (`$(AppIdentifierPrefix)ai.qiuyang.readerq`)
 
 struct NewspaperArticleItem: Codable, Identifiable, Equatable {
   let id: String
@@ -112,6 +111,16 @@ struct NewspaperArticleItem: Codable, Identifiable, Equatable {
     return nil
   }
 
+  var sourceBucketKey: String {
+    if let s = cleanSourceName?.lowercased(), !s.isEmpty {
+      return s
+    }
+    if let a = cleanAuthor?.lowercased(), !a.isEmpty {
+      return a
+    }
+    return "doc_\(id)"
+  }
+
   var cleanAuthor: String? {
     guard let a = author?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty else {
       return nil
@@ -144,6 +153,14 @@ struct NewspaperArticleItem: Codable, Identifiable, Equatable {
     return parts.isEmpty ? "ReaderQ 馆藏精选" : parts.joined(separator: " · ")
   }
 
+  var compactByline: String {
+    let primary = cleanSourceName ?? cleanAuthor ?? "精选"
+    if let dur = estimatedDurationText {
+      return "\(primary) · \(dur)"
+    }
+    return primary
+  }
+
   var cleanSummarySnippet: String? {
     guard let raw = summary?.trimmingCharacters(in: .whitespacesAndNewlines),
           !raw.isEmpty,
@@ -155,8 +172,28 @@ struct NewspaperArticleItem: Codable, Identifiable, Equatable {
   }
 
   var deepLinkURL: URL {
-    let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-    return URL(string: "readerq://read/\(encoded)") ?? URL(string: "readerq://home")!
+    let encodedId = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+    var comps = URLComponents()
+    comps.scheme = "readerq"
+    comps.host = "read"
+    comps.path = "/\(encodedId)"
+    var q: [URLQueryItem] = [
+      URLQueryItem(name: "title", value: String(title.prefix(90)))
+    ]
+    if let s = cleanSourceName {
+      q.append(URLQueryItem(name: "site_name", value: String(s.prefix(40))))
+    }
+    if let u = sourceUrl, !u.isEmpty {
+      q.append(URLQueryItem(name: "source_url", value: u))
+    }
+    if let loc = location, !loc.isEmpty {
+      q.append(URLQueryItem(name: "location", value: loc))
+    }
+    if let cat = category, !cat.isEmpty {
+      q.append(URLQueryItem(name: "category", value: cat))
+    }
+    comps.queryItems = q
+    return comps.url ?? URL(string: "readerq://read/\(encodedId)") ?? URL(string: "readerq://home")!
   }
 }
 
@@ -181,7 +218,7 @@ struct NewspaperSnapshot: Codable {
 
   static let editorialSample = NewspaperSnapshot(
     generatedAtEpoch: Int64(Date().timeIntervalSince1970),
-    theme: "light",
+    theme: "sepia",
     readwiseToken: nil,
     inProgressCount: 2,
     inboxCount: 127,
@@ -195,7 +232,7 @@ struct NewspaperSnapshot: Codable {
         readingProgress: 0.66,
         location: "new",
         highlightsCount: 2,
-        summary: "一家公司的 AI 支出越高就越先进吗？围绕共享环境、硬边界权限与验证闭环的深度剖析。"
+        summary: "围绕共享环境、硬边界权限与验证闭环的深度剖析，审视智能体协作的真实边界。"
       ),
       NewspaperArticleItem(
         id: "sample_2",
@@ -205,27 +242,29 @@ struct NewspaperSnapshot: Codable {
         readingTime: "6 mins",
         readingProgress: 0.38,
         location: "later",
-        highlightsCount: 3
+        highlightsCount: 3,
+        summary: "定制软件成本骤降后，过去舍不得做的内部工具与新增需求弹性将重塑行业分工。"
       ),
     ],
     latestItems: [
       NewspaperArticleItem(
         id: "sample_3",
-        title: "文明为什么需要一代代重新解释？读 Joseph Heath 论制度与信任传承",
+        title: "文明为什么需要一代代重新解释？读 Joseph Heath 论制度与信任",
         author: "Joseph Heath",
         siteName: "substack.com",
-        readingTime: "5 mins"
+        readingTime: "5 mins",
+        summary: "规则并非不言自明的教条，每一代人都必须重新理解契约背后的合作逻辑。"
       ),
       NewspaperArticleItem(
         id: "sample_4",
         title: "把默认权拿回来：读 Vitalik 的数字极简与注意力主权实验",
-        author: "Vitalik Buterin",
+        author: "Vitalik",
         siteName: "vitalik.eth.limo",
         readingTime: "3 mins"
       ),
       NewspaperArticleItem(
         id: "sample_5",
-        title: "资深工程师为何也会用错 AI：从软件流水线转向规格设计与形式化验证",
+        title: "资深工程师为何也会用错 AI：从软件流水线转向设计与验证",
         author: "Wisereads",
         siteName: "youtube.com",
         readingTime: "4 mins"
@@ -233,7 +272,7 @@ struct NewspaperSnapshot: Codable {
       NewspaperArticleItem(
         id: "sample_6",
         title: "批判性思维为什么难教：从通用技巧回归深层领域知识结构",
-        author: "Daniel Willingham",
+        author: "Willingham",
         siteName: "readwise.io",
         readingTime: "3 mins"
       ),
@@ -244,8 +283,99 @@ struct NewspaperSnapshot: Codable {
         siteName: "404media.co",
         readingTime: "2 mins"
       ),
+      NewspaperArticleItem(
+        id: "sample_8",
+        title: "在本地构建决策引擎：用单 Token 概率校准实现极速推理",
+        author: "Towards Dev",
+        siteName: "towardsdev.com",
+        readingTime: "4 mins"
+      ),
     ]
   )
+}
+
+// MARK: - Curated Museum Masterpiece Plates (NYT Book Review Pure Engraving Aesthetic)
+
+struct MasterpiecePlate {
+  let assetName: String
+  let credit: String
+  let epigraph: String
+
+  static let all: [MasterpiecePlate] = [
+    MasterpiecePlate(
+      assetName: "plate_hokusai_wave",
+      credit: "葛饰北斋《神奈川冲浪里》· 约 1831",
+      epigraph: "时代浪潮翻涌而起，唯有审慎的判断与远见如远方山岳般笃定。"
+    ),
+    MasterpiecePlate(
+      assetName: "plate_friedrich_wanderer",
+      credit: "弗里德里希《雾海上的旅人》· 约 1818",
+      epigraph: "伫立于群峰之巅俯瞰迷雾云海，独立的深思始终是穿透喧嚣的起点。"
+    ),
+    MasterpiecePlate(
+      assetName: "plate_monet_sunrise",
+      credit: "克劳德·莫奈《印象·日出》· 1872",
+      epigraph: "晨雾笼罩的港口之上，新范式的微光正在水面洒下第一缕碎金。"
+    ),
+    MasterpiecePlate(
+      assetName: "plate_seurat_grandejatte",
+      credit: "乔治·修拉《大碗岛的星期天下午》· 1884",
+      epigraph: "无数细微个体与精密规则彼此交织，共同构筑起现代协作的秩序。"
+    ),
+    MasterpiecePlate(
+      assetName: "plate_vermeer_milkmaid",
+      credit: "约翰内斯·维米尔《倒牛奶的女仆》· 约 1658",
+      epigraph: "晨光静静倾泻于案头，真正的技艺往往藏在日复一日的专注与打磨之中。"
+    ),
+    MasterpiecePlate(
+      assetName: "plate_vangogh_starrynight",
+      credit: "文森特·梵高《星月夜》· 1889",
+      epigraph: "深邃夜幕下流转的星云与灯火，映照着人类对未知边界不息的探索。"
+    ),
+    MasterpiecePlate(
+      assetName: "plate_vermeer_pearl",
+      credit: "约翰内斯·维米尔《戴珍珠耳环的少女》· 约 1665",
+      epigraph: "删繁就简之后的一点微光，往往比冗杂的表象更能直抵问题本质。"
+    ),
+    MasterpiecePlate(
+      assetName: "plate_monet_waterlilies",
+      credit: "克劳德·莫奈《睡莲》· 1906",
+      epigraph: "于信息洪流之外留出一方静谧池塘，让阅读重回从容深潜的节奏。"
+    ),
+  ]
+
+  /// Matches the lead article's theme & keywords to the most fitting museum masterpiece plate.
+  static func select(for item: NewspaperArticleItem) -> MasterpiecePlate {
+    let hay = "\(item.title) \(item.summary ?? "") \(item.siteName ?? "")".lowercased()
+
+    if hay.contains("ai") || hay.contains("智能") || hay.contains("模型") ||
+       hay.contains("浪潮") || hay.contains("llm") || hay.contains("算力") ||
+       hay.contains("agent") || hay.contains("deepseek") || hay.contains("gpt") {
+      // Alternate deterministically between Hokusai's Wave and Van Gogh's Starry Night for AI/tech leads
+      let hash = item.id.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
+      return (abs(hash) % 2 == 0) ? all[0] : all[5]
+    }
+    if hay.contains("组织") || hay.contains("公司") || hay.contains("社会") ||
+       hay.contains("制度") || hay.contains("文明") || hay.contains("团队") ||
+       hay.contains("经济") || hay.contains("商业") || hay.contains("市场") {
+      return all[3] // Seurat — La Grande Jatte
+    }
+    if hay.contains("思考") || hay.contains("批判") || hay.contains("哲学") ||
+       hay.contains("极简") || hay.contains("科学") || hay.contains("安全") ||
+       hay.contains("独立") || hay.contains("边界") {
+      return all[1] // Friedrich — Wanderer above the Sea of Fog
+    }
+    if hay.contains("工程") || hay.contains("代码") || hay.contains("设计") ||
+       hay.contains("构建") || hay.contains("写作") || hay.contains("软件") {
+      return all[4] // Vermeer — The Milkmaid (Craftsmanship)
+    }
+    if hay.contains("新") || hay.contains("未来") || hay.contains("突破") || hay.contains("趋势") {
+      return all[2] // Monet — Impression, Sunrise
+    }
+
+    let hash = item.id.unicodeScalars.reduce(0) { ($0 &* 33) &+ Int($1.value) }
+    return all[abs(hash) % all.count]
+  }
 }
 
 // MARK: - 4 ReaderQ Paper Themes (`light / sepia / zen / dark`)
@@ -258,7 +388,7 @@ struct NewspaperPalette {
   let ruleStrong: Color
   let ruleSubtle: Color
   let accentInk: Color
-  let photoMatBg: Color
+  let quoteTintBg: Color
   let isDark: Bool
 
   static func of(_ themeId: String) -> NewspaperPalette {
@@ -266,13 +396,13 @@ struct NewspaperPalette {
     case "sepia":
       return NewspaperPalette(
         paperBg: Color(red: 0.957, green: 0.925, blue: 0.847),     // #F4ECD8
-        primaryInk: Color(red: 0.169, green: 0.129, blue: 0.094),  // #2B2118
-        secondaryInk: Color(red: 0.361, green: 0.294, blue: 0.231),
-        mutedInk: Color(red: 0.522, green: 0.447, blue: 0.369),
-        ruleStrong: Color(red: 0.169, green: 0.129, blue: 0.094).opacity(0.86),
-        ruleSubtle: Color(red: 0.169, green: 0.129, blue: 0.094).opacity(0.18),
+        primaryInk: Color(red: 0.165, green: 0.125, blue: 0.090),  // #2A2017
+        secondaryInk: Color(red: 0.349, green: 0.282, blue: 0.220),
+        mutedInk: Color(red: 0.506, green: 0.431, blue: 0.353),
+        ruleStrong: Color(red: 0.165, green: 0.125, blue: 0.090).opacity(0.86),
+        ruleSubtle: Color(red: 0.165, green: 0.125, blue: 0.090).opacity(0.19),
         accentInk: Color(red: 0.549, green: 0.290, blue: 0.153),   // #8C4A27
-        photoMatBg: Color(red: 0.902, green: 0.859, blue: 0.765),
+        quoteTintBg: Color(red: 0.914, green: 0.871, blue: 0.776).opacity(0.65),
         isDark: false
       )
     case "zen":
@@ -282,46 +412,50 @@ struct NewspaperPalette {
         secondaryInk: Color(red: 0.271, green: 0.345, blue: 0.302),
         mutedInk: Color(red: 0.427, green: 0.502, blue: 0.459),
         ruleStrong: Color(red: 0.106, green: 0.157, blue: 0.129).opacity(0.84),
-        ruleSubtle: Color(red: 0.106, green: 0.157, blue: 0.129).opacity(0.17),
+        ruleSubtle: Color(red: 0.106, green: 0.157, blue: 0.129).opacity(0.18),
         accentInk: Color(red: 0.180, green: 0.420, blue: 0.306),   // #2E6B4E
-        photoMatBg: Color(red: 0.867, green: 0.902, blue: 0.859),
+        quoteTintBg: Color(red: 0.875, green: 0.910, blue: 0.867).opacity(0.68),
         isDark: false
       )
     case "dark":
       return NewspaperPalette(
         paperBg: Color(red: 0.086, green: 0.086, blue: 0.082),     // #161615
         primaryInk: Color(red: 0.937, green: 0.925, blue: 0.902),  // #EFECE6
-        secondaryInk: Color(red: 0.710, green: 0.690, blue: 0.651),
-        mutedInk: Color(red: 0.494, green: 0.478, blue: 0.447),
+        secondaryInk: Color(red: 0.718, green: 0.698, blue: 0.659),
+        mutedInk: Color(red: 0.502, green: 0.486, blue: 0.455),
         ruleStrong: Color(red: 0.937, green: 0.925, blue: 0.902).opacity(0.78),
-        ruleSubtle: Color(red: 0.937, green: 0.925, blue: 0.902).opacity(0.16),
+        ruleSubtle: Color(red: 0.937, green: 0.925, blue: 0.902).opacity(0.17),
         accentInk: Color(red: 0.831, green: 0.584, blue: 0.416),   // #D4956A
-        photoMatBg: Color(red: 0.145, green: 0.145, blue: 0.137),
+        quoteTintBg: Color(red: 0.145, green: 0.145, blue: 0.137).opacity(0.85),
         isDark: true
       )
     default: // "light" classic NYT warm newsprint
       return NewspaperPalette(
         paperBg: Color(red: 0.980, green: 0.973, blue: 0.957),     // #FAF8F4
         primaryInk: Color(red: 0.078, green: 0.078, blue: 0.075),  // #141413
-        secondaryInk: Color(red: 0.298, green: 0.286, blue: 0.263),
-        mutedInk: Color(red: 0.471, green: 0.451, blue: 0.416),
+        secondaryInk: Color(red: 0.290, green: 0.278, blue: 0.255),
+        mutedInk: Color(red: 0.463, green: 0.443, blue: 0.408),
         ruleStrong: Color(red: 0.078, green: 0.078, blue: 0.075).opacity(0.88),
-        ruleSubtle: Color(red: 0.078, green: 0.078, blue: 0.075).opacity(0.17),
+        ruleSubtle: Color(red: 0.078, green: 0.078, blue: 0.075).opacity(0.18),
         accentInk: Color(red: 0.545, green: 0.227, blue: 0.169),   // #8B3A2B
-        photoMatBg: Color(red: 0.925, green: 0.914, blue: 0.890),
+        quoteTintBg: Color(red: 0.933, green: 0.922, blue: 0.898).opacity(0.65),
         isDark: false
       )
     }
   }
 }
 
-// MARK: - Shared Keychain Storage (`$(AppIdentifierPrefix)ai.qiuyang.readerq`) + Background Readwise Refresh
+// MARK: - Shared Keychain Storage + Curated Diversity Refresh
 
 enum NewspaperStorage {
   static let keychainService = "ai.qiuyang.readerq.newspaper_widget"
   static let snapshotAccount = "snapshot_v1"
 
-  private static func readKeychainData(service: String = keychainService, account: String, synchronizable: Bool = false) -> Data? {
+  private static func readKeychainData(
+    service: String = keychainService,
+    account: String,
+    synchronizable: Bool = false
+  ) -> Data? {
     var query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
@@ -360,8 +494,6 @@ enum NewspaperStorage {
     }
   }
 
-  /// Fallback reader for existing iCloud Keychain envelope (`ai.qiuyang.readerq.icloud_config`)
-  /// so the widget knows `readwise_token` & `theme` immediately on install even before opening the App!
   private static func readFallbackIcloudSettings() -> (theme: String, token: String?)? {
     guard let data = readKeychainData(
       service: "ai.qiuyang.readerq.icloud_config",
@@ -372,7 +504,7 @@ enum NewspaperStorage {
       return nil
     }
     let settings = (outer["settings"] as? [String: Any]) ?? outer
-    let theme = (settings["theme"] as? String) ?? "light"
+    let theme = (settings["theme"] as? String) ?? "sepia"
     let token = settings["readwise_token"] as? String
     return (theme: theme, token: token)
   }
@@ -380,7 +512,7 @@ enum NewspaperStorage {
   static func loadLocalSnapshot() -> NewspaperSnapshot? {
     if let data = readKeychainData(account: snapshotAccount),
        let snap = try? JSONDecoder().decode(NewspaperSnapshot.self, from: data) {
-      return snap
+      return applyDiversityFilter(to: snap)
     }
     if let fallback = readFallbackIcloudSettings() {
       return NewspaperSnapshot(
@@ -401,41 +533,56 @@ enum NewspaperStorage {
     writeKeychainData(account: snapshotAccount, data: data)
   }
 
-  private static var localThumbsDirectory: URL? {
-    guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
-      return nil
-    }
-    let dir = caches.appendingPathComponent("widget_thumbs", isDirectory: true)
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    return dir
-  }
+  /// Prioritizes Inbox/Later (`new`, `later`, `shortlist`) ahead of RSS `feed`
+  /// and caps any single domain/source to at most 2 slots so one RSS feed never monopolizes the front page!
+  static func applyDiversityFilter(to snap: NewspaperSnapshot) -> NewspaperSnapshot {
+    var sourceCounts: [String: Int] = [:]
+    var seenIds = Set<String>()
 
-  static func loadThumbnailImage(for docId: String) -> UIImage? {
-    let key = safeThumbKey(for: docId)
-    if let dir = localThumbsDirectory {
-      let fileURL = dir.appendingPathComponent(key + ".jpg")
-      if let data = try? Data(contentsOf: fileURL), let img = UIImage(data: data) {
-        return img
+    var filteredReading: [NewspaperArticleItem] = []
+    for r in snap.readingItems {
+      if seenIds.insert(r.id).inserted {
+        sourceCounts[r.sourceBucketKey, default: 0] += 1
+        filteredReading.append(r)
+      }
+      if filteredReading.count >= 6 { break }
+    }
+
+    let sortedCandidates = snap.latestItems.sorted { a, b in
+      let aCurated = (a.location == "new" || a.location == "later" || a.location == "shortlist") ? 0 : 1
+      let bCurated = (b.location == "new" || b.location == "later" || b.location == "shortlist") ? 0 : 1
+      if aCurated != bCurated { return aCurated < bCurated }
+      return false
+    }
+
+    var filteredLatest: [NewspaperArticleItem] = []
+    for cand in sortedCandidates where !seenIds.contains(cand.id) {
+      let key = cand.sourceBucketKey
+      let cnt = sourceCounts[key, default: 0]
+      if cnt < 2 {
+        sourceCounts[key] = cnt + 1
+        seenIds.insert(cand.id)
+        filteredLatest.append(cand)
+        if filteredLatest.count >= 12 { break }
       }
     }
-    if let data = readKeychainData(account: "thumb_" + key),
-       let img = UIImage(data: data) {
-      if let dir = localThumbsDirectory {
-        try? data.write(to: dir.appendingPathComponent(key + ".jpg"), options: .atomic)
-      }
-      return img
-    }
-    return nil
-  }
 
-  static func safeThumbKey(for id: String) -> String {
-    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
-    let cleaned = id.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
-    return String(cleaned.prefix(80))
+    if filteredReading.count + filteredLatest.count < 7 {
+      for cand in sortedCandidates where !seenIds.contains(cand.id) {
+        seenIds.insert(cand.id)
+        filteredLatest.append(cand)
+        if filteredLatest.count >= 12 { break }
+      }
+    }
+
+    var out = snap
+    out.readingItems = filteredReading
+    out.latestItems = filteredLatest
+    return out
   }
 
   static func refreshFromReadwiseIfNeeded(base: NewspaperSnapshot?) async -> NewspaperSnapshot {
-    var current = base ?? NewspaperSnapshot.editorialSample
+    let current = base ?? NewspaperSnapshot.editorialSample
     let hasRealLocal = base != nil && (!base!.readingItems.isEmpty || !base!.latestItems.isEmpty)
     let nowEpoch = Int64(Date().timeIntervalSince1970)
     let ageSeconds = nowEpoch - current.generatedAtEpoch
@@ -445,37 +592,23 @@ enum NewspaperStorage {
       return hasRealLocal ? current : (base ?? .editorialSample)
     }
 
-    // Refresh from Readwise V3 if snapshot is older than 10 minutes or empty
-    if ageSeconds >= 600 || !hasRealLocal {
-      if let refreshed = await fetchRecentReadwiseItems(token: token, existing: current) {
-        current = refreshed
-        saveLocalSnapshot(current)
+    // Refresh from Readwise V3 if snapshot is older than 15 minutes or empty
+    if ageSeconds >= 900 || !hasRealLocal {
+      if let refreshed = await fetchCuratedReadwiseItems(token: token, existing: current) {
+        let diversified = applyDiversityFilter(to: refreshed)
+        saveLocalSnapshot(diversified)
+        return diversified
       }
-    }
-
-    // Ensure lead story cover thumbnail is cached so SwiftUI renders it synchronously
-    let leadCandidate = current.readingItems.first ?? current.latestItems.first
-    if let lead = leadCandidate,
-       let imgUrl = lead.imageUrl, imgUrl.hasPrefix("http"),
-       loadThumbnailImage(for: lead.id) == nil {
-      await cacheDownsampledThumbnail(
-        docId: lead.id,
-        urlString: imgUrl,
-        sourceUrl: lead.sourceUrl
-      )
     }
 
     return current
   }
 
-  private static func fetchRecentReadwiseItems(
-    token: String,
-    existing: NewspaperSnapshot
-  ) async -> NewspaperSnapshot? {
-    guard let url = URL(string: "https://readwise.io/api/v3/list/?page_size=24") else {
-      return nil
+  private static func fetchReadwisePage(token: String, query: String) async -> [NewspaperArticleItem] {
+    guard let url = URL(string: "https://readwise.io/api/v3/list/?\(query)") else {
+      return []
     }
-    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5.5)
+    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5.0)
     req.setValue("Token \(token)", forHTTPHeaderField: "Authorization")
 
     guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -483,10 +616,10 @@ enum NewspaperStorage {
           (200..<300).contains(http.statusCode),
           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let results = json["results"] as? [[String: Any]] else {
-      return nil
+      return []
     }
 
-    var remoteDocs: [NewspaperArticleItem] = []
+    var out: [NewspaperArticleItem] = []
     for r in results {
       if r["parent_id"] is String { continue }
       let cat = (r["category"] as? String) ?? "article"
@@ -494,18 +627,19 @@ enum NewspaperStorage {
       let loc = (r["location"] as? String) ?? "new"
       if loc == "archive" || loc == "trash" { continue }
       guard let id = r["id"] as? String, !id.isEmpty,
-            let title = r["title"] as? String, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let title = r["title"] as? String,
+            !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
         continue
       }
       let prog = (r["reading_progress"] as? NSNumber)?.doubleValue ?? 0.0
-      remoteDocs.append(
+      out.append(
         NewspaperArticleItem(
           id: id,
           title: title,
           author: r["author"] as? String,
           siteName: r["site_name"] as? String,
           sourceUrl: (r["source_url"] as? String) ?? (r["url"] as? String),
-          imageUrl: r["image_url"] as? String,
+          imageUrl: nil,
           readingTime: r["reading_time"] as? String,
           wordCount: (r["word_count"] as? NSNumber)?.intValue,
           readingProgress: prog,
@@ -517,14 +651,28 @@ enum NewspaperStorage {
         )
       )
     }
+    return out
+  }
 
-    if remoteDocs.isEmpty { return nil }
+  private static func fetchCuratedReadwiseItems(
+    token: String,
+    existing: NewspaperSnapshot
+  ) async -> NewspaperSnapshot? {
+    // 1. Fetch curated Inbox (`new`) & Later (`later`) first so RSS `feed` floods never bury saved articles!
+    async let inboxBatch = fetchReadwisePage(token: token, query: "location=new&page_size=20")
+    async let laterBatch = fetchReadwisePage(token: token, query: "location=later&page_size=14")
+    let curated = await inboxBatch + laterBatch
 
-    // Merge remote in-progress + existing local in-progress (preserving newer local reading progress)
-    var mergedReading: [NewspaperArticleItem] = []
+    var allRemote = curated
+    if allRemote.count < 8 {
+      let fallbackFeed = await fetchReadwisePage(token: token, query: "page_size=24")
+      allRemote.append(contentsOf: fallbackFeed)
+    }
+    if allRemote.isEmpty { return nil }
+
     var seenIds = Set<String>()
-
-    for item in (remoteDocs.filter { $0.isReading } + existing.readingItems) {
+    var mergedReading: [NewspaperArticleItem] = []
+    for item in (existing.readingItems + allRemote.filter { $0.isReading }) {
       if seenIds.insert(item.id).inserted {
         mergedReading.append(item)
       }
@@ -532,11 +680,11 @@ enum NewspaperStorage {
     }
 
     var mergedLatest: [NewspaperArticleItem] = []
-    for item in (remoteDocs + existing.latestItems) {
+    for item in (curated + existing.latestItems + allRemote) {
       if seenIds.insert(item.id).inserted {
         mergedLatest.append(item)
       }
-      if mergedLatest.count >= 10 { break }
+      if mergedLatest.count >= 16 { break }
     }
 
     return NewspaperSnapshot(
@@ -544,77 +692,69 @@ enum NewspaperStorage {
       theme: existing.theme,
       readwiseToken: existing.readwiseToken,
       inProgressCount: max(mergedReading.count, existing.inProgressCount),
-      inboxCount: max(mergedLatest.count, existing.inboxCount),
+      inboxCount: max(curated.count, existing.inboxCount),
       readingItems: mergedReading,
       latestItems: mergedLatest
     )
   }
-
-  private static func cacheDownsampledThumbnail(
-    docId: String,
-    urlString: String,
-    sourceUrl: String?
-  ) async {
-    guard let url = URL(string: urlString) else { return }
-
-    var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 5.0)
-    let lower = urlString.lowercased()
-    if lower.contains("qpic.cn") || lower.contains("qq.com") {
-      req.setValue("https://mp.weixin.qq.com/", forHTTPHeaderField: "Referer")
-    } else if lower.contains("zhimg.com") || lower.contains("zhihu.com") {
-      req.setValue("https://www.zhihu.com/", forHTTPHeaderField: "Referer")
-    } else if lower.contains("hdslb.com") || lower.contains("bilibili.com") {
-      req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
-    } else if let src = sourceUrl, let sURL = URL(string: src), let host = sURL.host, let scheme = sURL.scheme {
-      req.setValue("\(scheme)://\(host)/", forHTTPHeaderField: "Referer")
-    }
-
-    guard let (rawBytes, resp) = try? await URLSession.shared.data(for: req),
-          let http = resp as? HTTPURLResponse,
-          (200..<300).contains(http.statusCode),
-          let imgSrc = CGImageSourceCreateWithData(
-            rawBytes as CFData,
-            [kCGImageSourceShouldCache: false] as CFDictionary
-          ) else {
-      return
-    }
-
-    let thumbOpts: [CFString: Any] = [
-      kCGImageSourceCreateThumbnailFromImageAlways: true,
-      kCGImageSourceShouldCacheImmediately: true,
-      kCGImageSourceCreateThumbnailWithTransform: true,
-      kCGImageSourceThumbnailMaxPixelSize: 600,
-    ]
-    guard let cgImg = CGImageSourceCreateThumbnailAtIndex(imgSrc, 0, thumbOpts as CFDictionary),
-          let jpeg = UIImage(cgImage: cgImg).jpegData(compressionQuality: 0.78) else {
-      return
-    }
-
-    let key = safeThumbKey(for: docId)
-    if let dir = localThumbsDirectory {
-      try? jpeg.write(to: dir.appendingPathComponent(key + ".jpg"), options: .atomic)
-    }
-    writeKeychainData(account: "thumb_" + key, data: jpeg)
-  }
 }
 
-// MARK: - Timeline Entry & Provider
+// MARK: - Timeline Entry & Structured NYT Broadsheet Allocation
+
+struct NewspaperEditionLayout {
+  let lead: NewspaperArticleItem?
+  let leftFeatures: [NewspaperArticleItem]   // 1~2 rich feature stories (56% left column)
+  let rightColumns: [NewspaperArticleItem]   // up to 3 crisp column dispatches (44% right column)
+  let bottomBriefs: [NewspaperArticleItem]   // up to 2 side-by-side footer briefings
+}
 
 struct NewspaperTimelineEntry: TimelineEntry {
   let date: Date
   let snapshot: NewspaperSnapshot
-  let leadImage: UIImage?
   let isPlaceholder: Bool
 
-  var orderedFrontPageStories: (lead: NewspaperArticleItem?, continueReading: [NewspaperArticleItem], latest: [NewspaperArticleItem]) {
-    let reading = snapshot.readingItems
-    let latest = snapshot.latestItems
-    if let firstReading = reading.first {
-      return (lead: firstReading, continueReading: Array(reading.dropFirst()), latest: latest)
-    } else if let firstLatest = latest.first {
-      return (lead: firstLatest, continueReading: [], latest: Array(latest.dropFirst()))
+  /// Distributes stories across the 4 asymmetric NYT front-page zones with zero duplication!
+  var edition: NewspaperEditionLayout {
+    var pool: [NewspaperArticleItem] = []
+    var seen = Set<String>()
+    for item in (snapshot.readingItems + snapshot.latestItems) {
+      if seen.insert(item.id).inserted {
+        pool.append(item)
+      }
     }
-    return (lead: nil, continueReading: [], latest: [])
+    guard let lead = pool.first else {
+      return NewspaperEditionLayout(lead: nil, leftFeatures: [], rightColumns: [], bottomBriefs: [])
+    }
+    let rest = Array(pool.dropFirst())
+    if rest.isEmpty {
+      return NewspaperEditionLayout(lead: lead, leftFeatures: [], rightColumns: [], bottomBriefs: [])
+    }
+    if rest.count == 1 {
+      return NewspaperEditionLayout(lead: lead, leftFeatures: [rest[0]], rightColumns: [], bottomBriefs: [])
+    }
+    if rest.count == 2 {
+      return NewspaperEditionLayout(lead: lead, leftFeatures: [rest[0]], rightColumns: [rest[1]], bottomBriefs: [])
+    }
+    if rest.count == 3 {
+      return NewspaperEditionLayout(lead: lead, leftFeatures: [rest[0]], rightColumns: Array(rest[1...2]), bottomBriefs: [])
+    }
+    if rest.count == 4 {
+      return NewspaperEditionLayout(lead: lead, leftFeatures: Array(rest[0...1]), rightColumns: Array(rest[2...3]), bottomBriefs: [])
+    }
+    // 5+ secondary articles:
+    // If Feature #1 has a rich summary snippet, Left takes 2 (1 rich feature + 1 runner-up), Right takes 3, Bottom takes up to 2!
+    let leftCount = min(2, rest.count)
+    let leftSlice = Array(rest.prefix(leftCount))
+    let afterLeft = Array(rest.dropFirst(leftCount))
+    let rightCount = min(3, afterLeft.count)
+    let rightSlice = Array(afterLeft.prefix(rightCount))
+    let bottomSlice = Array(afterLeft.dropFirst(rightCount).prefix(2))
+    return NewspaperEditionLayout(
+      lead: lead,
+      leftFeatures: leftSlice,
+      rightColumns: rightSlice,
+      bottomBriefs: bottomSlice
+    )
   }
 }
 
@@ -623,7 +763,6 @@ struct NewspaperTimelineProvider: TimelineProvider {
     NewspaperTimelineEntry(
       date: Date(),
       snapshot: .editorialSample,
-      leadImage: nil,
       isPlaceholder: true
     )
   }
@@ -636,22 +775,17 @@ struct NewspaperTimelineProvider: TimelineProvider {
     } else {
       snap = .editorialSample
     }
-    let leadId = snap.readingItems.first?.id ?? snap.latestItems.first?.id
-    let img = leadId.flatMap { NewspaperStorage.loadThumbnailImage(for: $0) }
-    completion(NewspaperTimelineEntry(date: Date(), snapshot: snap, leadImage: img, isPlaceholder: false))
+    completion(NewspaperTimelineEntry(date: Date(), snapshot: snap, isPlaceholder: false))
   }
 
   func getTimeline(in context: Context, completion: @escaping (Timeline<NewspaperTimelineEntry>) -> Void) {
     Task {
       let local = NewspaperStorage.loadLocalSnapshot()
       let refreshed = await NewspaperStorage.refreshFromReadwiseIfNeeded(base: local)
-      let leadId = refreshed.readingItems.first?.id ?? refreshed.latestItems.first?.id
-      let img = leadId.flatMap { NewspaperStorage.loadThumbnailImage(for: $0) }
       let now = Date()
       let entry = NewspaperTimelineEntry(
         date: now,
         snapshot: refreshed,
-        leadImage: img,
         isPlaceholder: false
       )
       let nextUpdate = Calendar.current.date(byAdding: .minute, value: 20, to: now)
@@ -661,21 +795,99 @@ struct NewspaperTimelineProvider: TimelineProvider {
   }
 }
 
-// MARK: - Editorial NYT Typography Components
+// MARK: - Intrinsic-Height Asymmetric Two-Column Broadsheet Layout (Zero GeometryReader Bugs!)
+
+/// Places `[leftColumn, verticalRule, rightColumn]` at an exact ratio (e.g. `56% : 44%`)
+/// while sizing vertically to `max(leftHeight, rightHeight)` and stretching `verticalRule` to match!
+struct AsymmetricBroadsheetColumns: Layout {
+  var leftRatio: CGFloat = 0.56
+  var gutterEachSide: CGFloat = 9.0
+  var ruleWidth: CGFloat = 0.7
+
+  func sizeThatFits(
+    proposal: ProposedViewSize,
+    subviews: Subviews,
+    cache: inout ()
+  ) -> CGSize {
+    let totalW = max(120, proposal.width ?? 320)
+    guard subviews.count >= 3 else {
+      return CGSize(width: totalW, height: 0)
+    }
+    let contentW = max(80, totalW - gutterEachSide * 2 - ruleWidth)
+    let leftW = (contentW * leftRatio).rounded(.down)
+    let rightW = max(40, contentW - leftW)
+
+    let leftSize = subviews[0].sizeThatFits(ProposedViewSize(width: leftW, height: proposal.height))
+    let rightSize = subviews[2].sizeThatFits(ProposedViewSize(width: rightW, height: proposal.height))
+    let maxH = max(leftSize.height, rightSize.height)
+    return CGSize(width: totalW, height: maxH)
+  }
+
+  func placeSubviews(
+    in bounds: CGRect,
+    proposal: ProposedViewSize,
+    subviews: Subviews,
+    cache: inout ()
+  ) {
+    guard subviews.count >= 3 else { return }
+    let contentW = max(80, bounds.width - gutterEachSide * 2 - ruleWidth)
+    let leftW = (contentW * leftRatio).rounded(.down)
+    let rightW = max(40, contentW - leftW)
+    let h = bounds.height
+
+    subviews[0].place(
+      at: CGPoint(x: bounds.minX, y: bounds.minY),
+      anchor: .topLeading,
+      proposal: ProposedViewSize(width: leftW, height: h)
+    )
+    let ruleX = bounds.minX + leftW + gutterEachSide
+    subviews[1].place(
+      at: CGPoint(x: ruleX, y: bounds.minY),
+      anchor: .topLeading,
+      proposal: ProposedViewSize(width: ruleWidth, height: h)
+    )
+    let rightX = ruleX + ruleWidth + gutterEachSide
+    subviews[2].place(
+      at: CGPoint(x: rightX, y: bounds.minY),
+      anchor: .topLeading,
+      proposal: ProposedViewSize(width: rightW, height: h)
+    )
+  }
+}
+
+// MARK: - Editorial NYT Book Review Typography & Engraving Components
 
 struct NewspaperDoubleRule: View {
   let palette: NewspaperPalette
   var thickFirst: Bool = true
 
   var body: some View {
-    VStack(spacing: 1.8) {
+    VStack(spacing: 1.6) {
       Rectangle()
         .fill(palette.ruleStrong)
-        .frame(height: thickFirst ? 1.8 : 0.6)
+        .frame(height: thickFirst ? 1.7 : 0.6)
       Rectangle()
         .fill(palette.ruleStrong)
-        .frame(height: thickFirst ? 0.6 : 1.8)
+        .frame(height: thickFirst ? 0.6 : 1.7)
     }
+  }
+}
+
+/// Pure `Canvas` reading progress bar (zero `GeometryReader` inside `Link`, 100% reliable hit-testing!).
+struct EditorialProgressStrip: View {
+  let progress: Double
+  let palette: NewspaperPalette
+
+  var body: some View {
+    Canvas { context, size in
+      let fullRect = CGRect(origin: .zero, size: size)
+      context.fill(Path(fullRect), with: .color(palette.ruleSubtle))
+      let clamped = min(max(progress, 0.0), 1.0)
+      let fillW = max(4.0, size.width * clamped)
+      let fillRect = CGRect(x: 0, y: 0, width: fillW, height: size.height)
+      context.fill(Path(fillRect), with: .color(palette.accentInk))
+    }
+    .frame(height: 2.4)
   }
 }
 
@@ -694,20 +906,20 @@ struct NewspaperMastheadView: View {
 
   var body: some View {
     Link(destination: URL(string: "readerq://home")!) {
-      VStack(spacing: compact ? 3 : 4) {
+      VStack(spacing: compact ? 2.5 : 3.5) {
         NewspaperDoubleRule(palette: palette, thickFirst: true)
 
         HStack(alignment: .firstTextBaseline, spacing: 6) {
           Text("读客日报")
-            .font(.system(size: compact ? 20 : 25, weight: .black, design: .serif))
+            .font(.system(size: compact ? 19.5 : 24, weight: .black, design: .serif))
             .tracking(compact ? 1.2 : 2.0)
             .foregroundStyle(palette.primaryInk)
           Text("· READERQ")
-            .font(.system(size: compact ? 9.5 : 10.5, weight: .bold, design: .serif))
+            .font(.system(size: compact ? 9.0 : 10.0, weight: .bold, design: .serif))
             .tracking(1.4)
             .foregroundStyle(palette.mutedInk)
         }
-        .padding(.vertical, compact ? 1 : 2)
+        .padding(.vertical, compact ? 0.5 : 1.5)
 
         Rectangle()
           .fill(palette.ruleSubtle)
@@ -715,11 +927,11 @@ struct NewspaperMastheadView: View {
 
         HStack {
           Text(datelineString)
-            .font(.system(size: compact ? 9.5 : 10.5, weight: .medium, design: .serif))
+            .font(.system(size: compact ? 9.0 : 10.0, weight: .medium, design: .serif))
             .foregroundStyle(palette.secondaryInk)
           Spacer(minLength: 6)
           Text("在读 \(snapshot.inProgressCount) · 待读 \(snapshot.inboxCount)")
-            .font(.system(size: compact ? 9.5 : 10.5, weight: .semibold, design: .serif))
+            .font(.system(size: compact ? 9.0 : 10.0, weight: .semibold, design: .serif))
             .foregroundStyle(palette.accentInk)
         }
 
@@ -727,129 +939,115 @@ struct NewspaperMastheadView: View {
           .fill(palette.ruleStrong)
           .frame(height: 0.9)
       }
+      .frame(maxWidth: .infinity)
+      .contentShape(Rectangle())
     }
   }
 }
 
-struct EditorialProgressStrip: View {
-  let progress: Double
-  let palette: NewspaperPalette
-
-  var body: some View {
-    GeometryReader { geo in
-      ZStack(alignment: .leading) {
-        Rectangle()
-          .fill(palette.ruleSubtle)
-        Rectangle()
-          .fill(palette.accentInk)
-          .frame(width: max(4, geo.size.width * min(max(progress, 0.0), 1.0)))
-      }
-    }
-    .frame(height: 2.6)
-  }
-}
-
-struct LeadStoryBlockView: View {
+/// Framed World Masterpiece Banner Plate + NYT Pull-Quote (`纯粹《纽约时报书评》名画画框 + 导读引语风`)
+struct LeadMasterpieceStoryView: View {
   let item: NewspaperArticleItem
-  let coverImage: UIImage?
   let palette: NewspaperPalette
-  let imageHeight: CGFloat
+  let plateHeight: CGFloat
   let titleSize: CGFloat
   let maxTitleLines: Int
-  let showSummaryIfNoPhoto: Bool
+  let showPullQuote: Bool
 
   var body: some View {
+    let plate = MasterpiecePlate.select(for: item)
+    let pullQuoteText = item.cleanSummarySnippet ?? plate.epigraph
+
     Link(destination: item.deepLinkURL) {
-      VStack(alignment: .leading, spacing: 5) {
-        HStack(spacing: 5) {
-          Text(item.isReading ? "● 正在阅读 · 已读 \(item.progressPercent)%" : "◆ 头版头条 · 最新收录")
-            .font(.system(size: 10, weight: .bold, design: .serif))
-            .tracking(0.5)
+      VStack(alignment: .leading, spacing: 4.5) {
+        // 1. Kicker & Museum Credit Line
+        HStack(spacing: 4) {
+          Text(item.isReading ? "● 正在阅读 · 已读 \(item.progressPercent)%" : "◆ 头版头条 · 馆藏深读")
+            .font(.system(size: 9.5, weight: .bold, design: .serif))
+            .tracking(0.4)
             .foregroundStyle(palette.accentInk)
           Spacer(minLength: 4)
           if let hls = item.highlightsCount, hls > 0 {
             Text("\(hls) 处划线")
-              .font(.system(size: 9.5, weight: .medium, design: .serif))
+              .font(.system(size: 9.0, weight: .medium, design: .serif))
+              .foregroundStyle(palette.mutedInk)
+          } else {
+            Text(plate.credit)
+              .font(.system(size: 8.5, weight: .regular, design: .serif))
+              .lineLimit(1)
               .foregroundStyle(palette.mutedInk)
           }
         }
 
+        // 2. Banner Serif Headline
         Text(item.title)
           .font(.system(size: titleSize, weight: .bold, design: .serif))
-          .lineSpacing(2.0)
+          .lineSpacing(1.6)
           .lineLimit(maxTitleLines)
           .multilineTextAlignment(.leading)
           .foregroundStyle(palette.primaryInk)
           .fixedSize(horizontal: false, vertical: true)
 
-        if let uiImg = coverImage {
-          Image(uiImage: uiImg)
+        // 3. Double-Mat Framed World Masterpiece Engraving Plate (Zero Ugly Web Thumbnails!)
+        ZStack(alignment: .bottomTrailing) {
+          Image(plate.assetName)
             .resizable()
             .aspectRatio(contentMode: .fill)
             .frame(maxWidth: .infinity)
-            .frame(height: imageHeight)
+            .frame(height: plateHeight)
             .clipped()
             .overlay(
-              Rectangle()
-                .stroke(palette.ruleSubtle, lineWidth: 0.7)
+              LinearGradient(
+                colors: [
+                  Color.black.opacity(palette.isDark ? 0.14 : 0.03),
+                  Color.black.opacity(palette.isDark ? 0.34 : 0.16),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+              )
             )
-            .padding(.top, 1)
-        } else if showSummaryIfNoPhoto, let snippet = item.cleanSummarySnippet {
-          Text(snippet)
-            .font(.system(size: 11.5, weight: .regular, design: .serif))
-            .lineSpacing(2.0)
-            .lineLimit(2)
-            .foregroundStyle(palette.secondaryInk)
-            .padding(.top, 1)
+            .overlay(
+              Rectangle()
+                .stroke(palette.ruleStrong.opacity(0.45), lineWidth: 0.6)
+            )
         }
+        .padding(2.5)
+        .background(palette.paperBg)
+        .overlay(
+          Rectangle()
+            .stroke(palette.ruleStrong.opacity(0.65), lineWidth: 0.8)
+        )
 
-        HStack(spacing: 6) {
-          Text(item.editorialByline)
-            .font(.system(size: 10, weight: .regular, design: .serif))
-            .lineLimit(1)
-            .foregroundStyle(palette.mutedInk)
-          Spacer(minLength: 4)
-          Text("点按直达阅读 ›")
-            .font(.system(size: 9.5, weight: .semibold, design: .serif))
-            .foregroundStyle(palette.secondaryInk)
-        }
-
-        if item.isReading {
-          EditorialProgressStrip(progress: item.clampedProgress, palette: palette)
-            .padding(.top, 1)
-        }
-      }
-    }
-  }
-}
-
-struct DispatchHeadlineRow: View {
-  let item: NewspaperArticleItem
-  let palette: NewspaperPalette
-  var titleSize: CGFloat = 13.0
-  var lineLimit: Int = 2
-
-  var body: some View {
-    Link(destination: item.deepLinkURL) {
-      VStack(alignment: .leading, spacing: 3) {
-        Text(item.title)
-          .font(.system(size: titleSize, weight: .bold, design: .serif))
-          .lineSpacing(1.5)
-          .lineLimit(lineLimit)
-          .multilineTextAlignment(.leading)
-          .foregroundStyle(palette.primaryInk)
-
-        HStack(spacing: 6) {
-          if item.isReading {
-            Text("在读 \(item.progressPercent)%")
-              .font(.system(size: 9.5, weight: .bold, design: .serif))
-              .foregroundStyle(palette.accentInk)
+        // 4. NYT Book Review Pull-Quote / 导读引语框
+        if showPullQuote {
+          HStack(alignment: .top, spacing: 6) {
+            Rectangle()
+              .fill(palette.accentInk)
+              .frame(width: 2.0)
+            Text("「\(pullQuoteText)」")
+              .font(.system(size: 10.5, weight: .regular, design: .serif))
+              .italic()
+              .lineSpacing(1.4)
+              .lineLimit(2)
+              .multilineTextAlignment(.leading)
+              .foregroundStyle(palette.secondaryInk)
           }
+          .padding(.vertical, 3)
+          .padding(.horizontal, 5)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(palette.quoteTintBg)
+        }
+
+        // 5. Byline & Direct Open Prompt
+        HStack(spacing: 6) {
           Text(item.editorialByline)
             .font(.system(size: 9.5, weight: .regular, design: .serif))
             .lineLimit(1)
             .foregroundStyle(palette.mutedInk)
-          Spacer(minLength: 0)
+          Spacer(minLength: 4)
+          Text("直达正文 ›")
+            .font(.system(size: 9.5, weight: .semibold, design: .serif))
+            .foregroundStyle(palette.accentInk)
         }
 
         if item.isReading {
@@ -857,11 +1055,95 @@ struct DispatchHeadlineRow: View {
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
+      .contentShape(Rectangle())
     }
   }
 }
 
-// MARK: - Responsive NYT Broadsheet Layouts across All 3 Large Families
+/// Left Primary Column Feature Story (56% width: larger headline + optional 2-line deck + progress)
+struct LeftFeatureStoryBlock: View {
+  let item: NewspaperArticleItem
+  let palette: NewspaperPalette
+  var titleSize: CGFloat = 13.0
+  var titleLines: Int = 3
+  var showDeck: Bool = true
+
+  var body: some View {
+    Link(destination: item.deepLinkURL) {
+      VStack(alignment: .leading, spacing: 3) {
+        if item.isReading {
+          Text("● 续读 \(item.progressPercent)%")
+            .font(.system(size: 9.0, weight: .bold, design: .serif))
+            .foregroundStyle(palette.accentInk)
+        }
+
+        Text(item.title)
+          .font(.system(size: titleSize, weight: .bold, design: .serif))
+          .lineSpacing(1.4)
+          .lineLimit(titleLines)
+          .multilineTextAlignment(.leading)
+          .foregroundStyle(palette.primaryInk)
+
+        if showDeck, let deck = item.cleanSummarySnippet {
+          Text(deck)
+            .font(.system(size: 10.2, weight: .regular, design: .serif))
+            .lineSpacing(1.3)
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
+            .foregroundStyle(palette.secondaryInk)
+        }
+
+        Text(item.compactByline)
+          .font(.system(size: 9.0, weight: .regular, design: .serif))
+          .lineLimit(1)
+          .foregroundStyle(palette.mutedInk)
+
+        if item.isReading {
+          EditorialProgressStrip(progress: item.clampedProgress, palette: palette)
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .contentShape(Rectangle())
+    }
+  }
+}
+
+/// Right Secondary Column Compact Story (44% width: crisp 2-line headline + compact source tag)
+struct RightColumnDispatchCell: View {
+  let item: NewspaperArticleItem
+  let palette: NewspaperPalette
+  var titleSize: CGFloat = 11.6
+  var lineLimit: Int = 2
+
+  var body: some View {
+    Link(destination: item.deepLinkURL) {
+      VStack(alignment: .leading, spacing: 2.5) {
+        Text(item.title)
+          .font(.system(size: titleSize, weight: .bold, design: .serif))
+          .lineSpacing(1.25)
+          .lineLimit(lineLimit)
+          .multilineTextAlignment(.leading)
+          .foregroundStyle(palette.primaryInk)
+
+        HStack(spacing: 4) {
+          if item.isReading {
+            Text("在读 \(item.progressPercent)% ·")
+              .font(.system(size: 8.8, weight: .bold, design: .serif))
+              .foregroundStyle(palette.accentInk)
+          }
+          Text(item.compactByline)
+            .font(.system(size: 8.8, weight: .regular, design: .serif))
+            .lineLimit(1)
+            .foregroundStyle(palette.mutedInk)
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .contentShape(Rectangle())
+    }
+  }
+}
+
+// MARK: - Responsive NYT Broadsheet Editions across All 3 Large Widget Families
 
 struct ReaderQNewspaperWidgetEntryView: View {
   @Environment(\.widgetFamily) private var family
@@ -872,6 +1154,7 @@ struct ReaderQNewspaperWidgetEntryView: View {
   }
 
   var body: some View {
+    let fallbackURL = entry.edition.lead?.deepLinkURL ?? URL(string: "readerq://home")!
     Group {
       #if compiler(>=6.4)
       if #available(iOS 27.0, *), family == .systemExtraLargePortrait {
@@ -889,19 +1172,21 @@ struct ReaderQNewspaperWidgetEntryView: View {
       }
       #endif
     }
+    .widgetURL(fallbackURL)
     .containerBackground(for: .widget) {
       palette.paperBg
     }
   }
 
-  // 1. iOS 27 `systemExtraLargePortrait` (4×6 Full-Screen iPhone / iPhone duo Cover Broadsheet)
+  // 1. iOS 27 `systemExtraLargePortrait` (4×6 Full-Screen Asymmetric NYT Front Page):
+  //    - Upper: Full-width Masthead + Lead Headline + Framed World Masterpiece Plate + Pull-Quote
+  //    - Middle: 56% : 44% Ink-Divided Two Columns (Left Featured w/ Deck, Right 3 Column Dispatches)
+  //    - Bottom: Double-Rule Two-Column Side-by-Side Briefings
   private var fullScreenPortraitBroadsheet: some View {
-    let parts = entry.orderedFrontPageStories
-    let secondaryReading = Array(parts.continueReading.prefix(2))
-    let dispatchesLimit = secondaryReading.isEmpty ? 5 : 3
-    let dispatches = Array(parts.latest.prefix(dispatchesLimit))
+    let ed = entry.edition
+    let hasBottom = !ed.bottomBriefs.isEmpty
 
-    return VStack(alignment: .leading, spacing: 8) {
+    return VStack(alignment: .leading, spacing: 6.5) {
       NewspaperMastheadView(
         date: entry.date,
         snapshot: entry.snapshot,
@@ -909,103 +1194,127 @@ struct ReaderQNewspaperWidgetEntryView: View {
         compact: false
       )
 
-      if let lead = parts.lead {
-        LeadStoryBlockView(
+      if let lead = ed.lead {
+        LeadMasterpieceStoryView(
           item: lead,
-          coverImage: entry.leadImage,
           palette: palette,
-          imageHeight: 116,
-          titleSize: 17.5,
-          maxTitleLines: 3,
-          showSummaryIfNoPhoto: true
+          plateHeight: hasBottom ? 76 : 88,
+          titleSize: 16.8,
+          maxTitleLines: 2,
+          showPullQuote: true
         )
       } else {
         emptyFrontPagePrompt
       }
 
-      if !secondaryReading.isEmpty {
+      if !ed.leftFeatures.isEmpty && !ed.rightColumns.isEmpty {
         NewspaperDoubleRule(palette: palette, thickFirst: false)
 
-        Text("续读专栏 · CONTINUE READING")
-          .font(.system(size: 9.5, weight: .bold, design: .serif))
-          .tracking(0.8)
-          .foregroundStyle(palette.accentInk)
+        AsymmetricBroadsheetColumns(leftRatio: 0.56, gutterEachSide: 8.5, ruleWidth: 0.7) {
+          // Left 56% Column: 1~2 Rich Feature Stories
+          VStack(alignment: .leading, spacing: 6) {
+            Text("深度与续读 · FEATURED")
+              .font(.system(size: 8.8, weight: .bold, design: .serif))
+              .tracking(0.6)
+              .foregroundStyle(palette.accentInk)
 
-        if secondaryReading.count == 2 {
-          HStack(alignment: .top, spacing: 10) {
-            DispatchHeadlineRow(
-              item: secondaryReading[0],
-              palette: palette,
-              titleSize: 12.5,
-              lineLimit: 3
-            )
-            Rectangle()
-              .fill(palette.ruleSubtle)
-              .frame(width: 0.7)
-            DispatchHeadlineRow(
-              item: secondaryReading[1],
-              palette: palette,
-              titleSize: 12.5,
-              lineLimit: 3
-            )
+            ForEach(Array(ed.leftFeatures.enumerated()), id: \.element.id) { idx, item in
+              if idx > 0 {
+                Rectangle()
+                  .fill(palette.ruleSubtle)
+                  .frame(height: 0.6)
+              }
+              LeftFeatureStoryBlock(
+                item: item,
+                palette: palette,
+                titleSize: idx == 0 ? 12.8 : 12.0,
+                titleLines: idx == 0 ? 3 : 2,
+                showDeck: idx == 0 && ed.leftFeatures.count <= 2
+              )
+            }
           }
-          .fixedSize(horizontal: false, vertical: true)
-        } else if let single = secondaryReading.first {
-          DispatchHeadlineRow(
-            item: single,
+
+          // Continuous Vertical Ink Column Divider
+          Rectangle()
+            .fill(palette.ruleStrong.opacity(0.42))
+
+          // Right 44% Column: Up to 3 Crisp Column Dispatches
+          VStack(alignment: .leading, spacing: 5.5) {
+            Text("新知专栏 · COLUMNS")
+              .font(.system(size: 8.8, weight: .bold, design: .serif))
+              .tracking(0.6)
+              .foregroundStyle(palette.secondaryInk)
+
+            ForEach(Array(ed.rightColumns.enumerated()), id: \.element.id) { idx, item in
+              if idx > 0 {
+                Rectangle()
+                  .fill(palette.ruleSubtle)
+                  .frame(height: 0.55)
+              }
+              RightColumnDispatchCell(
+                item: item,
+                palette: palette,
+                titleSize: 11.4,
+                lineLimit: 2
+              )
+            }
+          }
+        }
+      } else if !ed.leftFeatures.isEmpty {
+        NewspaperDoubleRule(palette: palette, thickFirst: false)
+        LeftFeatureStoryBlock(
+          item: ed.leftFeatures[0],
+          palette: palette,
+          titleSize: 13.5,
+          titleLines: 2,
+          showDeck: true
+        )
+      }
+
+      // Bottom Double-Rule Side-by-Side Briefing Strip
+      if ed.bottomBriefs.count == 2 {
+        NewspaperDoubleRule(palette: palette, thickFirst: true)
+
+        AsymmetricBroadsheetColumns(leftRatio: 0.50, gutterEachSide: 8.5, ruleWidth: 0.65) {
+          RightColumnDispatchCell(
+            item: ed.bottomBriefs[0],
             palette: palette,
-            titleSize: 13.0,
+            titleSize: 11.0,
+            lineLimit: 2
+          )
+          Rectangle()
+            .fill(palette.ruleSubtle)
+          RightColumnDispatchCell(
+            item: ed.bottomBriefs[1],
+            palette: palette,
+            titleSize: 11.0,
             lineLimit: 2
           )
         }
-      }
-
-      if !dispatches.isEmpty {
+      } else if let singleBrief = ed.bottomBriefs.first {
         Rectangle()
           .fill(palette.ruleStrong)
-          .frame(height: 0.8)
-
-        Text("最新收录 · LATEST DISPATCHES")
-          .font(.system(size: 9.5, weight: .bold, design: .serif))
-          .tracking(0.8)
-          .foregroundStyle(palette.secondaryInk)
-
-        VStack(alignment: .leading, spacing: 7) {
-          ForEach(Array(dispatches.enumerated()), id: \.element.id) { idx, item in
-            if idx > 0 {
-              Rectangle()
-                .fill(palette.ruleSubtle)
-                .frame(height: 0.6)
-            }
-            DispatchHeadlineRow(
-              item: item,
-              palette: palette,
-              titleSize: 13.0,
-              lineLimit: 2
-            )
-          }
-        }
+          .frame(height: 0.7)
+        RightColumnDispatchCell(
+          item: singleBrief,
+          palette: palette,
+          titleSize: 11.4,
+          lineLimit: 2
+        )
       }
 
       Spacer(minLength: 0)
     }
     .padding(.horizontal, 2)
-    .padding(.vertical, 2)
+    .padding(.vertical, 1)
   }
 
   // 2. `systemExtraLarge` (6×4 Unfolded `iPhone duo` Inner Screen / iPad Broadsheet Spread)
   private var wideUnfoldedTwoColumnBroadsheet: some View {
-    let parts = entry.orderedFrontPageStories
-    let leftRunnerUp = parts.continueReading.first ?? parts.latest.first
-    let rightColumnItems: [NewspaperArticleItem] = {
-      var pool = Array(parts.continueReading.dropFirst()) + parts.latest
-      if let used = leftRunnerUp {
-        pool.removeAll { $0.id == used.id }
-      }
-      return Array(pool.prefix(4))
-    }()
+    let ed = entry.edition
+    let rightPool = Array((ed.leftFeatures.dropFirst() + ed.rightColumns + ed.bottomBriefs).prefix(4))
 
-    return VStack(alignment: .leading, spacing: 7) {
+    return VStack(alignment: .leading, spacing: 6.5) {
       NewspaperMastheadView(
         date: entry.date,
         snapshot: entry.snapshot,
@@ -1013,81 +1322,71 @@ struct ReaderQNewspaperWidgetEntryView: View {
         compact: true
       )
 
-      if let lead = parts.lead {
-        GeometryReader { geo in
-          let leftW = geo.size.width * 0.52
-          HStack(alignment: .top, spacing: 12) {
-            // Left Primary Broadsheet Column
-            VStack(alignment: .leading, spacing: 7) {
-              LeadStoryBlockView(
-                item: lead,
-                coverImage: entry.leadImage,
+      if let lead = ed.lead {
+        AsymmetricBroadsheetColumns(leftRatio: 0.55, gutterEachSide: 10, ruleWidth: 0.75) {
+          VStack(alignment: .leading, spacing: 6) {
+            LeadMasterpieceStoryView(
+              item: lead,
+              palette: palette,
+              plateHeight: ed.leftFeatures.isEmpty ? 96 : 68,
+              titleSize: 15.8,
+              maxTitleLines: 2,
+              showPullQuote: true
+            )
+            if let second = ed.leftFeatures.first {
+              Rectangle()
+                .fill(palette.ruleSubtle)
+                .frame(height: 0.6)
+              RightColumnDispatchCell(
+                item: second,
                 palette: palette,
-                imageHeight: leftRunnerUp == nil ? 124 : 88,
-                titleSize: 16.5,
-                maxTitleLines: 2,
-                showSummaryIfNoPhoto: true
+                titleSize: 12.0,
+                lineLimit: 2
               )
+            }
+          }
 
-              if let second = leftRunnerUp {
+          Rectangle()
+            .fill(palette.ruleStrong.opacity(0.45))
+
+          VStack(alignment: .leading, spacing: 5.5) {
+            Text("专栏与快讯 · DISPATCHES")
+              .font(.system(size: 9.0, weight: .bold, design: .serif))
+              .tracking(0.7)
+              .foregroundStyle(palette.accentInk)
+
+            ForEach(Array(rightPool.enumerated()), id: \.element.id) { idx, item in
+              if idx > 0 {
                 Rectangle()
                   .fill(palette.ruleSubtle)
-                  .frame(height: 0.6)
-                DispatchHeadlineRow(
-                  item: second,
-                  palette: palette,
-                  titleSize: 12.5,
-                  lineLimit: 2
-                )
+                  .frame(height: 0.55)
               }
-              Spacer(minLength: 0)
+              LeftFeatureStoryBlock(
+                item: item,
+                palette: palette,
+                titleSize: 12.0,
+                titleLines: 2,
+                showDeck: idx == 0
+              )
             }
-            .frame(width: leftW, alignment: .topLeading)
-
-            Rectangle()
-              .fill(palette.ruleStrong.opacity(0.45))
-              .frame(width: 0.7)
-
-            // Right Dispatch Column
-            VStack(alignment: .leading, spacing: 6) {
-              Text("最新要闻 · LATEST INBOX")
-                .font(.system(size: 9.5, weight: .bold, design: .serif))
-                .tracking(0.8)
-                .foregroundStyle(palette.accentInk)
-
-              ForEach(Array(rightColumnItems.enumerated()), id: \.element.id) { idx, item in
-                if idx > 0 {
-                  Rectangle()
-                    .fill(palette.ruleSubtle)
-                    .frame(height: 0.6)
-                }
-                DispatchHeadlineRow(
-                  item: item,
-                  palette: palette,
-                  titleSize: 12.5,
-                  lineLimit: 2
-                )
-              }
-              Spacer(minLength: 0)
-            }
-            .frame(maxWidth: .infinity, alignment: .topLeading)
           }
         }
       } else {
         emptyFrontPagePrompt
-        Spacer(minLength: 0)
       }
+
+      Spacer(minLength: 0)
     }
     .padding(.horizontal, 2)
     .padding(.vertical, 1)
   }
 
-  // 3. `systemLarge` (4×4 Standard Large Newspaper Edition)
+  // 3. `systemLarge` (4×4 Standard iPhone Newspaper Edition: Framed Plate Lead + Asymmetric 54%:46% Columns!)
   private var compactLargeBroadsheet: some View {
-    let parts = entry.orderedFrontPageStories
-    let secondaryPool = Array((parts.continueReading + parts.latest).prefix(3))
+    let ed = entry.edition
+    let secondaryAll = ed.leftFeatures + ed.rightColumns + ed.bottomBriefs
 
-    return VStack(alignment: .leading, spacing: 6) {
+    return VStack(alignment: .leading, spacing: 5.5) {
       NewspaperMastheadView(
         date: entry.date,
         snapshot: entry.snapshot,
@@ -1095,62 +1394,96 @@ struct ReaderQNewspaperWidgetEntryView: View {
         compact: true
       )
 
-      if let lead = parts.lead {
+      if let lead = ed.lead {
+        let plate = MasterpiecePlate.select(for: lead)
         Link(destination: lead.deepLinkURL) {
-          VStack(alignment: .leading, spacing: 4) {
-            Text(lead.isReading ? "● 正在阅读 · 已读 \(lead.progressPercent)%" : "◆ 头版头条 · 最新收录")
-              .font(.system(size: 9.5, weight: .bold, design: .serif))
-              .foregroundStyle(palette.accentInk)
+          VStack(alignment: .leading, spacing: 3.5) {
+            HStack {
+              Text(lead.isReading ? "● 正在阅读 · \(lead.progressPercent)%" : "◆ 头版头条")
+                .font(.system(size: 9.0, weight: .bold, design: .serif))
+                .foregroundStyle(palette.accentInk)
+              Spacer(minLength: 4)
+              Text(plate.credit)
+                .font(.system(size: 8.0, weight: .regular, design: .serif))
+                .lineLimit(1)
+                .foregroundStyle(palette.mutedInk)
+            }
 
             HStack(alignment: .top, spacing: 8) {
               VStack(alignment: .leading, spacing: 3) {
                 Text(lead.title)
-                  .font(.system(size: 14.5, weight: .bold, design: .serif))
-                  .lineSpacing(1.5)
+                  .font(.system(size: 13.8, weight: .bold, design: .serif))
+                  .lineSpacing(1.25)
                   .lineLimit(3)
                   .multilineTextAlignment(.leading)
                   .foregroundStyle(palette.primaryInk)
-                Text(lead.editorialByline)
-                  .font(.system(size: 9.5, weight: .regular, design: .serif))
+                Text(lead.compactByline)
+                  .font(.system(size: 8.8, weight: .regular, design: .serif))
                   .lineLimit(1)
                   .foregroundStyle(palette.mutedInk)
               }
               .frame(maxWidth: .infinity, alignment: .leading)
 
-              if let uiImg = entry.leadImage {
-                Image(uiImage: uiImg)
-                  .resizable()
-                  .aspectRatio(contentMode: .fill)
-                  .frame(width: 82, height: 60)
-                  .clipped()
-                  .overlay(Rectangle().stroke(palette.ruleSubtle, lineWidth: 0.6))
-              }
+              Image(plate.assetName)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+                .frame(width: 92, height: 58)
+                .clipped()
+                .padding(2)
+                .background(palette.paperBg)
+                .overlay(Rectangle().stroke(palette.ruleStrong.opacity(0.6), lineWidth: 0.7))
             }
 
             if lead.isReading {
               EditorialProgressStrip(progress: lead.clampedProgress, palette: palette)
             }
           }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .contentShape(Rectangle())
         }
 
-        Rectangle()
-          .fill(palette.ruleStrong)
-          .frame(height: 0.7)
+        if secondaryAll.count >= 2 {
+          NewspaperDoubleRule(palette: palette, thickFirst: false)
 
-        VStack(alignment: .leading, spacing: 5) {
-          ForEach(Array(secondaryPool.enumerated()), id: \.element.id) { idx, item in
-            if idx > 0 {
-              Rectangle()
-                .fill(palette.ruleSubtle)
-                .frame(height: 0.5)
-            }
-            DispatchHeadlineRow(
-              item: item,
+          AsymmetricBroadsheetColumns(leftRatio: 0.54, gutterEachSide: 7.5, ruleWidth: 0.65) {
+            LeftFeatureStoryBlock(
+              item: secondaryAll[0],
               palette: palette,
-              titleSize: 12.0,
-              lineLimit: 1
+              titleSize: 11.8,
+              titleLines: 3,
+              showDeck: secondaryAll.count == 2
             )
+
+            Rectangle()
+              .fill(palette.ruleStrong.opacity(0.4))
+
+            VStack(alignment: .leading, spacing: 4.5) {
+              ForEach(Array(secondaryAll.dropFirst().prefix(2).enumerated()), id: \.element.id) { idx, item in
+                if idx > 0 {
+                  Rectangle()
+                    .fill(palette.ruleSubtle)
+                    .frame(height: 0.5)
+                }
+                RightColumnDispatchCell(
+                  item: item,
+                  palette: palette,
+                  titleSize: 11.0,
+                  lineLimit: 2
+                )
+              }
+            }
           }
+        } else if let onlySecond = secondaryAll.first {
+          Rectangle()
+            .fill(palette.ruleStrong)
+            .frame(height: 0.7)
+          LeftFeatureStoryBlock(
+            item: onlySecond,
+            palette: palette,
+            titleSize: 12.0,
+            titleLines: 2,
+            showDeck: true
+          )
         }
       } else {
         emptyFrontPagePrompt
@@ -1167,12 +1500,14 @@ struct ReaderQNewspaperWidgetEntryView: View {
         Text("欢迎订阅《读客日报 · ReaderQ》")
           .font(.system(size: 16, weight: .bold, design: .serif))
           .foregroundStyle(palette.primaryInk)
-        Text("轻点打开 ReaderQ 同步您的 Readwise 馆藏，正在阅读与最新收录的文章将自动排印于此头版。")
+        Text("轻点打开 ReaderQ 同步您的 Readwise 馆藏，正在阅读与精选收录的文章将自动排印于此头版。")
           .font(.system(size: 12, weight: .regular, design: .serif))
           .lineSpacing(2)
           .foregroundStyle(palette.secondaryInk)
       }
       .padding(.vertical, 12)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .contentShape(Rectangle())
     }
   }
 }
@@ -1197,7 +1532,7 @@ struct ReaderQNewspaperWidget: Widget {
       ReaderQNewspaperWidgetEntryView(entry: entry)
     }
     .configurationDisplayName("读客日报 · ReaderQ")
-    .description("《纽约时报》头版排版风格，汇聚正在阅读与最新收录文章，轻点标题即刻直达正文续读。")
+    .description("《纽约时报书评》名画版画框与不对称多栏排版，汇聚正在阅读与精选文章，轻点即刻直达正文。")
     .supportedFamilies(Self.supportedNewspaperFamilies)
   }
 }

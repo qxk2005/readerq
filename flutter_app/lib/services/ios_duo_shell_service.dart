@@ -91,8 +91,25 @@ class IosDuoShellService {
   bool _initialized = false;
   bool _lastMinimized = false;
   String _lastSyncedSignature = '';
+  int _lastHandledDeepLinkSeq = 0;
 
   bool get isSupportedPlatform => !kIsWeb && Platform.isIOS;
+
+  void _dispatchIncomingCommandMap(Map<String, dynamic> map) {
+    final action = (map['action'] ?? '').toString();
+    if (action.isEmpty) return;
+    final seq = (map['seq'] as num?)?.toInt();
+    if (seq != null && seq > 0) {
+      unawaited(
+        _channel.invokeMethod<void>('ackDeepLink', {'seq': seq}).catchError((_) {}),
+      );
+      if (seq <= _lastHandledDeepLinkSeq) {
+        return;
+      }
+      _lastHandledDeepLinkSeq = seq;
+    }
+    _commandController.add(DuoNativeCommand(action, map));
+  }
 
   Future<void> initialize() async {
     if (_initialized || !isSupportedPlatform) return;
@@ -122,10 +139,7 @@ class IosDuoShellService {
       case 'onNativeCommand':
         if (call.arguments is Map) {
           final map = Map<String, dynamic>.from(call.arguments as Map);
-          final action = (map['action'] ?? '').toString();
-          if (action.isNotEmpty) {
-            _commandController.add(DuoNativeCommand(action, map));
-          }
+          _dispatchIncomingCommandMap(map);
         }
         return null;
       default:
@@ -211,10 +225,7 @@ class IosDuoShellService {
           .invokeMapMethod<dynamic, dynamic>('consumePendingDeepLink');
       if (raw != null) {
         final map = Map<String, dynamic>.from(raw);
-        final action = (map['action'] ?? '').toString();
-        if (action.isNotEmpty) {
-          _commandController.add(DuoNativeCommand(action, map));
-        }
+        _dispatchIncomingCommandMap(map);
       }
     } catch (_) {}
   }

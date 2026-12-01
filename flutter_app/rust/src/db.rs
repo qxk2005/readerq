@@ -2179,21 +2179,80 @@ pub fn get_widget_briefing(conn: &Connection) -> Result<serde_json::Value> {
         .filter_map(|r| r.ok())
         .collect();
 
-    let seen_ids: HashSet<String> = reading_docs.iter().map(|d| d.id.clone()).collect();
+    let mut seen_ids: HashSet<String> = reading_docs.iter().map(|d| d.id.clone()).collect();
 
+    fn source_bucket_key(d: &DocumentMeta) -> String {
+        if let Some(ref s) = d.site_name {
+            let trimmed = s.trim().to_lowercase();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+        if let Some(ref u) = d.source_url.as_ref().or(d.url.as_ref()) {
+            if let Ok(parsed) = url::Url::parse(u) {
+                if let Some(host) = parsed.host_str() {
+                    return host.trim_start_matches("www.").to_lowercase();
+                }
+            }
+        }
+        if let Some(ref a) = d.author {
+            let trimmed = a.trim().to_lowercase();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+        format!("doc_{}", d.id)
+    }
+
+    let mut source_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for rd in &reading_docs {
+        *source_counts.entry(source_bucket_key(rd)).or_insert(0) += 1;
+    }
+
+    // Prioritize curated Inbox / Later / Shortlist ahead of noisy RSS `feed`,
+    // and enforce a per-source cap (max 2 per site/domain on first pass) so one RSS source never floods the front page!
     let mut latest_stmt = conn.prepare(&format!(
         "{select_cols}
          WHERE parent_id IS NULL AND title != ''
            AND location NOT IN ('trash', 'archive')
-         ORDER BY COALESCE(created_at, last_activity_at) DESC, last_activity_at DESC
-         LIMIT 16"
+         ORDER BY
+           CASE WHEN location IN ('new', 'later', 'shortlist') THEN 0 ELSE 1 END ASC,
+           COALESCE(created_at, last_activity_at) DESC,
+           last_activity_at DESC
+         LIMIT 60"
     ))?;
-    let latest_docs: Vec<DocumentMeta> = latest_stmt
+    let candidates: Vec<DocumentMeta> = latest_stmt
         .query_map([], row_to_doc_meta)?
         .filter_map(|r| r.ok())
         .filter(|d| !seen_ids.contains(&d.id))
-        .take(10)
         .collect();
+
+    let mut latest_docs: Vec<DocumentMeta> = Vec::with_capacity(12);
+    for cand in &candidates {
+        let key = source_bucket_key(cand);
+        let cnt = *source_counts.get(&key).unwrap_or(&0);
+        if cnt < 2 {
+            source_counts.insert(key, cnt + 1);
+            seen_ids.insert(cand.id.clone());
+            latest_docs.push(cand.clone());
+            if latest_docs.len() >= 12 {
+                break;
+            }
+        }
+    }
+    // Graceful fallback if the user's entire library has fewer than 6 articles from diverse sources
+    if latest_docs.len() + reading_docs.len() < 6 {
+        for cand in candidates {
+            if !seen_ids.contains(&cand.id) {
+                seen_ids.insert(cand.id.clone());
+                latest_docs.push(cand);
+                if latest_docs.len() >= 12 {
+                    break;
+                }
+            }
+        }
+    }
 
     fn doc_to_widget_json(d: &DocumentMeta) -> serde_json::Value {
         serde_json::json!({

@@ -246,6 +246,98 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
     // Write path
     let mut conn = open_db(db_path)?;
     match method {
+        "seed_document_stub" => {
+            let id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if id.is_empty() || id.starts_with("sample_") {
+                return Ok(ok_json(Option::<crate::models::DocumentFull>::None));
+            }
+            let exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM documents_meta WHERE id = ?1",
+                    rusqlite::params![id],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            if !exists {
+                let title = payload
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if title.is_some() {
+                    let src_url = payload
+                        .get("source_url")
+                        .or_else(|| payload.get("url"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let _ = upsert_documents_batch(
+                        &mut conn,
+                        &[DocumentInput {
+                            id: id.to_string(),
+                            url: src_url.clone(),
+                            source_url: src_url,
+                            title,
+                            author: payload
+                                .get("author")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                            source: payload
+                                .get("site_name")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                            category: payload
+                                .get("category")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                            location: payload
+                                .get("location")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                            site_name: payload
+                                .get("site_name")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                            word_count: payload.get("word_count").and_then(|v| v.as_i64()),
+                            reading_time: payload
+                                .get("reading_time")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                            created_at: payload
+                                .get("published_at")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                            updated_at: None,
+                            published_date: payload
+                                .get("published_at")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                            saved_at: None,
+                            summary: payload
+                                .get("summary")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                            notes: None,
+                            image_url: payload
+                                .get("image_url")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                            parent_id: None,
+                            reading_progress: payload
+                                .get("reading_progress")
+                                .and_then(|v| v.as_f64()),
+                            html_content: None,
+                            blog_markdown: None,
+                            tags: vec![],
+                        }],
+                    );
+                }
+            }
+            Ok(ok_json(get_document_full(&conn, id)?))
+        }
         "update_reading_progress" => {
             // Never stall the UI worker isolate if a massive sync batch holds the write lock right now
             let _ = conn.execute_batch("PRAGMA busy_timeout = 150;");
@@ -598,12 +690,22 @@ async fn dispatch_async(
                 }
             }
             // 2. Fetch Readwise HTML body if missing
+            let mut remote_err: Option<anyhow::Error> = None;
             if let Some(ref token) = settings.readwise_token {
-                let _ = sync_ai::fetch_and_cache_single_doc_body(&db_path, &client, token, doc_id)
-                    .await;
+                if let Err(e) =
+                    sync_ai::fetch_and_cache_single_doc_body(&db_path, &client, token, doc_id).await
+                {
+                    remote_err = Some(e);
+                }
             }
             let conn = open_db(&db_path)?;
-            Ok(serde_json::to_value(get_document_full(&conn, doc_id)?)?)
+            let full = get_document_full(&conn, doc_id)?;
+            if full.is_none() {
+                if let Some(err) = remote_err {
+                    return Err(err);
+                }
+            }
+            Ok(serde_json::to_value(full)?)
         }
         "save_url" => {
             let target_url = payload

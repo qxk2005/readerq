@@ -20,6 +20,7 @@
 		AA1000022D10000100000001 /* WidgetKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AA1000082D10000100000001 /* WidgetKit.framework */; };
 		AA1000032D10000100000001 /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AA1000092D10000100000001 /* SwiftUI.framework */; };
 		AA1000042D10000100000001 /* ReaderQNewspaperWidgetExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = AA1000072D10000100000001 /* ReaderQNewspaperWidgetExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AA1000182D10000100000001 /* Media.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA1000172D10000100000001 /* Media.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -93,6 +94,7 @@
 		AA10000A2D10000100000001 /* ReaderQNewspaperWidget.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ReaderQNewspaperWidget.swift; sourceTree = "<group>"; };
 		AA10000B2D10000100000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA10000C2D10000100000001 /* ReaderQNewspaperWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ReaderQNewspaperWidget.entitlements; sourceTree = "<group>"; };
+		AA1000172D10000100000001 /* Media.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Media.xcassets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -147,6 +149,7 @@
 			isa = PBXGroup;
 			children = (
 				AA10000A2D10000100000001 /* ReaderQNewspaperWidget.swift */,
+				AA1000172D10000100000001 /* Media.xcassets */,
 				AA10000B2D10000100000001 /* Info.plist */,
 				AA10000C2D10000100000001 /* ReaderQNewspaperWidget.entitlements */,
 			);
@@ -346,6 +349,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AA1000182D10000100000001 /* Media.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

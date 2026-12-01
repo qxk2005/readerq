@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:ui' show ImageFilter;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/foundation.dart';
@@ -4386,14 +4385,23 @@ class _EmptyReaderGuide extends ConsumerWidget {
     final glassScope = MasterpieceGlassScope.of(context);
     final archivedSnap = ref.watch(lastArchivedDocProvider);
 
+    final Color translucentCardFill = palette.isDark
+        ? palette.surface.withValues(alpha: 0.46)
+        : palette.surface.withValues(alpha: 0.42);
+    final Color translucentCardRim = palette.isDark
+        ? Colors.white.withValues(alpha: 0.24)
+        : Colors.white.withValues(alpha: 0.72);
+
     final cardContent = ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 400),
       child: FrostedGlassSurface(
         palette: palette,
         borderRadius: BorderRadius.circular(24),
         padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 32),
-        blurSigma: 28,
-        opacityBoost: -0.06,
+        blurSigma: 20,
+        customFillColor: glassScope.enabled ? translucentCardFill : null,
+        customBorderColor: glassScope.enabled ? translucentCardRim : null,
+        borderWidth: 1.2,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -4498,18 +4506,14 @@ class _EmptyReaderGuide extends ConsumerWidget {
       );
     }
 
-    // Genuine transparent frosted-glass stage over the live World Masterpiece canvas!
-    return ClipRect(
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-        child: ColoredBox(
-          color: palette.glassFill(glassScope.glassOpacity * 0.36),
-          child: Center(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.all(28),
-              child: cardContent,
-            ),
-          ),
+    // Genuine crystal-clear stage: 100% unblocked World Masterpiece canvas across the pane,
+    // with ONLY the floating center card wearing translucent optical frosted glass!
+    return ColoredBox(
+      color: Colors.transparent,
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(28),
+          child: cardContent,
         ),
       ),
     );

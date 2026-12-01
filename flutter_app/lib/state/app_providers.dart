@@ -745,7 +745,11 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
     _blogSub = null;
   }
 
-  Future<void> selectDocument(String? docId, {int? jumpToOffset}) async {
+  Future<void> selectDocument(
+    String? docId, {
+    int? jumpToOffset,
+    Map<String, dynamic>? seedMeta,
+  }) async {
     _abortActiveStreams();
     // Flush any pending reading progress from the previously open article immediately!
     if (state.selectedId != null && state.selectedId != docId) {
@@ -753,7 +757,7 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
       _ref.read(duoVideoFullscreenProvider.notifier).state = false;
     }
     VideoPlayerCoordinator.instance.releaseIfNot(docId);
-    if (docId == null || docId.isEmpty) {
+    if (docId == null || docId.isEmpty || docId.startsWith('sample_')) {
       _ref.read(duoVideoFullscreenProvider.notifier).state = false;
       state = const ActiveDocumentState();
       return;
@@ -776,10 +780,23 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
 
     try {
       // 1. Instant 0ms local SQLite read first!
-      final localRaw = await ReaderQCoreBridge.instance
+      Map<String, dynamic>? localRaw = await ReaderQCoreBridge.instance
           .call('get_document_full', {'id': docId}) as Map<String, dynamic>?;
       if (state.selectedId != docId) return;
 
+      // 1b. If opened from iOS Home Screen Widget before full sync, seed metadata in 0ms!
+      if (localRaw == null && seedMeta != null && seedMeta.isNotEmpty) {
+        final seededPayload = Map<String, dynamic>.from(seedMeta);
+        seededPayload['id'] = docId;
+        localRaw = await ReaderQCoreBridge.instance
+            .call('seed_document_stub', seededPayload) as Map<String, dynamic>?;
+        if (state.selectedId != docId) return;
+        if (localRaw != null) {
+          _ref.read(libraryRefreshTickProvider.notifier).state++;
+        }
+      }
+
+      final hadLocalMeta = localRaw != null;
       if (localRaw != null) {
         final full = DocumentFull.fromJson(localRaw);
         final needsNetworkBody =
@@ -801,6 +818,9 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
           doc: DocumentFull.fromJson(fetchedRaw),
           isLoadingBody: false,
         );
+        if (!hadLocalMeta) {
+          _ref.read(libraryRefreshTickProvider.notifier).state++;
+        }
       } else {
         state = state.copyWith(isLoadingBody: false);
       }

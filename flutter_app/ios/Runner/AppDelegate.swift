@@ -33,6 +33,18 @@ import WidgetKit
     config.delegateClass = SceneDelegate.self
     return config
   }
+
+  override func application(
+    _ app: UIApplication,
+    open url: URL,
+    options: [UIApplication.OpenURLOptionsKey : Any] = [:]
+  ) -> Bool {
+    if url.scheme?.lowercased() == "readerq" {
+      DuoShellBridge.shared.routeIncomingURL(url)
+      return true
+    }
+    return super.application(app, open: url, options: options)
+  }
 }
 
 // MARK: - SceneDelegate (iOS 27 UIScene + Permanent Zero-Reparenting Host)
@@ -72,8 +84,11 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     self.window = window
     window.makeKeyAndVisible()
 
-    if let initialURL = connectionOptions.urlContexts.first?.url {
-      DuoShellBridge.shared.routeIncomingURL(initialURL)
+    for ctx in connectionOptions.urlContexts {
+      if ctx.url.scheme?.lowercased() == "readerq" {
+        DuoShellBridge.shared.routeIncomingURL(ctx.url)
+        break
+      }
     }
   }
 
@@ -81,8 +96,12 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     _ scene: UIScene,
     openURLContexts URLContexts: Set<UIOpenURLContext>
   ) {
-    guard let url = URLContexts.first?.url else { return }
-    DuoShellBridge.shared.routeIncomingURL(url)
+    for ctx in URLContexts {
+      if ctx.url.scheme?.lowercased() == "readerq" {
+        DuoShellBridge.shared.routeIncomingURL(ctx.url)
+        break
+      }
+    }
   }
 }
 
@@ -96,6 +115,7 @@ final class DuoShellBridge {
   private weak var duoControllerBox: AnyObject?
   private var pendingDeepLinkPayload: [String: Any]?
   private var isDartDeepLinkReady = false
+  private var deepLinkSeq: Int = 0
 
   func configure(messenger: FlutterBinaryMessenger) {
     let ch = FlutterMethodChannel(
@@ -138,9 +158,15 @@ final class DuoShellBridge {
         result(nil)
       case "consumePendingDeepLink":
         self.isDartDeepLinkReady = true
-        let pending = self.pendingDeepLinkPayload
-        self.pendingDeepLinkPayload = nil
-        result(pending)
+        result(self.pendingDeepLinkPayload)
+      case "ackDeepLink":
+        if let args = call.arguments as? [String: Any],
+           let ackSeq = args["seq"] as? Int,
+           let curSeq = self.pendingDeepLinkPayload?["seq"] as? Int,
+           ackSeq >= curSeq {
+          self.pendingDeepLinkPayload = nil
+        }
+        result(nil)
       default:
         result(FlutterMethodNotImplemented)
       }
@@ -161,7 +187,21 @@ final class DuoShellBridge {
         ?? ""
       let docId = rawId.removingPercentEncoding ?? rawId
       if !docId.isEmpty {
-        payload = ["action": "open_doc", "id": docId]
+        var p: [String: Any] = ["action": "open_doc", "id": docId]
+        if let seed = NewspaperWidgetBridge.readSnapshotArticle(id: docId) {
+          p["seed_meta"] = seed
+        } else if let qItems = comps?.queryItems, !qItems.isEmpty {
+          var qSeed: [String: Any] = ["id": docId]
+          for qi in qItems {
+            if let v = qi.value, !v.isEmpty {
+              qSeed[qi.name] = v
+            }
+          }
+          if qSeed["title"] != nil {
+            p["seed_meta"] = qSeed
+          }
+        }
+        payload = p
       }
     } else if host == "home" {
       payload = ["action": "select_tab", "tab": "home"]
@@ -170,13 +210,16 @@ final class DuoShellBridge {
       payload = ["action": "select_tab", "tab": tab]
     }
 
-    guard let validPayload = payload else { return }
+    guard var validPayload = payload else { return }
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
+      self.deepLinkSeq += 1
+      validPayload["seq"] = self.deepLinkSeq
+      // Always retain in `pendingDeepLinkPayload` until Dart explicitly sends `ackDeepLink`,
+      // so background-to-foreground scene wakeups NEVER drop a widget tap!
+      self.pendingDeepLinkPayload = validPayload
       if self.isDartDeepLinkReady, let ch = self.channel {
         ch.invokeMethod("onNativeCommand", arguments: validPayload)
-      } else {
-        self.pendingDeepLinkPayload = validPayload
       }
     }
   }
@@ -1139,7 +1182,6 @@ final class NewspaperWidgetBridge {
   private init() {}
 
   private var channel: FlutterMethodChannel?
-  private var cachedThumbIds = Set<String>()
 
   func configure(messenger: FlutterBinaryMessenger) {
     let ch = FlutterMethodChannel(
@@ -1166,6 +1208,22 @@ final class NewspaperWidgetBridge {
     self.channel = ch
   }
 
+  private static func readSharedKeychainItem(account: String) -> Data? {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: keychainService,
+      kSecAttrAccount as String: account,
+      kSecReturnData as String: kCFBooleanTrue!,
+      kSecMatchLimit as String: kSecMatchLimitOne,
+    ]
+    var item: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &item)
+    guard status == errSecSuccess, let data = item as? Data else {
+      return nil
+    }
+    return data
+  }
+
   private static func writeSharedKeychainItem(account: String, data: Data) {
     let baseQuery: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
@@ -1186,14 +1244,21 @@ final class NewspaperWidgetBridge {
     }
   }
 
-  private static func hasSharedKeychainItem(account: String) -> Bool {
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: keychainService,
-      kSecAttrAccount as String: account,
-      kSecMatchLimit as String: kSecMatchLimitOne,
-    ]
-    return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+  /// Looks up article metadata from shared Keychain `snapshot_v1` so tapping ANY widget headline
+  /// (even one freshly pulled in background by WidgetKit before the main App synced) opens in 0ms!
+  static func readSnapshotArticle(id: String) -> [String: Any]? {
+    guard let data = readSharedKeychainItem(account: snapshotAccount),
+          let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return nil
+    }
+    let readingArr = root["reading_items"] as? [[String: Any]] ?? []
+    let latestArr = root["latest_items"] as? [[String: Any]] ?? []
+    for item in (readingArr + latestArr) {
+      if let itemId = item["id"] as? String, itemId == id {
+        return item
+      }
+    }
+    return nil
   }
 
   private func persistSnapshotAndRefresh(_ dict: [String: Any]) {
@@ -1202,81 +1267,5 @@ final class NewspaperWidgetBridge {
     }
     Self.writeSharedKeychainItem(account: Self.snapshotAccount, data: jsonData)
     WidgetCenter.shared.reloadAllTimelines()
-
-    // Identify lead story cover photo and cache a crisp 600px JPEG into shared keychain
-    let readingArr = dict["reading_items"] as? [[String: Any]] ?? []
-    let latestArr = dict["latest_items"] as? [[String: Any]] ?? []
-    let ordered = readingArr + latestArr
-    guard let lead = ordered.first,
-          let leadId = lead["id"] as? String, !leadId.isEmpty,
-          let imgUrl = lead["image_url"] as? String, imgUrl.hasPrefix("http") else {
-      return
-    }
-    let thumbAccount = "thumb_" + Self.safeThumbKey(for: leadId)
-    if cachedThumbIds.contains(leadId) || Self.hasSharedKeychainItem(account: thumbAccount) {
-      cachedThumbIds.insert(leadId)
-      return
-    }
-    let srcUrl = lead["source_url"] as? String
-
-    Task.detached(priority: .utility) {
-      guard let jpegData = await Self.downloadDownsampledJPEG(
-        urlString: imgUrl,
-        sourceUrl: srcUrl,
-        maxPixelSize: 600
-      ) else { return }
-      Self.writeSharedKeychainItem(account: thumbAccount, data: jpegData)
-      await MainActor.run {
-        NewspaperWidgetBridge.shared.cachedThumbIds.insert(leadId)
-        WidgetCenter.shared.reloadAllTimelines()
-      }
-    }
-  }
-
-  static func safeThumbKey(for id: String) -> String {
-    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
-    let cleaned = id.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
-    return String(cleaned.prefix(80))
-  }
-
-  static func downloadDownsampledJPEG(
-    urlString: String,
-    sourceUrl: String?,
-    maxPixelSize: Int
-  ) async -> Data? {
-    guard let url = URL(string: urlString) else { return nil }
-    var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 7.0)
-    let lower = urlString.lowercased()
-    if lower.contains("qpic.cn") || lower.contains("qq.com") {
-      req.setValue("https://mp.weixin.qq.com/", forHTTPHeaderField: "Referer")
-    } else if lower.contains("zhimg.com") || lower.contains("zhihu.com") {
-      req.setValue("https://www.zhihu.com/", forHTTPHeaderField: "Referer")
-    } else if lower.contains("hdslb.com") || lower.contains("bilibili.com") {
-      req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
-    } else if let src = sourceUrl, let srcURL = URL(string: src), let host = srcURL.host, let scheme = srcURL.scheme {
-      req.setValue("\(scheme)://\(host)/", forHTTPHeaderField: "Referer")
-    }
-
-    guard let (rawBytes, resp) = try? await URLSession.shared.data(for: req),
-          let http = resp as? HTTPURLResponse,
-          (200..<300).contains(http.statusCode),
-          !rawBytes.isEmpty else {
-      return nil
-    }
-
-    let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
-    guard let imgSrc = CGImageSourceCreateWithData(rawBytes as CFData, srcOpts as CFDictionary) else {
-      return nil
-    }
-    let thumbOpts: [CFString: Any] = [
-      kCGImageSourceCreateThumbnailFromImageAlways: true,
-      kCGImageSourceShouldCacheImmediately: true,
-      kCGImageSourceCreateThumbnailWithTransform: true,
-      kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-    ]
-    guard let cgImg = CGImageSourceCreateThumbnailAtIndex(imgSrc, 0, thumbOpts as CFDictionary) else {
-      return nil
-    }
-    return UIImage(cgImage: cgImg).jpegData(compressionQuality: 0.78)
   }
 }

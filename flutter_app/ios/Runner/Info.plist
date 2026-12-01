@@ -65,6 +65,8 @@
 	<true/>
 	<key>FLTUseFlutterMetalLayer</key>
 	<false/>
+	<key>FlutterDeepLinkingEnabled</key>
+	<false/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>CFBundleURLTypes</key>

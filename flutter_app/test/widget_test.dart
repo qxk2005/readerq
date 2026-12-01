@@ -63,12 +63,59 @@ void main() {
         .result as Map<String, dynamic>;
     expect(rtRes['updated_docs'], equals(0));
 
-    // Verify NYT Newspaper Widget briefing snapshot endpoint over live Rust FFI
+    // Verify widget deep-link 0ms stub seeding + NYT Newspaper Widget anti-spam diversity cap
+    for (var i = 1; i <= 4; i++) {
+      await ReaderQCoreBridge.instance.call('seed_document_stub', {
+        'id': 'rss_leiphone_$i',
+        'title': '雷峰网测试文章 $i',
+        'site_name': '雷峰网',
+        'source_url': 'https://leiphone.com/post/$i',
+        'location': 'feed',
+      });
+    }
+    await ReaderQCoreBridge.instance.call('seed_document_stub', {
+      'id': 'curated_inbox_1',
+      'title': '收件箱精选好文 1',
+      'site_name': 'substack.com',
+      'source_url': 'https://substack.com/p/1',
+      'location': 'new',
+    });
+    await ReaderQCoreBridge.instance.call('seed_document_stub', {
+      'id': 'curated_later_2',
+      'title': '稍后读深度好文 2',
+      'site_name': 'vitalik.eth.limo',
+      'source_url': 'https://vitalik.eth.limo/general/2',
+      'location': 'later',
+    });
+    await ReaderQCoreBridge.instance.call('seed_document_stub', {
+      'id': 'curated_other_3',
+      'title': '独立博客长文 3',
+      'site_name': 'turingpost.com',
+      'source_url': 'https://turingpost.com/p/3',
+      'location': 'new',
+    });
+    await ReaderQCoreBridge.instance.call('seed_document_stub', {
+      'id': 'curated_other_4',
+      'title': '工程架构评述 4',
+      'site_name': '404media.co',
+      'source_url': 'https://404media.co/p/4',
+      'location': 'later',
+    });
+
     final widgetBriefing = await ReaderQCoreBridge.instance
         .call('get_widget_briefing') as Map<String, dynamic>;
     expect(widgetBriefing['theme'], equals('light'));
     expect(widgetBriefing['reading_items'], isA<List>());
-    expect(widgetBriefing['latest_items'], isA<List>());
+    final latestItems = (widgetBriefing['latest_items'] as List)
+        .cast<Map<String, dynamic>>();
+    expect(latestItems, isNotEmpty);
+    // Curated `new` / `later` articles rank ahead of RSS `feed`, and `雷峰网` is capped at <= 2 slots!
+    final firstFourSites =
+        latestItems.take(4).map((e) => e['site_name']).toSet();
+    expect(firstFourSites.contains('雷峰网'), isFalse);
+    final leiphoneCount =
+        latestItems.where((e) => e['site_name'] == '雷峰网').length;
+    expect(leiphoneCount, lessThanOrEqualTo(2));
   });
 
   test('AiModelCatalogHelper filters non-chat models and groups model families',
@@ -703,8 +750,12 @@ class _SeededActiveDocumentNotifier extends ActiveDocumentNotifier {
   _SeededActiveDocumentNotifier(this._testRef, this._docs) : super(_testRef);
 
   @override
-  Future<void> selectDocument(String? docId, {int? jumpToOffset}) async {
-    if (docId == null || docId.isEmpty) {
+  Future<void> selectDocument(
+    String? docId, {
+    int? jumpToOffset,
+    Map<String, dynamic>? seedMeta,
+  }) async {
+    if (docId == null || docId.isEmpty || docId.startsWith('sample_')) {
       state = const ActiveDocumentState();
       return;
     }

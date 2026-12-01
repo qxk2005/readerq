@@ -67,7 +67,12 @@ class _AdaptiveWorkspaceShellState
     _duoCommandSub =
         IosDuoShellService.instance.commands.listen(_handleDuoNativeCommand);
     _lifecycleListener = AppLifecycleListener(
-      onResume: () => unawaited(_runSilentRealtimeSync()),
+      onResume: () {
+        if (ReaderQCoreBridge.instance.isInitialized) {
+          unawaited(IosDuoShellService.instance.consumePendingDeepLink());
+        }
+        unawaited(_runSilentRealtimeSync());
+      },
       onInactive: () {
         unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
         unawaited(IosWidgetBridgeService.instance.refreshNow());
@@ -121,12 +126,34 @@ class _AdaptiveWorkspaceShellState
       case 'open_doc':
         _dismissAnyModalRoutes();
         final docId = (cmd.payload['id'] ?? '').toString().trim();
+        if (docId.startsWith('sample_')) {
+          ref
+              .read(workspaceFilterProvider.notifier)
+              .update((s) => s.copyWith(navTab: 'home'));
+          ref.read(activeDocumentProvider.notifier).selectDocument(null);
+          break;
+        }
         if (docId.isNotEmpty) {
+          final curTab = ref.read(workspaceFilterProvider).navTab;
+          if (curTab == 'settings' || curTab == 'highlights') {
+            ref.read(workspaceFilterProvider.notifier).update(
+                  (s) => s.copyWith(
+                    navTab: duoState.isUnfolded ? 'library' : 'home',
+                  ),
+                );
+          }
           ref.read(rightInspectorTabProvider.notifier).state = null;
           ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
           ref.read(duoCompanionModeProvider.notifier).state = 'cover';
+          ref.read(duoVideoFullscreenProvider.notifier).state = false;
+          final rawSeed = cmd.payload['seed_meta'];
+          final Map<String, dynamic>? seedMeta = rawSeed is Map
+              ? Map<String, dynamic>.from(rawSeed)
+              : null;
           unawaited(
-            ref.read(activeDocumentProvider.notifier).selectDocument(docId),
+            ref
+                .read(activeDocumentProvider.notifier)
+                .selectDocument(docId, seedMeta: seedMeta),
           );
         }
         break;
@@ -700,17 +727,20 @@ class _AdaptiveWorkspaceShellState
 
     final activeArtwork =
         MasterpieceGalleryCatalog.resolveActiveArtwork(settings);
-    final bool hasOpenArticle = activeDoc.selectedId != null;
-    // Isolate Masterpiece onto left page ONLY when an article is actively open (`hasOpenArticle`),
+    final bool hasLoadedOrPendingArticle = activeDoc.selectedId != null &&
+        (activeDoc.doc != null ||
+            activeDoc.isLoadingBody ||
+            activeDoc.error != null);
+    // Isolate Masterpiece onto left page ONLY when an article is actively open (`hasLoadedOrPendingArticle`),
     // so 120Hz scrolling on the right reading paper stays 100% opaque & flicker-free, while when NO article
-    // is open (`!hasOpenArticle`, e.g. right after Archive), Layer 0 renders one seamless Masterpiece behind
-    // both left `标准列表` and right transparent frosted-glass `"请选择下一篇您喜爱的文章"`!
+    // is rendered (`!hasLoadedOrPendingArticle`, e.g. right after Archive), Layer 0 renders one seamless Masterpiece
+    // behind both left `标准列表` and right crystal-clear `"请选择下一篇您喜爱的文章"`!
     final bool isSplitBookWithIsolatedLeftCanvas = settings.isWallpaperEnabled &&
-        hasOpenArticle &&
+        hasLoadedOrPendingArticle &&
         ((isIosDuoMode && isDuoUnfolded && !duoLeftCollapsed) ||
             isAndroidFoldableBook);
     final bool showMasterpieceCanvas = settings.isWallpaperEnabled &&
-        (!hasOpenArticle ||
+        (!hasLoadedOrPendingArticle ||
             (isIosDuoMode && isDuoUnfolded && !duoLeftCollapsed) ||
             isAndroidFoldableBook ||
             (!isIosDuoMode && !isCompactPhone));
@@ -886,6 +916,10 @@ class _AdaptiveWorkspaceShellState
           child: activeDoc.selectedId != null
               ? _DuoBookRightReadingStage(
                   palette: palette,
+                  allowTransparentGlass: MasterpieceGlassScope.of(context).enabled &&
+                      activeDoc.doc == null &&
+                      !activeDoc.isLoadingBody &&
+                      activeDoc.error == null,
                   inspectorTab: rightTab,
                   onCloseInspector: () =>
                       ref.read(rightInspectorTabProvider.notifier).state = null,
@@ -1005,7 +1039,10 @@ class _AdaptiveWorkspaceShellState
       );
     }
 
-    final hasOpenArticle = activeDoc.selectedId != null;
+    final hasOpenArticle = activeDoc.selectedId != null &&
+        (activeDoc.doc != null ||
+            activeDoc.isLoadingBody ||
+            activeDoc.error != null);
     final isVideoFullscreen = ref.watch(duoVideoFullscreenProvider) &&
         (activeDoc.doc?.meta.isVideo == true);
     if (isVideoFullscreen && activeDoc.doc != null) {
@@ -1389,7 +1426,10 @@ class _AdaptiveWorkspaceShellState
     }
 
     final companionPage = const DuoArticleCompanionPane();
-    final hasOpenArticle = activeDoc.selectedId != null;
+    final hasOpenArticle = activeDoc.selectedId != null &&
+        (activeDoc.doc != null ||
+            activeDoc.isLoadingBody ||
+            activeDoc.error != null);
     final isVideoFullscreen = ref.watch(duoVideoFullscreenProvider) &&
         (activeDoc.doc?.meta.isVideo == true);
     if (isVideoFullscreen && activeDoc.doc != null) {
@@ -1756,7 +1796,10 @@ class _AdaptiveWorkspaceShellState
                         : _buildDesktopReadingStage(
                             context: context,
                             palette: palette,
-                            hasOpenArticle: activeDoc.selectedId != null,
+                            hasOpenArticle: activeDoc.selectedId != null &&
+                                (activeDoc.doc != null ||
+                                    activeDoc.isLoadingBody ||
+                                    activeDoc.error != null),
                             rightTab: rightTab,
                             isTabletop: isTabletop,
                             screenWidth: screenWidth,
