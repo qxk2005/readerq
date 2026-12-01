@@ -89,6 +89,8 @@ async fn readwise_get_json(
 }
 
 /// Replay offline Outbox mutations before pulling from Readwise so local edits are never overwritten!
+/// Coalesces sequential `document` (`move` / `update` / `progress`) mutations per `entity_id` into a single
+/// atomic `PATCH /api/v3/update/<id>/` call for sub-second real-time sync without rate-limit pressure.
 pub async fn flush_outbox_mutations(db_path: &Path, client: &Client, token: &str) -> Result<usize> {
     let rows: Vec<(i64, String, String, String, String)> = {
         let conn = open_db(db_path)?;
@@ -102,80 +104,369 @@ pub async fn flush_outbox_mutations(db_path: &Path, client: &Client, token: &str
         mapped.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    let mut flushed = 0usize;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    // Coalesce `("document", "move" | "update" | "progress")` per `entity_id` while preserving delete/highlight order
+    enum OutboxBatchOp {
+        DocPatch {
+            row_ids: Vec<i64>,
+            entity_id: String,
+            merged: serde_json::Map<String, Value>,
+        },
+        Single {
+            row_id: i64,
+            entity_type: String,
+            entity_id: String,
+            action: String,
+            payload: Value,
+        },
+    }
+
+    let mut ops: Vec<OutboxBatchOp> = Vec::new();
+    let mut doc_patch_idx: HashMap<String, usize> = HashMap::new();
+
     for (row_id, entity_type, entity_id, action, payload_str) in rows {
         let payload: Value = serde_json::from_str(&payload_str).unwrap_or_else(|_| json!({}));
-        let res: Result<()> = async {
-            match (entity_type.as_str(), action.as_str()) {
-                ("document", "move") | ("document", "update") => {
-                    if !entity_id.starts_with("rw_book_") {
+        if entity_type == "document"
+            && matches!(action.as_str(), "move" | "update" | "progress")
+        {
+            if let Some(&idx) = doc_patch_idx.get(&entity_id) {
+                if let OutboxBatchOp::DocPatch {
+                    ref mut row_ids,
+                    ref mut merged,
+                    ..
+                } = ops[idx]
+                {
+                    row_ids.push(row_id);
+                    if let Some(obj) = payload.as_object() {
+                        for (k, v) in obj {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                    }
+                    continue;
+                }
+            }
+            let mut merged = serde_json::Map::new();
+            if let Some(obj) = payload.as_object() {
+                for (k, v) in obj {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            doc_patch_idx.insert(entity_id.clone(), ops.len());
+            ops.push(OutboxBatchOp::DocPatch {
+                row_ids: vec![row_id],
+                entity_id,
+                merged,
+            });
+        } else {
+            if entity_type == "document" && action == "delete" {
+                doc_patch_idx.remove(&entity_id);
+            }
+            ops.push(OutboxBatchOp::Single {
+                row_id,
+                entity_type,
+                entity_id,
+                action,
+                payload,
+            });
+        }
+    }
+
+    let mut flushed = 0usize;
+    for op in ops {
+        match op {
+            OutboxBatchOp::DocPatch {
+                row_ids,
+                entity_id,
+                mut merged,
+            } => {
+                let mut rate_limited = false;
+                let res: Result<()> = async {
+                    if !entity_id.starts_with("rw_book_") && !merged.is_empty() {
+                        let url = format!("https://readwise.io/api/v3/update/{entity_id}/");
                         let resp = client
-                            .patch(format!("https://readwise.io/api/v3/update/{entity_id}/"))
+                            .patch(&url)
                             .header("Authorization", format!("Token {token}"))
-                            .json(&payload)
+                            .json(&merged)
                             .send()
                             .await?;
-                        if !resp.status().is_success() && resp.status().as_u16() != 404 {
+                        let code = resp.status().as_u16();
+                        if code == 429 {
+                            rate_limited = true;
+                            return Err(anyhow!("HTTP 429"));
+                        }
+                        // Readwise V3 returns 400 when `reading_progress` is sent for PDFs;
+                        // if other fields (e.g. `location: "archive"`) are present, retry without `reading_progress`!
+                        if code == 400 && merged.remove("reading_progress").is_some() {
+                            if !merged.is_empty() {
+                                let retry_resp = client
+                                    .patch(&url)
+                                    .header("Authorization", format!("Token {token}"))
+                                    .json(&merged)
+                                    .send()
+                                    .await?;
+                                if !retry_resp.status().is_success()
+                                    && retry_resp.status().as_u16() != 404
+                                {
+                                    return Err(anyhow!("HTTP {}", retry_resp.status()));
+                                }
+                            }
+                        } else if !resp.status().is_success() && code != 404 {
                             return Err(anyhow!("HTTP {}", resp.status()));
                         }
                     }
+                    Ok(())
                 }
-                ("document", "delete") => {
-                    if !entity_id.starts_with("rw_book_") {
-                        let resp = client
-                            .delete(format!("https://readwise.io/api/v3/delete/{entity_id}/"))
-                            .header("Authorization", format!("Token {token}"))
-                            .send()
-                            .await?;
-                        if !resp.status().is_success() && resp.status().as_u16() != 404 {
-                            return Err(anyhow!("HTTP {}", resp.status()));
+                .await;
+
+                if rate_limited {
+                    break;
+                }
+                let conn = open_db(db_path)?;
+                match res {
+                    Ok(()) => {
+                        for rid in &row_ids {
+                            conn.execute("DELETE FROM outbox_mutations WHERE id = ?1", params![rid])?;
+                        }
+                        flushed += row_ids.len();
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        for rid in &row_ids {
+                            conn.execute(
+                                "UPDATE outbox_mutations SET retry_count = retry_count + 1, last_error = ?2 WHERE id = ?1",
+                                params![rid, msg],
+                            )?;
                         }
                     }
                 }
-                ("highlight", "update_note") => {
-                    // Explicitly sends {"note": ...} — NEVER overwrites cloud `text`!
-                    if let Some(rw_id) = payload.get("readwise_id").and_then(|v| v.as_str()) {
-                        let mut body = serde_json::Map::new();
-                        if let Some(n) = payload.get("note").and_then(|v| v.as_str()) {
-                            body.insert("note".to_string(), Value::String(n.to_string()));
-                        }
-                        if let Some(t) = payload.get("text").and_then(|v| v.as_str()) {
-                            if !t.is_empty() {
-                                body.insert("text".to_string(), Value::String(t.to_string()));
+            }
+            OutboxBatchOp::Single {
+                row_id,
+                entity_type,
+                entity_id,
+                action,
+                payload,
+            } => {
+                let mut rate_limited = false;
+                let res: Result<()> = async {
+                    match (entity_type.as_str(), action.as_str()) {
+                        ("document", "delete") => {
+                            if !entity_id.starts_with("rw_book_") {
+                                let resp = client
+                                    .delete(format!("https://readwise.io/api/v3/delete/{entity_id}/"))
+                                    .header("Authorization", format!("Token {token}"))
+                                    .send()
+                                    .await?;
+                                if resp.status().as_u16() == 429 {
+                                    rate_limited = true;
+                                    return Err(anyhow!("HTTP 429"));
+                                }
+                                if !resp.status().is_success() && resp.status().as_u16() != 404 {
+                                    return Err(anyhow!("HTTP {}", resp.status()));
+                                }
                             }
                         }
-                        let resp = client
-                            .patch(format!("https://readwise.io/api/v2/highlights/{rw_id}/"))
-                            .header("Authorization", format!("Token {token}"))
-                            .json(&body)
-                            .send()
-                            .await?;
-                        if !resp.status().is_success() && resp.status().as_u16() != 404 {
-                            return Err(anyhow!("HTTP {}", resp.status()));
+                        ("highlight", "update_note") => {
+                            if let Some(rw_id) = payload.get("readwise_id").and_then(|v| v.as_str()) {
+                                let mut body = serde_json::Map::new();
+                                if let Some(n) = payload.get("note").and_then(|v| v.as_str()) {
+                                    body.insert("note".to_string(), Value::String(n.to_string()));
+                                }
+                                if let Some(t) = payload.get("text").and_then(|v| v.as_str()) {
+                                    if !t.is_empty() {
+                                        body.insert("text".to_string(), Value::String(t.to_string()));
+                                    }
+                                }
+                                let resp = client
+                                    .patch(format!("https://readwise.io/api/v2/highlights/{rw_id}/"))
+                                    .header("Authorization", format!("Token {token}"))
+                                    .json(&body)
+                                    .send()
+                                    .await?;
+                                if resp.status().as_u16() == 429 {
+                                    rate_limited = true;
+                                    return Err(anyhow!("HTTP 429"));
+                                }
+                                if !resp.status().is_success() && resp.status().as_u16() != 404 {
+                                    return Err(anyhow!("HTTP {}", resp.status()));
+                                }
+                            }
                         }
+                        ("highlight", "delete") => {
+                            if let Some(rw_id) = payload.get("readwise_id").and_then(|v| v.as_str()) {
+                                let resp = client
+                                    .delete(format!("https://readwise.io/api/v2/highlights/{rw_id}/"))
+                                    .header("Authorization", format!("Token {token}"))
+                                    .send()
+                                    .await?;
+                                if resp.status().as_u16() == 429 {
+                                    rate_limited = true;
+                                    return Err(anyhow!("HTTP 429"));
+                                }
+                                if !resp.status().is_success() && resp.status().as_u16() != 404 {
+                                    return Err(anyhow!("HTTP {}", resp.status()));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                }
+                .await;
+
+                if rate_limited {
+                    break;
+                }
+                let conn = open_db(db_path)?;
+                match res {
+                    Ok(()) => {
+                        conn.execute("DELETE FROM outbox_mutations WHERE id = ?1", params![row_id])?;
+                        flushed += 1;
+                    }
+                    Err(e) => {
+                        conn.execute(
+                            "UPDATE outbox_mutations SET retry_count = retry_count + 1, last_error = ?2 WHERE id = ?1",
+                            params![row_id, e.to_string()],
+                        )?;
                     }
                 }
-                _ => {}
-            }
-            Ok(())
-        }
-        .await;
-
-        let conn = open_db(db_path)?;
-        match res {
-            Ok(()) => {
-                conn.execute("DELETE FROM outbox_mutations WHERE id = ?1", params![row_id])?;
-                flushed += 1;
-            }
-            Err(e) => {
-                conn.execute(
-                    "UPDATE outbox_mutations SET retry_count = retry_count + 1, last_error = ?2 WHERE id = ?1",
-                    params![row_id, e.to_string()],
-                )?;
             }
         }
     }
     Ok(flushed)
+}
+
+/// Fast, non-intrusive background state sync (`< 400ms`):
+/// 1. Flushes all pending local outbox mutations (`archive/later/new`, `reading_progress`, `tags/metadata`, `highlights`)
+/// 2. Pulls recent V3 document state updates (`updatedAfter`) without touching any interrupted 100k full-sync cursor!
+pub async fn sync_realtime_readwise_delta(
+    db_path: &Path,
+    client: &Client,
+    token: &str,
+) -> Result<Value> {
+    let flushed = flush_outbox_mutations(db_path, client, token).await.unwrap_or(0);
+
+    let (has_active_cursor, last_v3_sync) = {
+        let conn = open_db(db_path)?;
+        let cur: Option<String> = conn
+            .query_row("SELECT value FROM sync_state WHERE key = 'v3_cursor'", [], |r| r.get(0))
+            .ok()
+            .filter(|s: &String| !s.is_empty());
+        let after: Option<String> = conn
+            .query_row("SELECT value FROM sync_state WHERE key = 'last_v3_sync'", [], |r| r.get(0))
+            .ok()
+            .filter(|s: &String| !s.is_empty());
+        (cur.is_some(), after)
+    };
+
+    let sync_started_at = Utc::now().to_rfc3339();
+    let updated_after = last_v3_sync
+        .clone()
+        .unwrap_or_else(|| (Utc::now() - chrono::Duration::hours(24)).to_rfc3339());
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut page_cursor: Option<String> = None;
+    let mut updated_docs = 0usize;
+
+    for _page in 0..3 {
+        let mut url = url::Url::parse("https://readwise.io/api/v3/list/")?;
+        {
+            let mut qp = url.query_pairs_mut();
+            if let Some(ref cur) = page_cursor {
+                qp.append_pair("pageCursor", cur);
+            } else {
+                qp.append_pair("updatedAfter", &updated_after);
+            }
+        }
+        let Ok(data) = readwise_get_json(client, token, url.as_str(), &cancel).await else {
+            break;
+        };
+        let results = data
+            .get("results")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if results.is_empty() {
+            break;
+        }
+
+        let mut doc_batch = Vec::new();
+        for item in &results {
+            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() {
+                continue;
+            }
+            let cat = item.get("category").and_then(|v| v.as_str()).unwrap_or("article");
+            if cat == "note" || cat == "highlight" {
+                continue;
+            }
+            let tags = item
+                .get("tags")
+                .map(crate::db::extract_tags_from_value)
+                .unwrap_or_default();
+            doc_batch.push(DocumentInput {
+                id: id.to_string(),
+                url: item.get("url").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                source_url: item.get("source_url").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                title: item.get("title").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                author: item.get("author").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                source: item.get("source").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                category: Some(cat.to_string()),
+                location: item.get("location").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                site_name: item.get("site_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                word_count: item.get("word_count").and_then(|v| v.as_i64()),
+                reading_time: item.get("reading_time").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                created_at: item.get("created_at").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                updated_at: item.get("updated_at").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                published_date: item
+                    .get("published_date")
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(|s| s.to_string())
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    }),
+                saved_at: item.get("saved_at").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                summary: item.get("summary").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                notes: item.get("notes").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                image_url: item.get("image_url").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                parent_id: item.get("parent_id").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                reading_progress: item.get("reading_progress").and_then(|v| v.as_f64()),
+                html_content: None,
+                blog_markdown: None,
+                tags,
+            });
+        }
+
+        if !doc_batch.is_empty() {
+            let mut conn = open_db(db_path)?;
+            updated_docs += upsert_documents_batch(&mut conn, &doc_batch)?;
+        }
+
+        page_cursor = data
+            .get("nextPageCursor")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        if page_cursor.is_none() {
+            if !has_active_cursor && last_v3_sync.is_some() {
+                if let Ok(conn) = open_db(db_path) {
+                    let _ = conn.execute(
+                        "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('last_v3_sync', ?1)",
+                        params![sync_started_at],
+                    );
+                }
+            }
+            break;
+        }
+    }
+
+    Ok(json!({
+        "flushed": flushed,
+        "updated_docs": updated_docs
+    }))
 }
 
 /// 100,000+ Checkpointed Readwise V3 + V2 Streaming Sync Engine.

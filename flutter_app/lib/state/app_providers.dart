@@ -394,6 +394,90 @@ final duoReaderViewModeProvider = StateProvider<String>((ref) => 'reader');
 final duoReaderPickerModeProvider = StateProvider<bool>((ref) => false);
 final duoSearchFocusTickProvider = StateProvider<int>((ref) => 0);
 
+/// Snapshot of the most recently archived document for 1-tap `↩ 撤销归档` in the frosted-glass empty reader stage.
+class ArchivedUndoSnapshot {
+  final String id;
+  final String title;
+  final String previousLocation;
+
+  const ArchivedUndoSnapshot({
+    required this.id,
+    required this.title,
+    required this.previousLocation,
+  });
+}
+
+final lastArchivedDocProvider =
+    StateProvider<ArchivedUndoSnapshot?>((ref) => null);
+
+/// Sub-second background Readwise V3 + OSS state synchronizer (completely silent, zero modal spinners):
+/// - `flushOutboxNow()`: 0ms immediate push for `archive / later / new`, `tags/metadata`, `highlights`, and exit-time `reading_progress`
+/// - `scheduleProgressFlush()`: 2.5s coalesced debounce while actively scrolling an article
+/// - `syncRealtimeDelta()`: startup & foreground-resume fast delta pull (`updatedAfter`) across devices
+class RealtimeSyncCoordinator {
+  static final RealtimeSyncCoordinator instance = RealtimeSyncCoordinator._();
+  RealtimeSyncCoordinator._();
+
+  Timer? _progressDebounce;
+  bool _isFlushing = false;
+  bool _pendingReflush = false;
+  bool _isPullingDelta = false;
+  int _lastDeltaPullEpochMs = 0;
+
+  void scheduleProgressFlush() {
+    if (!ReaderQCoreBridge.instance.isInitialized) return;
+    _progressDebounce?.cancel();
+    _progressDebounce = Timer(const Duration(milliseconds: 2500), () {
+      unawaited(flushOutboxNow());
+    });
+  }
+
+  Future<void> flushOutboxNow() async {
+    _progressDebounce?.cancel();
+    _progressDebounce = null;
+    if (!ReaderQCoreBridge.instance.isInitialized) return;
+    if (_isFlushing) {
+      _pendingReflush = true;
+      return;
+    }
+    _isFlushing = true;
+    try {
+      do {
+        _pendingReflush = false;
+        await ReaderQCoreBridge.instance.invokeStream('flush_outbox').result;
+      } while (_pendingReflush);
+    } catch (_) {
+      // Offline mutations remain safely persisted in SQLite `outbox_mutations` for next retry
+    } finally {
+      _isFlushing = false;
+    }
+  }
+
+  Future<int> syncRealtimeDelta({bool force = false}) async {
+    _progressDebounce?.cancel();
+    _progressDebounce = null;
+    if (!ReaderQCoreBridge.instance.isInitialized) return 0;
+    if (_isPullingDelta) return 0;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!force && nowMs - _lastDeltaPullEpochMs < 6000) {
+      unawaited(flushOutboxNow());
+      return 0;
+    }
+    _isPullingDelta = true;
+    _lastDeltaPullEpochMs = nowMs;
+    try {
+      final raw = await ReaderQCoreBridge.instance
+          .invokeStream('sync_realtime_state')
+          .result as Map<String, dynamic>?;
+      return (raw?['updated_docs'] as num?)?.toInt() ?? 0;
+    } catch (_) {
+      return 0;
+    } finally {
+      _isPullingDelta = false;
+    }
+  }
+}
+
 final libraryRefreshTickProvider = StateProvider<int>((ref) => 0);
 
 final libraryStatsProvider = FutureProvider<LibraryStats>((ref) async {
@@ -521,7 +605,10 @@ class DocumentListNotifier extends StateNotifier<DocumentListState> {
       List<String> ids, String targetLocation) async {
     final idSet = ids.toSet();
     final filterLoc = _ref.read(workspaceFilterProvider).location;
-    if (filterLoc != 'all' && filterLoc != targetLocation) {
+    final shouldRemoveFromList = filterLoc == 'all'
+        ? (targetLocation == 'archive' || targetLocation == 'trash')
+        : filterLoc != targetLocation;
+    if (shouldRemoveFromList) {
       state = state.copyWith(
         items: state.items.where((d) => !idSet.contains(d.id)).toList(),
       );
@@ -533,11 +620,14 @@ class DocumentListNotifier extends StateNotifier<DocumentListState> {
             .toList(),
       );
     }
-    await ReaderQCoreBridge.instance.call('move_documents', {
-      'ids': ids,
-      'location': targetLocation,
-    });
+    if (ReaderQCoreBridge.instance.isInitialized) {
+      await ReaderQCoreBridge.instance.call('move_documents', {
+        'ids': ids,
+        'location': targetLocation,
+      });
+    }
     _ref.read(libraryRefreshTickProvider.notifier).state++;
+    unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
   }
 
   Future<int> emptyAllTrash() async {
@@ -545,6 +635,7 @@ class DocumentListNotifier extends StateNotifier<DocumentListState> {
         await ReaderQCoreBridge.instance.call('empty_trash') as int? ?? 0;
     await refresh();
     _ref.read(libraryRefreshTickProvider.notifier).state++;
+    unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
     return deleted;
   }
 
@@ -648,10 +739,17 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
 
   Future<void> selectDocument(String? docId, {int? jumpToOffset}) async {
     _abortActiveStreams();
+    // Flush any pending reading progress from the previously open article immediately!
+    if (state.selectedId != null && state.selectedId != docId) {
+      unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
+    }
     if (docId == null || docId.isEmpty) {
       state = const ActiveDocumentState();
       return;
     }
+
+    // Opening a new article clears any previous post-archive undo banner
+    _ref.read(lastArchivedDocProvider.notifier).state = null;
 
     if (state.selectedId != docId) {
       _ref.read(duoReaderViewModeProvider.notifier).state = 'reader';
@@ -787,6 +885,7 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
       ),
     );
     _ref.read(libraryRefreshTickProvider.notifier).state++;
+    unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
   }
 
   Future<void> updateHighlight({
@@ -808,6 +907,7 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
         .map((e) => HighlightItem.fromJson(e as Map<String, dynamic>))
         .toList();
     state = state.copyWith(doc: d.copyWith(highlights: updatedHls));
+    unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
   }
 
   Future<void> deleteHighlight(String highlightId) async {
@@ -825,6 +925,35 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
       ),
     );
     _ref.read(libraryRefreshTickProvider.notifier).state++;
+    unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
+  }
+
+  void setLocalMetaLocation(String targetLocation) {
+    final d = state.doc;
+    if (d == null) return;
+    state = state.copyWith(
+      doc: d.copyWith(meta: d.meta.copyWith(location: targetLocation)),
+    );
+  }
+
+  Future<void> reloadActiveMetaSilently() async {
+    final curId = state.selectedId;
+    final curDoc = state.doc;
+    if (curId == null || curDoc == null || !ReaderQCoreBridge.instance.isInitialized) {
+      return;
+    }
+    try {
+      final localRaw = await ReaderQCoreBridge.instance
+          .call('get_document_full', {'id': curId}) as Map<String, dynamic>?;
+      if (localRaw == null || state.selectedId != curId) return;
+      final refreshed = DocumentFull.fromJson(localRaw);
+      state = state.copyWith(
+        doc: curDoc.copyWith(
+          meta: refreshed.meta,
+          highlights: refreshed.highlights,
+        ),
+      );
+    } catch (_) {}
   }
 
   Future<DocumentMeta?> updateDocumentMetadata({
@@ -855,11 +984,7 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
         .read(documentListProvider.notifier)
         .replaceDocumentMetaOptimistic(updatedMeta);
     _ref.invalidate(tagStatsProvider);
-    unawaited(() async {
-      try {
-        await ReaderQCoreBridge.instance.invokeStream('flush_outbox').result;
-      } catch (_) {}
-    }());
+    unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
     return updatedMeta;
   }
 
@@ -955,3 +1080,70 @@ class SyncController extends StateNotifier<SyncProgressState> {
 final syncControllerProvider =
     StateNotifierProvider<SyncController, SyncProgressState>(
         (ref) => SyncController(ref));
+
+/// Unified triage flow when updating the currently open document's location:
+/// - `archive` / `trash`: Immediately pushes state to Readwise V3, exits the current article, and routes:
+///     * Folded outer screen / compact phone -> `home` (`探索` gallery)
+///     * Unfolded inner screen / split 2-pane workspace -> `library` (`标准列表` on left + transparent frosted-glass `"请选择下一篇您喜爱的文章"` on right!)
+/// - `later` / `new`: Updates status & pushes to Readwise V3 immediately while keeping the reader in place.
+Future<void> triageOpenDocument(
+  WidgetRef ref, {
+  required DocumentMeta doc,
+  required String targetLocation,
+  required bool isSplitTwoPaneStage,
+}) async {
+  final isExitAction =
+      targetLocation == 'archive' || targetLocation == 'trash';
+
+  if (targetLocation == 'archive') {
+    ref.read(lastArchivedDocProvider.notifier).state = ArchivedUndoSnapshot(
+      id: doc.id,
+      title: doc.title,
+      previousLocation: doc.location == 'archive' ? 'new' : doc.location,
+    );
+  } else if (targetLocation == 'trash') {
+    ref.read(lastArchivedDocProvider.notifier).state = null;
+  }
+
+  if (!isExitAction) {
+    ref.read(activeDocumentProvider.notifier).setLocalMetaLocation(targetLocation);
+    await ref
+        .read(documentListProvider.notifier)
+        .moveDocumentsOptimistic([doc.id], targetLocation);
+    return;
+  }
+
+  // Exit current article & route cleanly by screen posture
+  ref.read(rightInspectorTabProvider.notifier).state = null;
+  ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
+  await ref.read(activeDocumentProvider.notifier).selectDocument(null);
+
+  if (isSplitTwoPaneStage) {
+    ref.read(duoCompanionModeProvider.notifier).state = 'list';
+    ref.read(workspaceFilterProvider.notifier).update(
+          (s) => s.copyWith(
+            navTab: 'library',
+            location:
+                (s.location == 'archive' || s.location == 'trash') ? 'all' : s.location,
+          ),
+        );
+  } else {
+    ref
+        .read(workspaceFilterProvider.notifier)
+        .update((s) => s.copyWith(navTab: 'home'));
+  }
+
+  await ref
+      .read(documentListProvider.notifier)
+      .moveDocumentsOptimistic([doc.id], targetLocation);
+}
+
+Future<void> undoLastArchivedDocument(WidgetRef ref) async {
+  final snap = ref.read(lastArchivedDocProvider);
+  if (snap == null) return;
+  ref.read(lastArchivedDocProvider.notifier).state = null;
+  await ref
+      .read(documentListProvider.notifier)
+      .moveDocumentsOptimistic([snap.id], snap.previousLocation);
+  await ref.read(activeDocumentProvider.notifier).selectDocument(snap.id);
+}

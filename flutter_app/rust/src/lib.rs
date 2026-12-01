@@ -249,8 +249,8 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                 .get("progress")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0);
-            let _ = update_reading_progress(&conn, id, prog);
-            Ok(ok_json(true))
+            let changed = update_reading_progress(&conn, id, prog).unwrap_or(false);
+            Ok(ok_json(changed))
         }
         "move_documents" => {
             let ids: Vec<String> = payload
@@ -406,11 +406,11 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                 .get("id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow!("Missing highlight id"))?;
-            let doc_id: Option<String> = conn
+            let existing: Option<(String, Option<String>)> = conn
                 .query_row(
-                    "SELECT document_id FROM highlights WHERE id = ?1",
+                    "SELECT document_id, readwise_highlight_id FROM highlights WHERE id = ?1",
                     params![hl_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .ok();
             conn.execute(
@@ -418,7 +418,16 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                 params![hl_id],
             )?;
             conn.execute("DELETE FROM highlights WHERE id = ?1", params![hl_id])?;
-            if let Some(ref did) = doc_id {
+            if let Some((ref did, ref rw_id)) = existing {
+                if let Some(rid) = rw_id {
+                    let _ = crate::db::enqueue_outbox_mutation(
+                        &conn,
+                        "highlight",
+                        hl_id,
+                        "delete",
+                        &json!({ "readwise_id": rid }),
+                    );
+                }
                 conn.execute(
                     "UPDATE documents_meta SET highlights_count = (SELECT COUNT(*) FROM highlights WHERE document_id = ?1) WHERE id = ?1",
                     params![did],
@@ -1028,13 +1037,48 @@ async fn dispatch_async(
                 let conn = open_db(&db_path)?;
                 get_settings(&conn)?
             };
+            let client = build_http_client()?;
+            let mut flushed = 0usize;
             if let Some(token) = settings.readwise_token.as_deref().filter(|t| !t.trim().is_empty()) {
-                let client = build_http_client()?;
-                let flushed = sync_ai::flush_outbox_mutations(&db_path, &client, token).await?;
-                Ok(json!({ "flushed": flushed }))
-            } else {
-                Ok(json!({ "flushed": 0 }))
+                flushed = sync_ai::flush_outbox_mutations(&db_path, &client, token).await.unwrap_or(0);
             }
+            if let Ok(oss_cfg) = oss_config_from_settings(&settings) {
+                let local_prof = {
+                    let conn = open_db(&db_path)?;
+                    export_local_cloud_profile(&conn)?
+                };
+                if let Ok(merged) = sync_profile_with_oss(&client, &oss_cfg, &local_prof).await {
+                    if let Ok(mut conn) = open_db(&db_path) {
+                        let _ = apply_merged_profile_to_db(&mut conn, &merged);
+                    }
+                }
+            }
+            Ok(json!({ "flushed": flushed }))
+        }
+        "sync_realtime_state" => {
+            let settings = {
+                let conn = open_db(&db_path)?;
+                get_settings(&conn)?
+            };
+            let client = build_http_client()?;
+            let mut rw_res = json!({ "flushed": 0, "updated_docs": 0 });
+            if let Some(token) = settings.readwise_token.as_deref().filter(|t| !t.trim().is_empty()) {
+                if let Ok(val) = sync_ai::sync_realtime_readwise_delta(&db_path, &client, token).await {
+                    rw_res = val;
+                }
+            }
+            if let Ok(oss_cfg) = oss_config_from_settings(&settings) {
+                let local_prof = {
+                    let conn = open_db(&db_path)?;
+                    export_local_cloud_profile(&conn)?
+                };
+                if let Ok(merged) = sync_profile_with_oss(&client, &oss_cfg, &local_prof).await {
+                    if let Ok(mut conn) = open_db(&db_path) {
+                        let _ = apply_merged_profile_to_db(&mut conn, &merged);
+                    }
+                }
+            }
+            Ok(rw_res)
         }
         "fetch_official_review" => {
             let settings = {
@@ -1294,6 +1338,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(by_tag.len(), 1);
+
+        // Verify reading progress coalesces in outbox and local archive resists stale cloud overwrite while un-flushed
+        assert!(db::update_reading_progress(&conn, "doc_meta_1", 0.35).unwrap());
+        assert!(db::update_reading_progress(&conn, "doc_meta_1", 0.78).unwrap());
+        let prog_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM outbox_mutations WHERE entity_id = 'doc_meta_1' AND action = 'progress'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(prog_rows, 1, "Reading progress outbox entries must coalesce to 1 per doc");
+
+        db::move_documents(&mut conn, &["doc_meta_1".to_string()], "archive").unwrap();
+        // Simulate stale cloud list response still saying "new" before outbox flushes
+        db::upsert_documents_batch(
+            &mut conn,
+            &[db::DocumentInput {
+                id: "doc_meta_1".to_string(),
+                title: Some("新标题".to_string()),
+                location: Some("new".to_string()),
+                category: Some("article".to_string()),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let after_stale = db::get_document_full(&conn, "doc_meta_1").unwrap().unwrap();
+        assert_eq!(
+            after_stale.meta.location, "archive",
+            "Pending local archive must not be overwritten by stale cloud pull"
+        );
+        assert!((after_stale.meta.reading_progress - 0.78).abs() < 0.002);
+
         let _ = std::fs::remove_file(&tmp_db);
     }
 }

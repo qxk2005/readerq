@@ -52,7 +52,8 @@ class _AdaptiveWorkspaceShellState
   final GlobalKey _sharedDuoZenKey = GlobalKey();
   final GlobalKey _sharedDuoReviewKey = GlobalKey();
   StreamSubscription<DuoNativeCommand>? _duoCommandSub;
-  String? _autoPreloadedFilterKey;
+  AppLifecycleListener? _lifecycleListener;
+  bool _didInitialDeltaSync = false;
 
   bool get _isMacOS => !kIsWeb && Platform.isMacOS;
 
@@ -62,12 +63,36 @@ class _AdaptiveWorkspaceShellState
     IosDuoShellService.instance.initialize();
     _duoCommandSub =
         IosDuoShellService.instance.commands.listen(_handleDuoNativeCommand);
+    _lifecycleListener = AppLifecycleListener(
+      onResume: () => unawaited(_runSilentRealtimeSync()),
+      onInactive: () =>
+          unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow()),
+      onPause: () =>
+          unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow()),
+    );
   }
 
   @override
   void dispose() {
+    _lifecycleListener?.dispose();
     _duoCommandSub?.cancel();
     super.dispose();
+  }
+
+  Future<void> _runSilentRealtimeSync() async {
+    if (!mounted || !ReaderQCoreBridge.instance.isInitialized) return;
+    if (ref.read(syncControllerProvider).isSyncing) {
+      await RealtimeSyncCoordinator.instance.flushOutboxNow();
+      return;
+    }
+    final updated = await RealtimeSyncCoordinator.instance.syncRealtimeDelta();
+    if (!mounted) return;
+    if (updated > 0) {
+      ref.read(libraryRefreshTickProvider.notifier).state++;
+      unawaited(
+        ref.read(activeDocumentProvider.notifier).reloadActiveMetaSilently(),
+      );
+    }
   }
 
   void _dismissAnyModalRoutes() {
@@ -111,7 +136,6 @@ class _AdaptiveWorkspaceShellState
           if (prevTab != 'library') {
             ref.read(activeDocumentProvider.notifier).selectDocument(null);
           }
-          _autoPreloadedFilterKey = null;
         }
         break;
 
@@ -186,19 +210,37 @@ class _AdaptiveWorkspaceShellState
 
       case 'move_doc':
         final loc = (cmd.payload['location'] ?? 'archive').toString();
-        final docId = ref.read(activeDocumentProvider).selectedId;
-        if (docId != null && docId.isNotEmpty) {
-          ref
-              .read(documentListProvider.notifier)
-              .moveDocumentsOptimistic([docId], loc);
-          final label = loc == 'later' ? '稍后读' : '归档';
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('已移至$label'),
-              duration: const Duration(milliseconds: 1400),
-              behavior: SnackBarBehavior.floating,
+        final activeState = ref.read(activeDocumentProvider);
+        DocumentMeta? targetMeta = activeState.doc?.meta;
+        if (targetMeta == null && activeState.selectedId != null) {
+          for (final item in ref.read(documentListProvider).items) {
+            if (item.id == activeState.selectedId) {
+              targetMeta = item;
+              break;
+            }
+          }
+        }
+        if (targetMeta != null) {
+          final isSplit =
+              duoState.isUnfolded || MediaQuery.sizeOf(context).width >= 620;
+          unawaited(
+            triageOpenDocument(
+              ref,
+              doc: targetMeta,
+              targetLocation: loc,
+              isSplitTwoPaneStage: isSplit,
             ),
           );
+          if (loc != 'archive' && loc != 'trash') {
+            final label = loc == 'later' ? '稍后读' : '收件箱';
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('已切换至「$label」并实时同步'),
+                duration: const Duration(milliseconds: 1100),
+                behavior: SnackBarBehavior.floating,
+              ),
+            );
+          }
         }
         break;
 
@@ -541,46 +583,7 @@ class _AdaptiveWorkspaceShellState
       ref.read(activeDocumentProvider.notifier).selectDocument(null);
     } else if (prevTab != 'library') {
       ref.read(activeDocumentProvider.notifier).selectDocument(null);
-      _autoPreloadedFilterKey = null;
     }
-  }
-
-  void _ensureDuoUnfoldContinuity({
-    required bool isBookSplitDevice,
-    required WorkspaceFilter filter,
-    required ActiveDocumentState activeDoc,
-    required bool isScreenWideUnfolded,
-  }) {
-    if (!isBookSplitDevice || !isScreenWideUnfolded) {
-      _autoPreloadedFilterKey = null;
-      return;
-    }
-    // Only Library (`library`) auto-preloads a right-page article when unfolded;
-    // Home (`home`) stays a full-width multi-column Discovery Gallery until a card is tapped.
-    final isListBackedTab = filter.navTab == 'library';
-    if (!isListBackedTab || activeDoc.selectedId != null) {
-      return;
-    }
-
-    final listItems = ref.read(documentListProvider).items;
-    if (listItems.isEmpty) return;
-
-    final filterKey =
-        '${filter.navTab}|${filter.location}|${filter.category}|${filter.tag}|${filter.search}';
-    if (_autoPreloadedFilterKey == filterKey) return;
-    _autoPreloadedFilterKey = filterKey;
-
-    final lastId = ref.read(lastReadDocumentIdProvider);
-    final targetId = (lastId != null && listItems.any((d) => d.id == lastId))
-        ? lastId
-        : listItems.first.id;
-
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      if (ref.read(activeDocumentProvider).selectedId == null) {
-        ref.read(activeDocumentProvider.notifier).selectDocument(targetId);
-      }
-    });
   }
 
   Widget _buildAdaptiveBody({
@@ -598,6 +601,18 @@ class _AdaptiveWorkspaceShellState
     required bool duoPickerMode,
     required bool duoLeftCollapsed,
   }) {
+    final hasReadwiseToken = (settings.readwiseToken ?? '').trim().isNotEmpty;
+    if (!_didInitialDeltaSync &&
+        hasReadwiseToken &&
+        ReaderQCoreBridge.instance.isInitialized) {
+      _didInitialDeltaSync = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          unawaited(_runSilentRealtimeSync());
+        }
+      });
+    }
+
     final mq = MediaQuery.of(context);
     final size = mq.size;
     final features = mq.displayFeatures;
@@ -608,17 +623,6 @@ class _AdaptiveWorkspaceShellState
     final isDuoUnfolded =
         isIosDuoMode && (duoState.isUnfolded || size.width >= 620);
     final isAndroidFoldableBook = !isIosDuoMode && verticalHinge != null;
-
-    if (isIosDuoMode || isAndroidFoldableBook) {
-      // Keep watch on documentListProvider so unfolding onto inner screen auto-populates right page on Library tab
-      ref.watch(documentListProvider.select((s) => s.items.length));
-      _ensureDuoUnfoldContinuity(
-        isBookSplitDevice: true,
-        filter: filter,
-        activeDoc: activeDoc,
-        isScreenWideUnfolded: isIosDuoMode ? isDuoUnfolded : true,
-      );
-    }
 
     if (isIosDuoMode) {
       final isInReadingContext = activeDoc.selectedId != null;
@@ -649,30 +653,20 @@ class _AdaptiveWorkspaceShellState
 
     final activeArtwork =
         MasterpieceGalleryCatalog.resolveActiveArtwork(settings);
-    final bool isDuoFullStageBrowse = (filter.navTab == 'home' ||
-            filter.navTab == 'zen' ||
-            filter.navTab == 'review' ||
-            filter.navTab == 'settings') &&
-        activeDoc.selectedId == null;
-    final bool isAndroidFullStageBrowse = (filter.navTab == 'home' ||
-            filter.navTab == 'zen' ||
-            filter.navTab == 'review' ||
-            filter.navTab == 'settings' ||
-            filter.navTab == 'highlights') &&
-        activeDoc.selectedId == null;
+    final bool hasOpenArticle = activeDoc.selectedId != null;
+    // Isolate Masterpiece onto left page ONLY when an article is actively open (`hasOpenArticle`),
+    // so 120Hz scrolling on the right reading paper stays 100% opaque & flicker-free, while when NO article
+    // is open (`!hasOpenArticle`, e.g. right after Archive), Layer 0 renders one seamless Masterpiece behind
+    // both left `标准列表` and right transparent frosted-glass `"请选择下一篇您喜爱的文章"`!
     final bool isSplitBookWithIsolatedLeftCanvas = settings.isWallpaperEnabled &&
-        ((isIosDuoMode &&
-                isDuoUnfolded &&
-                !isDuoFullStageBrowse &&
-                !duoLeftCollapsed) ||
-            (isAndroidFoldableBook && !isAndroidFullStageBrowse));
+        hasOpenArticle &&
+        ((isIosDuoMode && isDuoUnfolded && !duoLeftCollapsed) ||
+            isAndroidFoldableBook);
     final bool showMasterpieceCanvas = settings.isWallpaperEnabled &&
-        (activeDoc.selectedId == null ||
+        (!hasOpenArticle ||
             (isIosDuoMode && isDuoUnfolded && !duoLeftCollapsed) ||
             isAndroidFoldableBook ||
             (!isIosDuoMode && !isCompactPhone));
-    // Never mount a full-screen Masterpiece layer behind the right-hand reading page during split-book reading!
-    // Instead, the left companion page mounts its own self-contained Masterpiece + BackdropFilter inside a single RepaintBoundary.
     final bool showRootFullBleedWallpaper =
         showMasterpieceCanvas && !isSplitBookWithIsolatedLeftCanvas;
 
@@ -964,13 +958,18 @@ class _AdaptiveWorkspaceShellState
       );
     }
 
+    final hasOpenArticle = activeDoc.selectedId != null;
+    final allowRightTransparentGlass =
+        !hasOpenArticle && settings.isWallpaperEnabled;
+
     final rightBookPage = MasterpieceGlassScope(
-      enabled: false,
+      enabled: allowRightTransparentGlass,
       glassOpacity: settings.wallpaperGlassOpacity,
       artwork: activeArtwork,
       wallpaperMode: settings.wallpaperMode,
       child: _DuoBookRightReadingStage(
         palette: palette,
+        allowTransparentGlass: allowRightTransparentGlass,
         inspectorTab: rightTab,
         onCloseInspector: () =>
             ref.read(rightInspectorTabProvider.notifier).state = null,
@@ -983,14 +982,18 @@ class _AdaptiveWorkspaceShellState
     );
 
     if (leftPageCollapsed) {
+      final collapsedBody = SafeArea(
+        bottom: false,
+        child: rightBookPage,
+      );
+      if (allowRightTransparentGlass) {
+        return ClipRect(child: collapsedBody);
+      }
       return ColoredBox(
         color: palette.background,
         child: ClipRect(
           child: RepaintBoundary(
-            child: SafeArea(
-              bottom: false,
-              child: rightBookPage,
-            ),
+            child: collapsedBody,
           ),
         ),
       );
@@ -1010,6 +1013,10 @@ class _AdaptiveWorkspaceShellState
         });
       },
     );
+
+    Widget wrapArticleRepaintBoundary(Widget child) {
+      return hasOpenArticle ? RepaintBoundary(child: child) : child;
+    }
 
     return LayoutBuilder(
       builder: (context, fullConstraints) {
@@ -1033,20 +1040,22 @@ class _AdaptiveWorkspaceShellState
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Expanded(
-                child: RepaintBoundary(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: palette.background,
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(
-                            alpha: palette.isDark ? 0.34 : 0.12,
+                child: wrapArticleRepaintBoundary(
+                  DecoratedBox(
+                    decoration: allowRightTransparentGlass
+                        ? const BoxDecoration(color: Colors.transparent)
+                        : BoxDecoration(
+                            color: palette.background,
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(
+                                  alpha: palette.isDark ? 0.34 : 0.12,
+                                ),
+                                blurRadius: 16,
+                                offset: const Offset(4, 0),
+                              ),
+                            ],
                           ),
-                          blurRadius: 16,
-                          offset: const Offset(4, 0),
-                        ),
-                      ],
-                    ),
                     child: ClipRect(
                       child: Padding(
                         padding: EdgeInsets.only(
@@ -1062,19 +1071,19 @@ class _AdaptiveWorkspaceShellState
               foldCreaseGutter,
               SizedBox(
                 width: rightCompanionWidth + mq.padding.right,
-                child: RepaintBoundary(
-                  child: ClipRect(
+                child: wrapArticleRepaintBoundary(
+                  ClipRect(
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
-                        if (settings.isWallpaperEnabled)
+                        if (hasOpenArticle && settings.isWallpaperEnabled)
                           IgnorePointer(
                             child: MasterpieceStageBackground(
                               artwork: activeArtwork,
                               palette: palette,
                             ),
                           )
-                        else
+                        else if (!settings.isWallpaperEnabled)
                           ColoredBox(color: palette.background),
                         Padding(
                           padding: EdgeInsets.only(
@@ -1103,19 +1112,19 @@ class _AdaptiveWorkspaceShellState
           children: [
             SizedBox(
               width: mq.padding.left + naturalLeftPageWidth,
-              child: RepaintBoundary(
-                child: ClipRect(
+              child: wrapArticleRepaintBoundary(
+                ClipRect(
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      if (settings.isWallpaperEnabled)
+                      if (hasOpenArticle && settings.isWallpaperEnabled)
                         IgnorePointer(
                           child: MasterpieceStageBackground(
                             artwork: activeArtwork,
                             palette: palette,
                           ),
                         )
-                      else
+                      else if (!settings.isWallpaperEnabled)
                         ColoredBox(color: palette.background),
                       Padding(
                         padding: EdgeInsets.only(
@@ -1131,20 +1140,22 @@ class _AdaptiveWorkspaceShellState
             ),
             foldCreaseGutter,
             Expanded(
-              child: RepaintBoundary(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: palette.background,
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: palette.isDark ? 0.34 : 0.12,
+              child: wrapArticleRepaintBoundary(
+                DecoratedBox(
+                  decoration: allowRightTransparentGlass
+                      ? const BoxDecoration(color: Colors.transparent)
+                      : BoxDecoration(
+                          color: palette.background,
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(
+                                alpha: palette.isDark ? 0.34 : 0.12,
+                              ),
+                              blurRadius: 16,
+                              offset: const Offset(-4, 0),
+                            ),
+                          ],
                         ),
-                        blurRadius: 16,
-                        offset: const Offset(-4, 0),
-                      ),
-                    ],
-                  ),
                   child: ClipRect(
                     child: Padding(
                       padding: EdgeInsets.only(
@@ -1310,23 +1321,27 @@ class _AdaptiveWorkspaceShellState
     }
 
     final companionPage = const DuoArticleCompanionPane();
+    final hasOpenArticle = activeDoc.selectedId != null;
+    final allowRightTransparentGlass =
+        !hasOpenArticle && settings.isWallpaperEnabled;
 
     final rightBookPage = MasterpieceGlassScope(
-      enabled: false,
+      enabled: allowRightTransparentGlass,
       glassOpacity: settings.wallpaperGlassOpacity,
       artwork: activeArtwork,
       wallpaperMode: settings.wallpaperMode,
       child: _DuoBookRightReadingStage(
         palette: palette,
+        allowTransparentGlass: allowRightTransparentGlass,
         inspectorTab: rightTab,
         onCloseInspector: () =>
             ref.read(rightInspectorTabProvider.notifier).state = null,
         readerPage: NativeReadingPane(
           key: ValueKey('foldable_reader_${activeDoc.selectedId ?? "none"}'),
           isFoldableTabletop: isTabletop,
-          onBack: activeDoc.selectedId != null
+          onBack: hasOpenArticle
               ? () =>
-                  ref.read(activeDocumentProvider.notifier).selectDocument(null)
+                   ref.read(activeDocumentProvider.notifier).selectDocument(null)
               : null,
         ),
       ),
@@ -1343,6 +1358,10 @@ class _AdaptiveWorkspaceShellState
         });
       },
     );
+
+    Widget wrapArticleRepaintBoundary(Widget child) {
+      return hasOpenArticle ? RepaintBoundary(child: child) : child;
+    }
 
     return LayoutBuilder(
       builder: (context, fullConstraints) {
@@ -1362,19 +1381,19 @@ class _AdaptiveWorkspaceShellState
           children: [
             SizedBox(
               width: mq.padding.left + naturalLeftWidth,
-              child: RepaintBoundary(
-                child: ClipRect(
+              child: wrapArticleRepaintBoundary(
+                ClipRect(
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      if (settings.isWallpaperEnabled)
+                      if (hasOpenArticle && settings.isWallpaperEnabled)
                         IgnorePointer(
                           child: MasterpieceStageBackground(
                             artwork: activeArtwork,
                             palette: palette,
                           ),
                         )
-                      else
+                      else if (!settings.isWallpaperEnabled)
                         ColoredBox(color: palette.background),
                       Padding(
                         padding: EdgeInsets.only(
@@ -1395,20 +1414,22 @@ class _AdaptiveWorkspaceShellState
             ),
             foldCreaseGutter,
             Expanded(
-              child: RepaintBoundary(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: palette.background,
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: palette.isDark ? 0.34 : 0.12,
+              child: wrapArticleRepaintBoundary(
+                DecoratedBox(
+                  decoration: allowRightTransparentGlass
+                      ? const BoxDecoration(color: Colors.transparent)
+                      : BoxDecoration(
+                          color: palette.background,
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(
+                                alpha: palette.isDark ? 0.34 : 0.12,
+                              ),
+                              blurRadius: 16,
+                              offset: const Offset(-4, 0),
+                            ),
+                          ],
                         ),
-                        blurRadius: 16,
-                        offset: const Offset(-4, 0),
-                      ),
-                    ],
-                  ),
                   child: ClipRect(
                     child: Padding(
                       padding: EdgeInsets.only(
@@ -1428,12 +1449,16 @@ class _AdaptiveWorkspaceShellState
   }
 
   Widget _buildDesktopReadingStage({
+    required BuildContext context,
     required ReaderPalette palette,
+    required bool hasOpenArticle,
     required String? rightTab,
     required bool isTabletop,
     required double screenWidth,
     required VoidCallback? onBack,
   }) {
+    final glassScope = MasterpieceGlassScope.of(context);
+    final allowTransparentGlass = !hasOpenArticle && glassScope.enabled;
     final readerPane = NativeReadingPane(
       key: _sharedDuoReaderKey,
       isFoldableTabletop: isTabletop,
@@ -1442,11 +1467,15 @@ class _AdaptiveWorkspaceShellState
     if (screenWidth < 980) {
       return _DuoBookRightReadingStage(
         palette: palette,
+        allowTransparentGlass: allowTransparentGlass,
         inspectorTab: rightTab,
         onCloseInspector: () =>
             ref.read(rightInspectorTabProvider.notifier).state = null,
         readerPage: readerPane,
       );
+    }
+    if (allowTransparentGlass) {
+      return readerPane;
     }
     return MasterpieceGlassScope(
       enabled: false,
@@ -1574,7 +1603,9 @@ class _AdaptiveWorkspaceShellState
                   child: switch (filter.navTab) {
                     'zen' => activeDoc.selectedId != null
                         ? _buildDesktopReadingStage(
+                            context: context,
                             palette: palette,
+                            hasOpenArticle: true,
                             rightTab: rightTab,
                             isTabletop: isTabletop,
                             screenWidth: screenWidth,
@@ -1591,7 +1622,9 @@ class _AdaptiveWorkspaceShellState
                           ),
                     'review' => activeDoc.selectedId != null
                         ? _buildDesktopReadingStage(
+                            context: context,
                             palette: palette,
+                            hasOpenArticle: true,
                             rightTab: rightTab,
                             isTabletop: isTabletop,
                             screenWidth: screenWidth,
@@ -1610,7 +1643,9 @@ class _AdaptiveWorkspaceShellState
                       const InspectorPanels(initialTab: 'notebook'),
                     'home' => activeDoc.selectedId != null
                         ? _buildDesktopReadingStage(
+                            context: context,
                             palette: palette,
+                            hasOpenArticle: true,
                             rightTab: rightTab,
                             isTabletop: isTabletop,
                             screenWidth: screenWidth,
@@ -1632,7 +1667,9 @@ class _AdaptiveWorkspaceShellState
                                 .selectDocument(d.id),
                           )
                         : _buildDesktopReadingStage(
+                            context: context,
                             palette: palette,
+                            hasOpenArticle: activeDoc.selectedId != null,
                             rightTab: rightTab,
                             isTabletop: isTabletop,
                             screenWidth: screenWidth,
@@ -1692,39 +1729,47 @@ class _DuoBookRightReadingStage extends StatelessWidget {
   final Widget readerPage;
   final String? inspectorTab;
   final VoidCallback onCloseInspector;
+  final bool allowTransparentGlass;
 
   const _DuoBookRightReadingStage({
     required this.palette,
     required this.readerPage,
     required this.inspectorTab,
     required this.onCloseInspector,
+    this.allowTransparentGlass = false,
   });
 
   @override
   Widget build(BuildContext context) {
     final showInspector = inspectorTab != null;
+    final stackBody = Stack(
+      fit: StackFit.expand,
+      children: [
+        Offstage(
+          offstage: showInspector,
+          child: readerPage,
+        ),
+        if (showInspector)
+          Positioned.fill(
+            child: InspectorPanels(
+              key: const ValueKey('duo_right_inpane_inspector'),
+              initialTab: inspectorTab!,
+              onClose: onCloseInspector,
+            ),
+          ),
+      ],
+    );
+
+    if (allowTransparentGlass) {
+      return stackBody;
+    }
+
     return MasterpieceGlassScope(
       enabled: false,
       glassOpacity: 0.82,
       child: ColoredBox(
         color: palette.background,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            Offstage(
-              offstage: showInspector,
-              child: readerPage,
-            ),
-            if (showInspector)
-              Positioned.fill(
-                child: InspectorPanels(
-                  key: const ValueKey('duo_right_inpane_inspector'),
-                  initialTab: inspectorTab!,
-                  onClose: onCloseInspector,
-                ),
-              ),
-          ],
-        ),
+        child: stackBody,
       ),
     );
   }

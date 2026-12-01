@@ -55,6 +55,12 @@ void main() {
     ) as Map<String, dynamic>;
     expect(cachedModels['endpoint'], equals('https://tokenwell.net/v1/models'));
     expect(cachedModels['models'], isA<List>());
+
+    // Verify real-time state sync endpoint over live Rust async FFI
+    final rtRes = await ReaderQCoreBridge.instance
+        .invokeStream('sync_realtime_state')
+        .result as Map<String, dynamic>;
+    expect(rtRes['updated_docs'], equals(0));
   });
 
   test('AiModelCatalogHelper filters non-chat models and groups model families',
@@ -406,10 +412,188 @@ void main() {
       equals('hl_oss_img'),
     );
   });
+
+  testWidgets(
+      'Unfolded Archive exits to left 标准列表 + right transparent frosted-glass 请选择下一篇您喜爱的文章 with 1-tap Undo, while Folded Archive exits to 探索',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(951, 669);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const doc1 = DocumentMeta(
+      id: 'duo_triage_1',
+      title: '十人公司与智能体群：读懂 Spawn 的组织实验',
+      author: '小牛',
+      category: 'article',
+      location: 'new',
+      wordCount: 1500,
+      readingTime: '2 mins',
+      readingProgress: 0.66,
+      lastActivityAt: '2026-12-01T01:00:00Z',
+      highlightsCount: 1,
+      hasBody: true,
+      hasBlog: false,
+      hasSubtitles: false,
+      tags: ['AI原生组织'],
+    );
+    const doc2 = DocumentMeta(
+      id: 'duo_triage_2',
+      title: '第二篇待读深度好文：文明为什么需要一代代重新解释',
+      author: 'Joseph Heath',
+      category: 'article',
+      location: 'new',
+      wordCount: 2400,
+      readingTime: '4 mins',
+      readingProgress: 0.0,
+      lastActivityAt: '2026-12-01T00:30:00Z',
+      highlightsCount: 0,
+      hasBody: true,
+      hasBlog: false,
+      hasSubtitles: false,
+      tags: [],
+    );
+
+    final fullDoc1 = DocumentFull(
+      meta: doc1,
+      plainText: '一家公司的 AI 支出越高，就越先进吗？',
+      blocks: const [
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: '一家公司的 AI 支出越高，就越先进吗？',
+          charStart: 0,
+          charEnd: 20,
+        ),
+      ],
+      blogBlocks: const [],
+      highlights: const [],
+    );
+
+    late WidgetRef capturedRef;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith((ref) async => const LibraryStats(
+                totalDocuments: 2,
+                totalHighlights: 1,
+                totalTags: 1,
+              )),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          duoShellStateProvider.overrideWith(
+            (ref) => const DuoShellState(
+              isVerticalBarActive: true,
+              verticalBarEdge: 'trailing',
+              isUnfolded: true,
+              sceneWidth: 951,
+              sceneHeight: 669,
+            ),
+          ),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, const [doc1, doc2]),
+          ),
+          activeDocumentProvider.overrideWith(
+            (ref) => _SeededActiveDocumentNotifier(ref, {'duo_triage_1': fullDoc1}),
+          ),
+        ],
+        child: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(951, 669),
+            padding: EdgeInsets.only(right: 74, bottom: 12),
+          ),
+          child: Consumer(
+            builder: (context, ref, _) {
+              capturedRef = ref;
+              return const ReaderQApp();
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Open doc1 on unfolded inner screen
+    await capturedRef.read(activeDocumentProvider.notifier).selectDocument('duo_triage_1');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.textContaining('一家公司的 AI 支出越高'), findsOneWidget);
+
+    // 1. Clicking 稍后读 (`later`) updates status in-place WITHOUT exiting the open article
+    await triageOpenDocument(
+      capturedRef,
+      doc: doc1,
+      targetLocation: 'later',
+      isSplitTwoPaneStage: true,
+    );
+    await tester.pump();
+    expect(capturedRef.read(activeDocumentProvider).selectedId, equals('duo_triage_1'));
+    expect(capturedRef.read(activeDocumentProvider).doc?.meta.location, equals('later'));
+
+    // 2. Clicking 归档 (`archive`) on unfolded inner screen switches left pane to 标准列表 (`library`)
+    //    and right pane to transparent frosted-glass "请选择下一篇您喜爱的文章" + "撤销归档" capsule!
+    await triageOpenDocument(
+      capturedRef,
+      doc: doc1.copyWith(location: 'later'),
+      targetLocation: 'archive',
+      isSplitTwoPaneStage: true,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(capturedRef.read(activeDocumentProvider).selectedId, isNull);
+    expect(capturedRef.read(workspaceFilterProvider).navTab, equals('library'));
+    expect(find.text('请选择下一篇您喜爱的文章'), findsOneWidget);
+    expect(find.textContaining('撤销归档 · 回到《十人公司与智能体群'), findsOneWidget);
+    // Remaining unread doc2 is visible in the left 标准列表 ready to tap!
+    expect(find.textContaining('第二篇待读深度好文'), findsOneWidget);
+
+    // 3. Tapping 撤销归档 restores doc1 back to `later` and reopens it!
+    await tester.tap(find.textContaining('撤销归档 · 回到《十人公司与智能体群'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(capturedRef.read(activeDocumentProvider).selectedId, equals('duo_triage_1'));
+    expect(find.text('请选择下一篇您喜爱的文章'), findsNothing);
+
+    // 4. Clicking 归档 (`archive`) when folded (`isSplitTwoPaneStage: false`) routes to `home` (`探索`)
+    await triageOpenDocument(
+      capturedRef,
+      doc: doc1,
+      targetLocation: 'archive',
+      isSplitTwoPaneStage: false,
+    );
+    await tester.pump();
+    expect(capturedRef.read(activeDocumentProvider).selectedId, isNull);
+    expect(capturedRef.read(workspaceFilterProvider).navTab, equals('home'));
+  });
+}
+
+class _SeededActiveDocumentNotifier extends ActiveDocumentNotifier {
+  final Ref _testRef;
+  final Map<String, DocumentFull> _docs;
+  _SeededActiveDocumentNotifier(this._testRef, this._docs) : super(_testRef);
+
+  @override
+  Future<void> selectDocument(String? docId, {int? jumpToOffset}) async {
+    if (docId == null || docId.isEmpty) {
+      state = const ActiveDocumentState();
+      return;
+    }
+    _testRef.read(lastArchivedDocProvider.notifier).state = null;
+    final found = _docs[docId];
+    state = ActiveDocumentState(
+      selectedId: docId,
+      doc: found,
+      isLoadingBody: false,
+      pendingJumpHighlightCharOffset: jumpToOffset,
+    );
+  }
 }
 
 class _SeededDocumentListNotifier extends DocumentListNotifier {
-  _SeededDocumentListNotifier(super.ref, List<DocumentMeta> seeded) {
+  final Ref _testRef;
+  _SeededDocumentListNotifier(this._testRef, List<DocumentMeta> seeded)
+      : super(_testRef) {
     state = DocumentListState(
       items: seeded,
       isLoading: false,
@@ -419,4 +603,26 @@ class _SeededDocumentListNotifier extends DocumentListNotifier {
 
   @override
   Future<void> refresh() async {}
+
+  @override
+  Future<void> moveDocumentsOptimistic(
+      List<String> ids, String targetLocation) async {
+    final idSet = ids.toSet();
+    final filterLoc = _testRef.read(workspaceFilterProvider).location;
+    final shouldRemoveFromList = filterLoc == 'all'
+        ? (targetLocation == 'archive' || targetLocation == 'trash')
+        : filterLoc != targetLocation;
+    if (shouldRemoveFromList) {
+      state = state.copyWith(
+        items: state.items.where((d) => !idSet.contains(d.id)).toList(),
+      );
+    } else {
+      state = state.copyWith(
+        items: state.items
+            .map((d) =>
+                idSet.contains(d.id) ? d.copyWith(location: targetLocation) : d)
+            .toList(),
+      );
+    }
+  }
 }

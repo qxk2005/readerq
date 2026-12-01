@@ -547,12 +547,12 @@ class _DuoArticleCompanionPaneState
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
                       onTap: () {
-                        ref
-                            .read(documentListProvider.notifier)
-                            .moveDocumentsOptimistic([meta.id], locId);
-                        ref.read(activeDocumentProvider.notifier).selectDocument(
-                              meta.id,
-                            );
+                        triageOpenDocument(
+                          ref,
+                          doc: meta,
+                          targetLocation: locId,
+                          isSplitTwoPaneStage: true,
+                        );
                       },
                       child: Container(
                         padding: const EdgeInsets.symmetric(vertical: 6),

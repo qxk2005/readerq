@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' show ImageFilter;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/foundation.dart';
@@ -18,6 +19,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../models/reader_models.dart';
+import '../../services/ios_duo_shell_service.dart';
 import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
@@ -127,12 +129,23 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       _lastProgressSyncEpochMs = nowMs;
       _highestSyncedProgress = rawRatio;
       final docId = doc.meta.id;
-      unawaited(
-        ReaderQCoreBridge.instance.call('update_reading_progress', {
-          'id': docId,
-          'progress': rawRatio,
-        }),
-      );
+      ref.read(documentListProvider.notifier).updateLocalProgress(docId, rawRatio);
+      unawaited(() async {
+        final changed = await ReaderQCoreBridge.instance.call(
+          'update_reading_progress',
+          {
+            'id': docId,
+            'progress': rawRatio,
+          },
+        );
+        if (changed == true) {
+          if (rawRatio >= 0.98) {
+            unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
+          } else {
+            RealtimeSyncCoordinator.instance.scheduleProgressFlush();
+          }
+        }
+      }());
     }
   }
 
@@ -1584,23 +1597,29 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     DocumentFull doc,
     String targetLocation,
   ) async {
-    await ref
-        .read(documentListProvider.notifier)
-        .moveDocumentsOptimistic([doc.meta.id], targetLocation);
-    if (!mounted) return;
-    final label = switch (targetLocation) {
-      'new' => '收件箱',
-      'later' => '稍后读',
-      'archive' => '归档',
-      _ => targetLocation,
-    };
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('已将文档移至「$label」'),
-        duration: const Duration(milliseconds: 1200),
-        behavior: SnackBarBehavior.floating,
-      ),
+    final duoState = ref.read(duoShellStateProvider);
+    final isSplit = duoState.isUnfolded || MediaQuery.sizeOf(context).width >= 620;
+    await triageOpenDocument(
+      ref,
+      doc: doc.meta,
+      targetLocation: targetLocation,
+      isSplitTwoPaneStage: isSplit,
     );
+    if (!mounted) return;
+    if (targetLocation != 'archive' && targetLocation != 'trash') {
+      final label = switch (targetLocation) {
+        'new' => '收件箱',
+        'later' => '稍后读',
+        _ => targetLocation,
+      };
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('已切换至「$label」并实时同步'),
+          duration: const Duration(milliseconds: 1100),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
   }
 
   Widget _buildMainContentArea({
@@ -4171,213 +4190,135 @@ class _EmptyReaderGuide extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final statsAsync = ref.watch(libraryStatsProvider);
     final glassScope = MasterpieceGlassScope.of(context);
+    final archivedSnap = ref.watch(lastArchivedDocProvider);
 
-    return ColoredBox(
-      color: glassScope.enabled ? Colors.transparent : palette.background,
-      child: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(28),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 480),
-            child: FrostedGlassSurface(
-              palette: palette,
-              borderRadius: BorderRadius.circular(20),
-              padding: const EdgeInsets.all(28),
-              blurSigma: 24,
-              opacityBoost: 0.04,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                Container(
-                  width: 60,
-                  height: 60,
-                  decoration: BoxDecoration(
-                    color: palette.accentSoft,
-                    borderRadius: BorderRadius.circular(18),
-                  ),
-                  child: Icon(
-                    LucideIcons.bookOpen,
-                    size: 28,
-                    color: palette.accent,
-                  ),
+    final cardContent = ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 400),
+      child: FrostedGlassSurface(
+        palette: palette,
+        borderRadius: BorderRadius.circular(24),
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 32),
+        blurSigma: 28,
+        opacityBoost: -0.06,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 54,
+              height: 54,
+              decoration: BoxDecoration(
+                color: palette.accentSoft.withValues(alpha: 0.85),
+                borderRadius: BorderRadius.circular(17),
+                border: Border.all(
+                  color: palette.accent.withValues(alpha: 0.24),
                 ),
-                const SizedBox(height: 18),
-                Text(
-                  'ReaderQ 原生沉浸精读台',
-                  style: TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w800,
-                    color: palette.textPrimary,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  '从左侧列表选择任意文章或视频，即刻开启 120Hz 原生排版、LaTeX 公式渲染、首尾点选划线与 AI 深度博客体验。',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    height: 1.55,
-                    color: palette.textSecondary,
-                  ),
-                ),
-                const SizedBox(height: 20),
-                statsAsync.maybeWhen(
-                  data: (s) => Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 12,
-                    ),
-                    decoration: BoxDecoration(
-                      color: palette.surface,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: palette.border),
-                    ),
-                    child: Wrap(
-                      alignment: WrapAlignment.spaceEvenly,
-                      spacing: 12,
-                      runSpacing: 8,
-                      children: [
-                        _MiniStatColumn(
-                          value: '${s.totalDocuments}',
-                          label: '总馆藏文档',
-                          palette: palette,
-                        ),
-                        _MiniStatColumn(
-                          value: '${s.totalHighlights}',
-                          label: '精华划线',
-                          palette: palette,
-                        ),
-                        _MiniStatColumn(
-                          value: '${s.cachedBodiesCount}',
-                          label: '离线缓存正文',
-                          palette: palette,
-                        ),
-                      ],
-                    ),
-                  ),
-                  orElse: () => const SizedBox.shrink(),
-                ),
-                const SizedBox(height: 18),
-                Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: palette.surface,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: palette.border),
-                  ),
-                  child: Column(
-                    children: [
-                      _ShortcutHintRow(
-                        keys: 'J / K',
-                        desc: '快速切换上一篇 / 下一篇文档',
-                        palette: palette,
-                      ),
-                      const SizedBox(height: 8),
-                      _ShortcutHintRow(
-                        keys: '⌘K / Ctrl+K',
-                        desc: '唤出全局搜索与收录链接命令面板',
-                        palette: palette,
-                      ),
-                      const SizedBox(height: 8),
-                      _ShortcutHintRow(
-                        keys: '[  /  ]',
-                        desc: '折叠左侧导航栏 / 切换右侧 AI 与笔记栏',
-                        palette: palette,
-                      ),
-                    ],
-                  ),
-                ),
-              ],
+              ),
+              child: Icon(
+                LucideIcons.bookOpen,
+                size: 25,
+                color: palette.accent,
+              ),
             ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _MiniStatColumn extends StatelessWidget {
-  final String value;
-  final String label;
-  final ReaderPalette palette;
-
-  const _MiniStatColumn({
-    required this.value,
-    required this.label,
-    required this.palette,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(
-          value,
-          style: TextStyle(
-            fontSize: 17,
-            fontWeight: FontWeight.w800,
-            color: palette.accent,
-          ),
-        ),
-        const SizedBox(height: 2),
-        Text(
-          label,
-          style: TextStyle(fontSize: 11.5, color: palette.textMuted),
-        ),
-      ],
-    );
-  }
-}
-
-class _ShortcutHintRow extends StatelessWidget {
-  final String keys;
-  final String desc;
-  final ReaderPalette palette;
-
-  const _ShortcutHintRow({
-    required this.keys,
-    required this.desc,
-    required this.palette,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Flexible(
-          flex: 0,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-            decoration: BoxDecoration(
-              color: palette.surfaceElevated,
-              borderRadius: BorderRadius.circular(5),
-              border: Border.all(color: palette.border),
-            ),
-            child: Text(
-              keys,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+            const SizedBox(height: 18),
+            Text(
+              '请选择下一篇您喜爱的文章',
+              textAlign: TextAlign.center,
               style: TextStyle(
-                fontSize: 11,
-                fontFamily: 'monospace',
+                fontSize: 18.5,
+                height: 1.35,
+                letterSpacing: -0.2,
                 fontWeight: FontWeight.w700,
                 color: palette.textPrimary,
               ),
             ),
+            const SizedBox(height: 8),
+            Text(
+              '在左侧列表中轻点任意文章，即刻开启沉浸阅读',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 13,
+                height: 1.5,
+                color: palette.textSecondary,
+              ),
+            ),
+            if (archivedSnap != null) ...[
+              const SizedBox(height: 18),
+              Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: () => undoLastArchivedDocument(ref),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 7,
+                    ),
+                    decoration: BoxDecoration(
+                      color: palette.accentSoft.withValues(alpha: 0.78),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: palette.accent.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          LucideIcons.undo2,
+                          size: 13.5,
+                          color: palette.accent,
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            '撤销归档 · 回到《${archivedSnap.title}》',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: palette.accent,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+
+    if (!glassScope.enabled) {
+      return ColoredBox(
+        color: palette.background,
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(28),
+            child: cardContent,
           ),
         ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Text(
-            desc,
-            style: TextStyle(fontSize: 12, color: palette.textSecondary),
+      );
+    }
+
+    // Genuine transparent frosted-glass stage over the live World Masterpiece canvas!
+    return ClipRect(
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+        child: ColoredBox(
+          color: palette.glassFill(glassScope.glassOpacity * 0.36),
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(28),
+              child: cardContent,
+            ),
           ),
         ),
-      ],
+      ),
     );
   }
 }

@@ -513,6 +513,27 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
             itemBuilder: (context, index) {
               final doc = listState.items[index];
               final isSelected = doc.id == selectedDocId;
+              void handleQuickMove(String loc) {
+                if (isSelected && (loc == 'archive' || loc == 'trash')) {
+                  triageOpenDocument(
+                    ref,
+                    doc: doc,
+                    targetLocation: loc,
+                    isSplitTwoPaneStage:
+                        MediaQuery.sizeOf(context).width >= 620,
+                  );
+                } else {
+                  if (isSelected) {
+                    ref
+                        .read(activeDocumentProvider.notifier)
+                        .setLocalMetaLocation(loc);
+                  }
+                  ref
+                      .read(documentListProvider.notifier)
+                      .moveDocumentsOptimistic([doc.id], loc);
+                }
+              }
+
               if (isSlim) {
                 return _SlimDocumentRow(
                   key: ValueKey('slim_${doc.id}'),
@@ -520,9 +541,7 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
                   isSelected: isSelected,
                   palette: palette,
                   onTap: () => _handleSelectDocument(doc),
-                  onMove: (loc) => ref
-                      .read(documentListProvider.notifier)
-                      .moveDocumentsOptimistic([doc.id], loc),
+                  onMove: handleQuickMove,
                 );
               }
               return _FullDocumentCard(
@@ -536,9 +555,7 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
                         (s) => s.copyWith(tag: tag),
                       );
                 },
-                onMove: (loc) => ref
-                    .read(documentListProvider.notifier)
-                    .moveDocumentsOptimistic([doc.id], loc),
+                onMove: handleQuickMove,
               );
             },
           ),

@@ -386,7 +386,16 @@ pub fn upsert_documents_batch(
                 author = COALESCE(excluded.author, documents_meta.author),
                 source = COALESCE(excluded.source, documents_meta.source),
                 category = CASE WHEN documents_meta.has_subtitles = 1 THEN 'video' ELSE excluded.category END,
-                location = COALESCE(excluded.location, documents_meta.location),
+                location = CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM outbox_mutations m
+                        WHERE m.entity_type = 'document'
+                          AND m.entity_id = documents_meta.id
+                          AND m.action = 'move'
+                          AND m.retry_count < 5
+                    ) THEN documents_meta.location
+                    ELSE COALESCE(excluded.location, documents_meta.location)
+                END,
                 site_name = COALESCE(excluded.site_name, documents_meta.site_name),
                 word_count = CASE WHEN excluded.word_count > 0 THEN excluded.word_count ELSE documents_meta.word_count END,
                 reading_time = COALESCE(excluded.reading_time, documents_meta.reading_time),
@@ -1381,13 +1390,52 @@ pub fn enqueue_outbox_mutation(
     Ok(())
 }
 
-pub fn update_reading_progress(conn: &Connection, doc_id: &str, progress: f64) -> Result<()> {
+pub fn update_reading_progress(conn: &Connection, doc_id: &str, progress: f64) -> Result<bool> {
+    if doc_id.trim().is_empty() {
+        return Ok(false);
+    }
     let clamped = progress.clamp(0.0, 1.0);
+    let existing_prog: Option<f64> = conn
+        .query_row(
+            "SELECT reading_progress FROM documents_meta WHERE id = ?1",
+            params![doc_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(cur) = existing_prog else {
+        return Ok(false);
+    };
+    if clamped <= cur + 0.004 && !(clamped >= 0.99 && cur < 0.99) {
+        return Ok(false);
+    }
+
+    let now = Utc::now().to_rfc3339();
     conn.execute(
-        "UPDATE documents_meta SET reading_progress = MAX(reading_progress, ?2) WHERE id = ?1",
-        params![doc_id, clamped],
+        "UPDATE documents_meta SET reading_progress = MAX(reading_progress, ?2), last_activity_at = ?3 WHERE id = ?1",
+        params![doc_id, clamped, now],
     )?;
-    Ok(())
+
+    if !doc_id.starts_with("rw_book_") {
+        let rounded = (clamped * 1000.0).round() / 1000.0;
+        let _ = conn.execute(
+            "DELETE FROM outbox_mutations WHERE entity_type = 'document' AND entity_id = ?1 AND action = 'progress'",
+            params![doc_id],
+        );
+        let _ = conn.execute(
+            "INSERT INTO outbox_mutations (entity_type, entity_id, action, payload_json, created_at)
+             VALUES ('document', ?1, 'progress', ?2, ?3)",
+            params![
+                doc_id,
+                serde_json::json!({
+                    "reading_progress": rounded,
+                    "seen": true
+                })
+                .to_string(),
+                now
+            ],
+        );
+    }
+    Ok(true)
 }
 
 pub fn update_document_metadata(
@@ -1579,10 +1627,22 @@ pub fn move_documents(conn: &mut Connection, ids: &[String], location: &str) -> 
             params![id, location, now],
         )?;
         tx.execute(
-            "INSERT INTO outbox_mutations (entity_type, entity_id, action, payload_json, created_at)
-             VALUES ('document', ?1, 'move', ?2, ?3)",
-            params![id, serde_json::json!({ "location": location }).to_string(), now],
+            "DELETE FROM outbox_mutations WHERE entity_type = 'document' AND entity_id = ?1 AND action = 'move'",
+            params![id],
         )?;
+        if matches!(location, "new" | "later" | "archive" | "feed") && !id.starts_with("rw_book_")
+        {
+            let payload = if location == "archive" {
+                serde_json::json!({ "location": location, "seen": true })
+            } else {
+                serde_json::json!({ "location": location })
+            };
+            tx.execute(
+                "INSERT INTO outbox_mutations (entity_type, entity_id, action, payload_json, created_at)
+                 VALUES ('document', ?1, 'move', ?2, ?3)",
+                params![id, payload.to_string(), now],
+            )?;
+        }
     }
     tx.commit()?;
     Ok(ids.len())
