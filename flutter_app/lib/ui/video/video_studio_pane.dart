@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
@@ -215,14 +216,14 @@ class VideoPlayerSession {
       // 3) Pure Cinema CSS pins `.html5-video-player` to 100% of our 16:9 viewport and hides all page clutter!
       ctrl.loadRequest(
         Uri.parse(
-          'https://m.youtube.com/watch?v=${spec.videoId}&playsinline=1',
+          'https://m.youtube.com/watch?v=${spec.videoId}&playsinline=1&autoplay=1',
         ),
       );
     } else if (spec.provider == 'bilibili' && spec.videoId != null) {
       final safeBv = spec.videoId!.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '');
       ctrl.loadRequest(
         Uri.parse(
-          'https://player.bilibili.com/player.html?bvid=$safeBv&high_quality=1&danmaku=0&autoplay=0',
+          'https://player.bilibili.com/player.html?bvid=$safeBv&high_quality=1&danmaku=0&autoplay=1',
         ),
       );
     } else {
@@ -281,20 +282,21 @@ class VideoPlayerSession {
                 html, body {
                   margin: 0 !important;
                   padding: 0 !important;
-                  width: 100% !important;
-                  height: 100% !important;
-                  max-height: 100% !important;
+                  width: 100vw !important;
+                  height: 100vh !important;
                   overflow: hidden !important;
                   background: #000 !important;
                   overscroll-behavior: none !important;
                 }
+                ytm-header,
                 ytm-mobile-topbar-renderer,
                 .mobile-topbar-header,
                 #header-bar,
                 ytm-pivot-bar-renderer,
+                .player-placeholder-wrapper,
+                #player-cinematics-container,
                 ytm-slim-video-metadata-section-renderer,
                 ytm-item-section-renderer,
-                ytm-single-column-watch-next-results-renderer > *:not(ytm-player-microformat-renderer),
                 ytm-comment-teaser-renderer,
                 .related-chips-slot-wrapper,
                 ytm-mealbar-promo-renderer,
@@ -306,16 +308,9 @@ class VideoPlayerSession {
                 .ytm-autonav-bar,
                 a[href*="vnd.youtube"] {
                   display: none !important;
-                  visibility: hidden !important;
-                  height: 0 !important;
-                  max-height: 0 !important;
                   pointer-events: none !important;
                 }
-                #player-container-id,
-                .player-container,
-                #player,
-                #movie_player,
-                .html5-video-player {
+                #player-container-id {
                   position: fixed !important;
                   inset: 0 !important;
                   top: 0 !important;
@@ -328,16 +323,44 @@ class VideoPlayerSession {
                   max-height: 100vh !important;
                   padding: 0 !important;
                   margin: 0 !important;
-                  z-index: 2147483640 !important;
+                  z-index: 9999 !important;
                   background: #000 !important;
                 }
-                video.html5-main-video, video {
+                #player-container-id > #player,
+                #movie_player,
+                #movie_player .html5-video-container {
+                  position: absolute !important;
+                  top: 0 !important;
+                  left: 0 !important;
+                  right: 0 !important;
+                  bottom: 0 !important;
                   width: 100% !important;
                   height: 100% !important;
+                  max-width: 100% !important;
+                  max-height: 100% !important;
+                  padding: 0 !important;
+                  padding-bottom: 0 !important;
+                  margin: 0 !important;
+                  background: transparent !important;
+                }
+                #movie_player video.html5-main-video,
+                #player-container-id video,
+                video {
+                  position: absolute !important;
+                  top: 0px !important;
+                  left: 0px !important;
+                  width: 100% !important;
+                  height: 100% !important;
+                  max-width: 100% !important;
+                  max-height: 100% !important;
                   object-fit: contain !important;
+                  visibility: visible !important;
+                  opacity: 1 !important;
+                  transform: none !important;
                 }
               `;
               (document.head || document.documentElement).appendChild(st);
+              try { window.dispatchEvent(new Event('resize')); } catch (e) {}
             }
             if ($isBili && !document.getElementById('rq-bili-pure-cinema')) {
               var bst = document.createElement('style');
@@ -350,8 +373,34 @@ class VideoPlayerSession {
             }
             var vids = document.querySelectorAll('video');
             for (var i = 0; i < vids.length; i++) {
-              vids[i].setAttribute('playsinline', '');
-              vids[i].setAttribute('webkit-playsinline', '');
+              var vd = vids[i];
+              if (!vd.hasAttribute('playsinline')) vd.setAttribute('playsinline', '');
+              if (!vd.hasAttribute('webkit-playsinline')) vd.setAttribute('webkit-playsinline', '');
+              if (vd.style.getPropertyValue('top') !== '0px') {
+                vd.style.setProperty('top', '0px', 'important');
+              }
+              if (vd.style.getPropertyValue('left') !== '0px') {
+                vd.style.setProperty('left', '0px', 'important');
+              }
+              if (vd.style.getPropertyValue('width') !== '100%') {
+                vd.style.setProperty('width', '100%', 'important');
+              }
+              if (vd.style.getPropertyValue('height') !== '100%') {
+                vd.style.setProperty('height', '100%', 'important');
+              }
+              if (vd.readyState >= 2 || vd.currentTime > 0.05) {
+                var thumb = document.getElementById('player-thumbnail-overlay');
+                if (thumb && thumb.style.display !== 'none') {
+                  thumb.style.display = 'none';
+                }
+              }
+              if (!window.__rqAutoStarted && vd.readyState >= 1) {
+                window.__rqAutoStarted = true;
+                vd.muted = false;
+                if (vd.paused && vd.play) {
+                  vd.play().catch(function() {});
+                }
+              }
             }
           }
 
@@ -572,11 +621,14 @@ class _VideoCinemaPlayerCardState extends ConsumerState<VideoCinemaPlayerCard> {
 
     final Widget viewportContent =
         _session.webViewAvailable && _session.webController != null
-            ? RepaintBoundary(
-                child: WebViewWidget(
-                  key: ValueKey('cinema_wv_${widget.doc.meta.id}'),
-                  controller: _session.webController!,
-                ),
+            ? WebViewWidget(
+                key: ValueKey('cinema_wv_${widget.doc.meta.id}'),
+                controller: _session.webController!,
+                gestureRecognizers: <Factory<OneSequenceGestureRecognizer>>{
+                  Factory<EagerGestureRecognizer>(
+                    () => EagerGestureRecognizer(),
+                  ),
+                },
               )
             : _buildDesktopFallbackCover(palette);
 
@@ -1273,6 +1325,7 @@ Future<void> showVideoAccountLoginSheet(
   await showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
+    enableDrag: false,
     useSafeArea: true,
     backgroundColor: Colors.transparent,
     builder: (ctx) => _VideoMemberAccountLoginSheet(
@@ -1334,9 +1387,11 @@ class _VideoMemberAccountLoginSheetState
               }
               return NavigationDecision.navigate;
             },
+            onPageStarted: (_) => _injectAuthScrollEnhancer(),
             onPageFinished: (url) async {
               if (!mounted) return;
               setState(() => _currentUrl = url);
+              await _injectAuthScrollEnhancer();
               await _probeAuthStatus();
             },
           ),
@@ -1347,6 +1402,61 @@ class _VideoMemberAccountLoginSheetState
     } catch (_) {
       _authCtrl = null;
     }
+  }
+
+  /// Ensures compact bottom-sheet viewports (such as folded `iPhone duo` 466x678)
+  /// can smoothly scroll all the way down to Google's "继续 / 尝试其他方式" buttons,
+  /// and makes Google's floating blue downward-arrow button reliably scroll to the action bar!
+  Future<void> _injectAuthScrollEnhancer() async {
+    final c = _authCtrl;
+    if (c == null) return;
+    try {
+      await c.runJavaScript('''
+        (function() {
+          if (!document.getElementById('rq-auth-scroll-fix')) {
+            var st = document.createElement('style');
+            st.id = 'rq-auth-scroll-fix';
+            st.textContent = `
+              html, body {
+                overflow-y: auto !important;
+                -webkit-overflow-scrolling: touch !important;
+                height: auto !important;
+                min-height: 100% !important;
+                touch-action: pan-y pan-x !important;
+              }
+              body {
+                padding-bottom: 96px !important;
+              }
+            `;
+            (document.head || document.documentElement).appendChild(st);
+          }
+          if (!window.__rqDownArrowHooked) {
+            window.__rqDownArrowHooked = true;
+            document.addEventListener('click', function(ev) {
+              var t = ev.target;
+              if (!t || !t.closest) return;
+              var btn = t.closest('[jsname="B34EJ"], [jscontroller*="scroll"], button, [role="button"]');
+              if (!btn) return;
+              // Detect Google's circular downward scroll-more indicator (contains an SVG arrow with no text label)
+              var txt = (btn.innerText || btn.textContent || '').trim();
+              if (txt.length === 0 && btn.querySelector('svg')) {
+                var rect = btn.getBoundingClientRect();
+                if (rect.width >= 28 && rect.width <= 84 && rect.bottom > window.innerHeight * 0.55) {
+                  window.scrollBy({ top: 340, behavior: 'smooth' });
+                  var scrollers = document.querySelectorAll('div, c-wiz, main, section');
+                  for (var i = 0; i < scrollers.length; i++) {
+                    var el = scrollers[i];
+                    if (el.scrollHeight > el.clientHeight + 20) {
+                      el.scrollBy({ top: 340, behavior: 'smooth' });
+                    }
+                  }
+                }
+              }
+            }, true);
+          }
+        })();
+      ''');
+    } catch (_) {}
   }
 
   void _switchSite(String nextSite) {
@@ -1417,144 +1527,148 @@ class _VideoMemberAccountLoginSheetState
   @override
   Widget build(BuildContext context) {
     final palette = ref.watch(paletteProvider);
-    final h = MediaQuery.sizeOf(context).height * 0.88;
+    final screenSize = MediaQuery.sizeOf(context);
+    final isCompactSheet = screenSize.height < 760 || screenSize.width < 520;
+    final h = screenSize.height * (isCompactSheet ? 0.92 : 0.88);
+    final bottomKeyboard = MediaQuery.viewInsetsOf(context).bottom;
 
-    return Container(
-      height: h,
-      decoration: BoxDecoration(
-        color: palette.surface,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
-        border: Border.all(color: palette.border),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // Top Header Bar
-          Container(
-            padding: const EdgeInsets.fromLTRB(16, 12, 12, 10),
-            decoration: BoxDecoration(
-              color: palette.surfaceElevated,
-              border: Border(bottom: BorderSide(color: palette.border)),
-            ),
-            child: Wrap(
-              spacing: 10,
-              runSpacing: 8,
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(3),
-                      decoration: BoxDecoration(
-                        color: palette.surface,
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(color: palette.border),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          _buildSitePill(
-                            label: 'YouTube 会员',
-                            selected: _site == 'youtube',
-                            palette: palette,
-                            onTap: () => _switchSite('youtube'),
-                          ),
-                          _buildSitePill(
-                            label: '哔哩哔哩',
-                            selected: _site == 'bilibili',
-                            palette: palette,
-                            onTap: () => _switchSite('bilibili'),
-                          ),
-                        ],
-                      ),
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomKeyboard),
+      child: Container(
+        height: h,
+        decoration: BoxDecoration(
+          color: palette.surface,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+          border: Border.all(color: palette.border),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Slim Single-Row Top Header Bar (never wraps onto 2 tall rows on folded outer screen!)
+            Container(
+              height: 48,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              decoration: BoxDecoration(
+                color: palette.surfaceElevated,
+                border: Border(bottom: BorderSide(color: palette.border)),
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(2.5),
+                    decoration: BoxDecoration(
+                      color: palette.surface,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: palette.border),
                     ),
-                    const SizedBox(width: 8),
-                    if (_detectedSignedIn)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF16A34A).withValues(alpha: 0.14),
-                          borderRadius: BorderRadius.circular(999),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _buildSitePill(
+                          label: isCompactSheet ? 'YouTube' : 'YouTube 会员',
+                          selected: _site == 'youtube',
+                          palette: palette,
+                          onTap: () => _switchSite('youtube'),
                         ),
-                        child: const Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(LucideIcons.check,
-                                size: 12, color: Color(0xFF16A34A)),
-                            SizedBox(width: 4),
-                            Text(
-                              '已登录免广告',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w700,
-                                color: Color(0xFF16A34A),
-                              ),
-                            ),
-                          ],
+                        _buildSitePill(
+                          label: '哔哩哔哩',
+                          selected: _site == 'bilibili',
+                          palette: palette,
+                          onTap: () => _switchSite('bilibili'),
                         ),
-                      ),
-                  ],
-                ),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (_detectedSignedIn || _currentUrl.contains('youtube.com'))
-                      TextButton(
-                        onPressed: () =>
-                            _authCtrl?.loadRequest(Uri.parse(_ytLoginUrl)),
-                        child: Text(
-                          '切换账号',
-                          style: TextStyle(
-                              fontSize: 12.5, color: palette.textSecondary),
-                        ),
-                      ),
-                    IconButton(
-                      tooltip: '退出并清除登录态',
-                      visualDensity: VisualDensity.compact,
-                      onPressed: _signOutAllCookies,
-                      icon: Icon(LucideIcons.logOut,
-                          size: 16, color: palette.textMuted),
-                    ),
-                    const SizedBox(width: 4),
-                    ShadButton(
-                      size: ShadButtonSize.sm,
-                      onPressed: _finishAndReloadPlayer,
-                      child: const Text('完成并应用'),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-
-          // Helper Note
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
-            color: palette.background,
-            child: Text(
-              _site == 'youtube'
-                  ? '在下方直接登录您的 Google / YouTube Premium 账号，登录态将持久保存在本地安全沙盒，视频文章自动享受无广告与高码率播放。'
-                  : '在下方登录哔哩哔哩账号后点击右上角「完成并应用」，即可开启高画质免弹窗播放。',
-              style: TextStyle(fontSize: 11.5, color: palette.textSecondary),
-            ),
-          ),
-
-          // Interactive First-Party Login WebView
-          Expanded(
-            child: _authCtrl != null
-                ? WebViewWidget(controller: _authCtrl!)
-                : Center(
-                    child: Text(
-                      '当前桌面端暂未挂载内嵌 WebView，请在移动端或 macOS 端登录。',
-                      style: TextStyle(color: palette.textMuted),
+                      ],
                     ),
                   ),
-          ),
-        ],
+                  if (_detectedSignedIn && !isCompactSheet) ...[
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF16A34A).withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: const Text(
+                        '✓ 已登录',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF16A34A),
+                        ),
+                      ),
+                    ),
+                  ],
+                  const Spacer(),
+                  if (_detectedSignedIn || _currentUrl.contains('youtube.com'))
+                    IconButton(
+                      tooltip: '重新打开登录入口 / 切换账号',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () =>
+                          _authCtrl?.loadRequest(Uri.parse(_ytLoginUrl)),
+                      icon: Icon(LucideIcons.userRoundPlus,
+                          size: 15, color: palette.textSecondary),
+                    ),
+                  IconButton(
+                    tooltip: '退出并清除登录态',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _signOutAllCookies,
+                    icon: Icon(LucideIcons.logOut,
+                        size: 15, color: palette.textMuted),
+                  ),
+                  const SizedBox(width: 2),
+                  ShadButton(
+                    size: ShadButtonSize.sm,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    onPressed: _finishAndReloadPlayer,
+                    child: Text(isCompactSheet ? '完成' : '完成并应用'),
+                  ),
+                  const SizedBox(width: 2),
+                  IconButton(
+                    tooltip: '关闭弹窗',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: Icon(LucideIcons.x,
+                        size: 16, color: palette.textSecondary),
+                  ),
+                ],
+              ),
+            ),
+
+            // Helper Note (shown only on tall screens so folded 466x678 screen gets 100% viewport height for Google buttons!)
+            if (!isCompactSheet)
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
+                color: palette.background,
+                child: Text(
+                  _site == 'youtube'
+                      ? '在下方直接登录您的 Google / YouTube Premium 账号，登录态将持久保存在本地安全沙盒，视频文章自动享受无广告与高码率播放。'
+                      : '在下方登录哔哩哔哩账号后点击右上角「完成并应用」，即可开启高画质免弹窗播放。',
+                  style: TextStyle(fontSize: 11.5, color: palette.textSecondary),
+                ),
+              ),
+
+            // Interactive First-Party Login WebView with EagerGestureRecognizer (100% native touch scrolling & tap response!)
+            Expanded(
+              child: _authCtrl != null
+                  ? WebViewWidget(
+                      controller: _authCtrl!,
+                      gestureRecognizers: <Factory<OneSequenceGestureRecognizer>>{
+                        Factory<EagerGestureRecognizer>(
+                          () => EagerGestureRecognizer(),
+                        ),
+                      },
+                    )
+                  : Center(
+                      child: Text(
+                        '当前桌面端暂未挂载内嵌 WebView，请在移动端或 macOS 端登录。',
+                        style: TextStyle(color: palette.textMuted),
+                      ),
+                    ),
+            ),
+          ],
+        ),
       ),
     );
   }
