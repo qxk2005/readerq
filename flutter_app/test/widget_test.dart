@@ -10,6 +10,7 @@ import 'package:readerq/state/app_providers.dart';
 import 'package:readerq/theme/reader_theme.dart';
 import 'package:readerq/ui/common/masterpiece_glass.dart';
 import 'package:readerq/ui/common/native_latex_math.dart';
+import 'package:readerq/ui/reader/native_reading_pane.dart';
 import 'package:readerq/ui/settings/ai_model_combobox.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
 
@@ -295,6 +296,8 @@ void main() {
 
     // Both 今日精选 Hero cards and 探索馆藏 Grid cards render titles without messy summary URLs
     expect(find.text('今日精选'), findsOneWidget);
+    expect(find.byType(HorizontalEdgeFadeMask), findsWidgets);
+    expect(find.byType(ShaderMask), findsWidgets);
     expect(find.text('探索馆藏'), findsOneWidget);
     expect(find.textContaining('第1篇深度长标题测试'), findsOneWidget);
     expect(find.textContaining('第7篇深度长标题测试'), findsOneWidget);
@@ -309,6 +312,99 @@ void main() {
     expect(find.textContaining('第1篇深度长标题测试'), findsWidgets);
     expect(find.textContaining('https://www.404media.co/manifestos'), findsNothing);
     expect(find.textContaining('Wisereads 第168期独立中文阅读评论'), findsNothing);
+  });
+
+  test(
+      'DocumentHighlightAnchorMap heals drifted offsets without bleeding into preceding heading and matches OSS images',
+      () {
+    const headingText = '三、效率涨了十倍，岗位是多还是少？再看需求';
+    const paraText =
+        '电视降价，已有电视的人大多不会因此买二十台。反过来，如果定制软件足够便宜，一家机构可能会把过去舍不得做的对账、巡检和内部工具都做出来。价格下降会带来多少新增购买，就是采访里说的需求弹性。';
+    const plain = '$headingText\n$paraText';
+    const hStart = 0;
+    const hEnd = headingText.length;
+    const pStart = hEnd + 1;
+    const pEnd = pStart + paraText.length;
+
+    const headingBlock = ArticleBlockModel(
+      kind: 'heading',
+      level: 3,
+      text: headingText,
+      charStart: hStart,
+      charEnd: hEnd,
+    );
+    const paraBlock = ArticleBlockModel(
+      kind: 'paragraph',
+      text: paraText,
+      charStart: pStart,
+      charEnd: pEnd,
+    );
+    const imgBlock = ArticleBlockModel(
+      kind: 'image',
+      src: 'https://turingpost.com/original-demand.png',
+      alt: '同样的效率提升，需求扩张得快慢不同，岗位总量就可能走向不同方向。',
+      charStart: pEnd,
+      charEnd: pEnd,
+    );
+
+    final doc = DocumentFull(
+      meta: const DocumentMeta(
+        id: 'doc_anchor_test',
+        title: '测试文章',
+        category: 'article',
+        location: 'new',
+        wordCount: 500,
+        readingProgress: 0,
+        lastActivityAt: '2026-12-01T00:00:00Z',
+        highlightsCount: 2,
+        hasBody: true,
+        hasBlog: false,
+        hasSubtitles: false,
+        tags: [],
+      ),
+      plainText: plain,
+      blocks: const [headingBlock, paraBlock, imgBlock],
+      blogBlocks: const [],
+      highlights: const [
+        HighlightItem(
+          id: 'hl_text_drifted',
+          documentId: 'doc_anchor_test',
+          text: paraText,
+          note: '需求的弹性',
+          color: 'yellow',
+          locationStart: pStart - 5,
+          locationEnd: pEnd - 5,
+          createdAt: '2026-12-01T00:00:00Z',
+          tags: [],
+        ),
+        HighlightItem(
+          id: 'hl_oss_img',
+          documentId: 'doc_anchor_test',
+          text:
+              '![同样的效率提升，需求扩张得快慢不同，岗位总量就可能走向不同方向。](https://bucket.oss-cn-shanghai.aliyuncs.com/highlights/123.png)',
+          note: '',
+          color: 'blue',
+          locationStart: pEnd + 4,
+          locationEnd: pEnd + 5,
+          createdAt: '2026-12-01T00:00:01Z',
+          tags: [],
+        ),
+      ],
+    );
+
+    final anchorMap = DocumentHighlightAnchorMap.resolve(doc);
+    // Preceding heading ("？再看需求") must have ZERO overlap!
+    expect(anchorMap.rangesOverlappingBlock(headingBlock), isEmpty);
+    // Paragraph must match exact `[pStart, pEnd)` through the final period `。`!
+    final paraHits = anchorMap.rangesOverlappingBlock(paraBlock);
+    expect(paraHits.length, equals(1));
+    expect(paraHits.first.start, equals(pStart));
+    expect(paraHits.first.end, equals(pEnd));
+    // OSS-rewritten standalone image highlight matches image block index 2 cleanly!
+    expect(
+      anchorMap.highlightForImageBlock(2, imgBlock, doc.highlights)?.id,
+      equals('hl_oss_img'),
+    );
   });
 }
 

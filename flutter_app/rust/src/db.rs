@@ -980,6 +980,53 @@ pub fn get_document_full(conn: &Connection, doc_id: &str) -> Result<Option<Docum
     }))
 }
 
+pub fn get_aligned_highlights_for_document(
+    conn: &Connection,
+    doc_id: &str,
+) -> Result<Vec<Highlight>> {
+    let mut highlights = get_highlights_for_document(conn, doc_id)?;
+    if highlights.is_empty() {
+        return Ok(highlights);
+    }
+
+    let meta_opt: Option<(Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT source_url, url, summary FROM documents_meta WHERE id = ?1",
+            params![doc_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+
+    let body_bytes: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT html_zstd FROM document_bodies WHERE document_id = ?1",
+            params![doc_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+
+    let (source_url, url, summary) = meta_opt.unwrap_or((None, None, None));
+    let base_url = source_url.as_deref().or(url.as_deref());
+
+    let plain_text = match body_bytes {
+        Some(bytes) if !bytes.is_empty() => {
+            let html = decompress_text(&bytes)?;
+            if !html.trim().is_empty() {
+                parse_html_to_blocks(&html, base_url).0
+            } else {
+                parse_markdown_to_blocks(summary.as_deref().unwrap_or(""), base_url).0
+            }
+        }
+        _ => parse_markdown_to_blocks(summary.as_deref().unwrap_or(""), base_url).0,
+    };
+
+    if !plain_text.is_empty() {
+        align_highlights_to_plain_text(&plain_text, &mut highlights);
+    }
+    Ok(highlights)
+}
+
 pub fn get_highlights_for_document(conn: &Connection, doc_id: &str) -> Result<Vec<Highlight>> {
     let mut stmt = conn.prepare(
         "SELECT h.id, h.document_id, h.text, h.note, h.color, h.location_start, h.location_end,

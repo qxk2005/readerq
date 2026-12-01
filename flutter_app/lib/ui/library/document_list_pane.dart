@@ -264,32 +264,36 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
                   ),
                 ),
 
-                // 2. Quick Location Filter Pills
+                // 2. Quick Location Filter Pills (with dynamic right/left optical fade affordance)
                 SizedBox(
                   height: 34,
-                  child: ListView.separated(
-                    scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    itemCount: _locationPills.length,
-                    separatorBuilder: (_, __) => const SizedBox(width: 6),
-                    itemBuilder: (context, index) {
-                      final pill = _locationPills[index];
-                      final active = filter.location == pill.id;
-                      return _LocationFilterPill(
-                        label: pill.label,
-                        icon: pill.icon,
-                        isActive: active,
-                        palette: palette,
-                        onTap: () {
-                          ref.read(workspaceFilterProvider.notifier).update(
-                                (s) => s.copyWith(location: pill.id),
-                              );
-                          if (_scrollController.hasClients) {
-                            _scrollController.jumpTo(0);
-                          }
-                        },
-                      );
-                    },
+                  child: HorizontalEdgeFadeMask(
+                    leftFadeWidth: 20,
+                    rightFadeWidth: 34,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      itemCount: _locationPills.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 6),
+                      itemBuilder: (context, index) {
+                        final pill = _locationPills[index];
+                        final active = filter.location == pill.id;
+                        return _LocationFilterPill(
+                          label: pill.label,
+                          icon: pill.icon,
+                          isActive: active,
+                          palette: palette,
+                          onTap: () {
+                            ref.read(workspaceFilterProvider.notifier).update(
+                                  (s) => s.copyWith(location: pill.id),
+                                );
+                            if (_scrollController.hasClients) {
+                              _scrollController.jumpTo(0);
+                            }
+                          },
+                        );
+                      },
+                    ),
                   ),
                 ),
 

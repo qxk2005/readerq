@@ -629,28 +629,32 @@ class _DailyReviewViewState extends ConsumerState<DailyReviewView> {
       return const SizedBox.shrink();
     }
 
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: Row(
-        children: [
-          Icon(LucideIcons.filter, size: 14, color: palette.textMuted),
-          const SizedBox(width: 8),
-          _buildTagChip(
-            palette: palette,
-            label: '全部主题',
-            selected: _selectedTag == null,
-            onTap: () => _loadDashboard(tagOverride: null),
-          ),
-          for (final t in topTags) ...[
-            const SizedBox(width: 6),
+    return HorizontalEdgeFadeMask(
+      leftFadeWidth: 20,
+      rightFadeWidth: 36,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            Icon(LucideIcons.filter, size: 14, color: palette.textMuted),
+            const SizedBox(width: 8),
             _buildTagChip(
               palette: palette,
-              label: '#${t.name} (${t.highlightCount > 0 ? t.highlightCount : t.totalCount})',
-              selected: _selectedTag == t.key,
-              onTap: () => _loadDashboard(tagOverride: t.key),
+              label: '全部主题',
+              selected: _selectedTag == null,
+              onTap: () => _loadDashboard(tagOverride: null),
             ),
+            for (final t in topTags) ...[
+              const SizedBox(width: 6),
+              _buildTagChip(
+                palette: palette,
+                label: '#${t.name} (${t.highlightCount > 0 ? t.highlightCount : t.totalCount})',
+                selected: _selectedTag == t.key,
+                onTap: () => _loadDashboard(tagOverride: t.key),
+              ),
+            ],
           ],
-        ],
+        ),
       ),
     );
   }

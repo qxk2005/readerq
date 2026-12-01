@@ -72,6 +72,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   int? _pickerStartBlockIdx;
   final Set<String> _uploadingImageSrcs = <String>{};
   String? _restoredScrollDocId;
+  String? _cachedAnchorSignature;
+  DocumentHighlightAnchorMap? _cachedAnchorMap;
   static final Map<String, double> _liveScrollRatioByDocId = <String, double>{};
 
   static const List<({String id, Color dotColor, String label})>
@@ -197,11 +199,46 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     }
   }
 
+  DocumentHighlightAnchorMap _resolveHighlightAnchors(DocumentFull doc) {
+    final buf = StringBuffer()
+      ..write(doc.meta.id)
+      ..write('|')
+      ..write(doc.plainText.length)
+      ..write('|')
+      ..write(doc.blocks.length);
+    for (final h in doc.highlights) {
+      buf
+        ..write('|')
+        ..write(h.id)
+        ..write(':')
+        ..write(h.color)
+        ..write(':')
+        ..write(h.locationStart)
+        ..write(':')
+        ..write(h.locationEnd)
+        ..write(':')
+        ..write(h.text.length);
+    }
+    final sig = buf.toString();
+    if (_cachedAnchorSignature == sig && _cachedAnchorMap != null) {
+      return _cachedAnchorMap!;
+    }
+    final resolved = DocumentHighlightAnchorMap.resolve(doc);
+    _cachedAnchorSignature = sig;
+    _cachedAnchorMap = resolved;
+    return resolved;
+  }
+
   void _handlePendingJumpOffset(DocumentFull doc, int? targetCharOffset) {
     if (targetCharOffset == null || doc.blocks.isEmpty) return;
     int targetBlockIdx = doc.blocks.indexWhere(
       (b) => b.charEnd > targetCharOffset && b.charStart <= targetCharOffset,
     );
+    if (targetBlockIdx < 0) {
+      targetBlockIdx = doc.blocks.indexWhere(
+        (b) => b.kind == 'image' && (b.charStart - targetCharOffset).abs() <= 6,
+      );
+    }
     if (targetBlockIdx < 0) {
       targetBlockIdx = doc.blocks.indexWhere(
         (b) => b.charEnd >= targetCharOffset,
@@ -795,7 +832,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       doc: doc,
       quoteText: mdText,
       startOffset: imageBlock.charStart,
-      endOffset: math.max(imageBlock.charEnd, imageBlock.charStart + 1),
+      endOffset: imageBlock.charStart,
       initialColor: 'blue',
       initialNote: altClean,
       subtitleHint: hint,
@@ -1277,15 +1314,18 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
 
           const SizedBox(width: 8),
 
-          // Right Action Cluster (Scrollable horizontally on compact screens so it never overflows!)
+          // Right Action Cluster (Scrollable horizontally on compact screens with dynamic edge fade!)
           Flexible(
             flex: 0,
             child: ConstrainedBox(
               constraints: BoxConstraints(
                 maxWidth: MediaQuery.sizeOf(context).width * 0.52,
               ),
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
+              child: HorizontalEdgeFadeMask(
+                leftFadeWidth: 16,
+                rightFadeWidth: 26,
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -1531,6 +1571,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                     ),
                   ],
                 ),
+                ),
               ),
             ),
           ),
@@ -1620,6 +1661,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     required AppSettings settings,
     required TtsAudiobookController ttsCtrl,
   }) {
+    final anchorMap = _resolveHighlightAnchors(doc);
     final scrollView = CustomScrollView(
       controller: _readerScrollController,
       slivers: [
@@ -1735,6 +1777,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                             ignoring: _isPickerMode,
                             child: _AstBlockRenderer(
                               block: block,
+                              blockIndex: blockIdx,
+                              anchorMap: anchorMap,
                               highlights: doc.highlights,
                               uploadingImageSrcs: _uploadingImageSrcs,
                               sourceUrl: doc.meta.sourceUrl ?? doc.meta.url,
@@ -2193,10 +2237,283 @@ TextStyle _resolveBodyTextStyle(ReaderPalette palette, AppSettings settings) {
 }
 
 // =============================================================================
+// TEXT-QUOTE + PROXIMITY-HINT EXACT HIGHLIGHT ANCHOR RESOLVER
+// =============================================================================
+class DocumentHighlightAnchorMap {
+  static final RegExp _mdImageRe = RegExp(r'!\[([^\]]*)\]\(([^)]+)\)');
+  static final RegExp _wsCollapseRe = RegExp(r'\s+');
+
+  final List<({int start, int end, HighlightItem hl})> textRanges;
+  final Map<int, HighlightItem> imageBlockHighlights;
+
+  const DocumentHighlightAnchorMap({
+    required this.textRanges,
+    required this.imageBlockHighlights,
+  });
+
+  static const DocumentHighlightAnchorMap empty = DocumentHighlightAnchorMap(
+    textRanges: [],
+    imageBlockHighlights: {},
+  );
+
+  List<({int start, int end, HighlightItem hl})> rangesOverlappingBlock(
+    ArticleBlockModel block,
+  ) {
+    if (textRanges.isEmpty || block.charEnd <= block.charStart) {
+      return const [];
+    }
+    return textRanges
+        .where((r) => r.start < block.charEnd && r.end > block.charStart)
+        .toList();
+  }
+
+  HighlightItem? highlightForImageBlock(
+    int? blockIndex,
+    ArticleBlockModel block,
+    List<HighlightItem> rawHighlights,
+  ) {
+    if (blockIndex != null) {
+      final byIdx = imageBlockHighlights[blockIndex];
+      if (byIdx != null) return byIdx;
+    }
+    for (final hl in rawHighlights) {
+      if (block.src.isNotEmpty && hl.text.contains(block.src)) {
+        return hl;
+      }
+    }
+    return null;
+  }
+
+  static DocumentHighlightAnchorMap resolve(DocumentFull doc) {
+    if (doc.highlights.isEmpty) return empty;
+    final plain = doc.plainText;
+
+    // Build normalized non-image text stream once per article for O(N) multi-paragraph & mixed-image anchoring
+    final normBuf = StringBuffer();
+    final charToDocOffset = <int>[];
+    final charToBlockIdx = <int>[];
+    bool prevWasSpace = true;
+
+    for (var bIdx = 0; bIdx < doc.blocks.length; bIdx++) {
+      final b = doc.blocks[bIdx];
+      if (b.kind == 'image' || b.kind == 'divider') continue;
+      final blockText = b.readableSentence;
+      if (blockText.trim().isEmpty) continue;
+
+      if (normBuf.isNotEmpty && !prevWasSpace) {
+        normBuf.write(' ');
+        charToDocOffset.add(b.charStart);
+        charToBlockIdx.add(bIdx);
+        prevWasSpace = true;
+      }
+
+      for (var i = 0; i < blockText.length; i++) {
+        final cu = blockText.codeUnitAt(i);
+        final isWs =
+            cu == 0x20 || cu == 0x0A || cu == 0x0D || cu == 0x09 || cu == 0x00A0;
+        final int docOff = (b.charStart + i)
+            .clamp(b.charStart, math.max(b.charStart, b.charEnd))
+            .toInt();
+        if (isWs) {
+          if (!prevWasSpace) {
+            normBuf.write(' ');
+            charToDocOffset.add(docOff);
+            charToBlockIdx.add(bIdx);
+            prevWasSpace = true;
+          }
+        } else {
+          normBuf.writeCharCode(cu);
+          charToDocOffset.add(docOff);
+          charToBlockIdx.add(bIdx);
+          prevWasSpace = false;
+        }
+      }
+    }
+    final fullNorm = normBuf.toString();
+
+    final resolvedRanges = <({int start, int end, HighlightItem hl})>[];
+    final resolvedImages = <int, HighlightItem>{};
+
+    for (final hl in doc.highlights) {
+      final mdMatches = _mdImageRe.allMatches(hl.text).toList();
+      final mdImages = mdMatches
+          .map((m) => (
+                alt: (m.group(1) ?? '').trim(),
+                url: (m.group(2) ?? '').trim(),
+              ))
+          .toList();
+      final cleanQuote = hl.text.replaceAll(_mdImageRe, '').trim();
+      final hintStart = hl.locationStart;
+
+      if (cleanQuote.isNotEmpty) {
+        int? bestStart;
+        int? bestEnd;
+        int? firstMatchedBlock;
+        int? lastMatchedBlock;
+
+        // 1. O(1) exact verification at stored `[locationStart, locationEnd)`
+        final rawS = hl.locationStart;
+        final rawE = hl.locationEnd;
+        if (rawS != null &&
+            rawE != null &&
+            rawS >= 0 &&
+            rawE > rawS &&
+            rawE <= plain.length &&
+            plain.substring(rawS, rawE) == cleanQuote) {
+          bestStart = rawS;
+          bestEnd = rawE;
+        }
+
+        // 2. Exact substring search across `plainText` -> pick occurrence closest to `hintStart`
+        if (bestStart == null && plain.isNotEmpty) {
+          int? bestDist;
+          var searchFrom = 0;
+          while (searchFrom <= plain.length - cleanQuote.length) {
+            final idx = plain.indexOf(cleanQuote, searchFrom);
+            if (idx < 0) break;
+            final dist = hintStart != null ? (idx - hintStart).abs() : idx;
+            if (bestDist == null || dist < bestDist) {
+              bestDist = dist;
+              bestStart = idx;
+              bestEnd = idx + cleanQuote.length;
+              if (hintStart == null) break;
+            }
+            searchFrom = idx + 1;
+          }
+        }
+
+        // 3. Normalized stream search (handles multi-paragraph, `<br>`, & mixed `文字+图+文字` highlights!)
+        final normQ = cleanQuote.replaceAll(_wsCollapseRe, ' ').trim();
+        if (bestStart == null && normQ.isNotEmpty && fullNorm.isNotEmpty) {
+          int? bestDist;
+          var searchFrom = 0;
+          while (searchFrom <= fullNorm.length - normQ.length) {
+            final mIdx = fullNorm.indexOf(normQ, searchFrom);
+            if (mIdx < 0) break;
+            final endIdx = mIdx + normQ.length - 1;
+            if (endIdx < charToDocOffset.length) {
+              final candS = charToDocOffset[mIdx];
+              final lastB = charToBlockIdx[endIdx];
+              final int candE = (charToDocOffset[endIdx] + 1)
+                  .clamp(candS + 1, math.max(candS + 1, doc.blocks[lastB].charEnd))
+                  .toInt();
+              final dist =
+                  hintStart != null ? (candS - hintStart).abs() : candS;
+              if (bestDist == null || dist < bestDist) {
+                bestDist = dist;
+                bestStart = candS;
+                bestEnd = candE;
+                firstMatchedBlock = charToBlockIdx[mIdx];
+                lastMatchedBlock = lastB;
+                if (hintStart == null) break;
+              }
+            }
+            searchFrom = mIdx + 1;
+          }
+        }
+
+        // 4. Last-resort fallback ONLY if text was manually edited away from verbatim article text
+        if (bestStart == null &&
+            rawS != null &&
+            rawE != null &&
+            rawS >= 0 &&
+            rawE > rawS &&
+            rawE <= plain.length) {
+          bestStart = rawS;
+          bestEnd = rawE;
+        }
+
+        if (bestStart != null && bestEnd != null && bestEnd > bestStart) {
+          resolvedRanges.add((start: bestStart, end: bestEnd, hl: hl));
+
+          // Mark interleaved images in mixed `文字 + 图 + 文字` highlights
+          if (mdImages.isNotEmpty) {
+            for (var bIdx = 0; bIdx < doc.blocks.length; bIdx++) {
+              final b = doc.blocks[bIdx];
+              if (b.kind != 'image' || b.src.isEmpty) continue;
+              final urlMatched =
+                  mdImages.any((m) => m.url == b.src) || hl.text.contains(b.src);
+              final betweenBlocks = firstMatchedBlock != null &&
+                  lastMatchedBlock != null &&
+                  bIdx > firstMatchedBlock &&
+                  bIdx < lastMatchedBlock;
+              final betweenOffsets =
+                  b.charStart >= bestStart && b.charStart <= bestEnd;
+              if (urlMatched || betweenBlocks || betweenOffsets) {
+                resolvedImages.putIfAbsent(bIdx, () => hl);
+              }
+            }
+          }
+        }
+      } else if (mdImages.isNotEmpty) {
+        // Standalone Image Highlight (original URL or OSS-rewritten `![alt](https://...oss...)`)
+        int? matchedIdx;
+        int? bestDist;
+
+        // Pass 1: Direct URL match
+        for (var bIdx = 0; bIdx < doc.blocks.length; bIdx++) {
+          final b = doc.blocks[bIdx];
+          if (b.kind != 'image' || b.src.isEmpty) continue;
+          if (mdImages.any((m) => m.url == b.src) || hl.text.contains(b.src)) {
+            final dist =
+                hintStart != null ? (b.charStart - hintStart).abs() : bIdx;
+            if (bestDist == null || dist < bestDist) {
+              bestDist = dist;
+              matchedIdx = bIdx;
+            }
+          }
+        }
+
+        // Pass 2: Alt-caption match (handles OSS-rewritten URLs deterministically!)
+        if (matchedIdx == null) {
+          for (var bIdx = 0; bIdx < doc.blocks.length; bIdx++) {
+            final b = doc.blocks[bIdx];
+            if (b.kind != 'image') continue;
+            final bAlt = b.alt.trim();
+            if (bAlt.isNotEmpty && mdImages.any((m) => m.alt == bAlt)) {
+              final dist =
+                  hintStart != null ? (b.charStart - hintStart).abs() : bIdx;
+              if (bestDist == null || dist < bestDist) {
+                bestDist = dist;
+                matchedIdx = bIdx;
+              }
+            }
+          }
+        }
+
+        // Pass 3: Offset proximity match for captionless OSS-uploaded images
+        if (matchedIdx == null && hintStart != null) {
+          for (var bIdx = 0; bIdx < doc.blocks.length; bIdx++) {
+            final b = doc.blocks[bIdx];
+            if (b.kind != 'image') continue;
+            final dist = (b.charStart - hintStart).abs();
+            if (dist <= 24 && (bestDist == null || dist < bestDist)) {
+              bestDist = dist;
+              matchedIdx = bIdx;
+            }
+          }
+        }
+
+        if (matchedIdx != null) {
+          resolvedImages.putIfAbsent(matchedIdx, () => hl);
+        }
+      }
+    }
+
+    return DocumentHighlightAnchorMap(
+      textRanges: resolvedRanges,
+      imageBlockHighlights: resolvedImages,
+    );
+  }
+}
+
+// =============================================================================
 // NATIVE AST + MATH.TEX + HIGHLIGHT OVERLAY BLOCK RENDERER
 // =============================================================================
 class _AstBlockRenderer extends StatelessWidget {
   final ArticleBlockModel block;
+  final int? blockIndex;
+  final DocumentHighlightAnchorMap? anchorMap;
   final List<HighlightItem> highlights;
   final Set<String> uploadingImageSrcs;
   final String? sourceUrl;
@@ -2209,6 +2526,8 @@ class _AstBlockRenderer extends StatelessWidget {
 
   const _AstBlockRenderer({
     required this.block,
+    this.blockIndex,
+    this.anchorMap,
     required this.highlights,
     this.uploadingImageSrcs = const {},
     required this.sourceUrl,
@@ -2255,16 +2574,13 @@ class _AstBlockRenderer extends StatelessWidget {
   }
 
   List<({int start, int end, HighlightItem hl})> _overlappingHighlights() {
+    if (anchorMap != null) {
+      return anchorMap!.rangesOverlappingBlock(block);
+    }
     if (highlights.isEmpty) return const [];
     final out = <({int start, int end, HighlightItem hl})>[];
     for (final hl in highlights) {
-      final s = hl.locationStart;
-      final e = hl.locationEnd;
-      if (s != null && e != null && e > s) {
-        if (s < block.charEnd && e > block.charStart) {
-          out.add((start: s, end: e, hl: hl));
-        }
-      } else if (hl.text.trim().isNotEmpty && block.text.isNotEmpty) {
+      if (hl.text.trim().isNotEmpty && block.text.isNotEmpty) {
         final localIdx = block.text.indexOf(hl.text.trim());
         if (localIdx >= 0) {
           final absStart = block.charStart + localIdx;
@@ -2273,6 +2589,14 @@ class _AstBlockRenderer extends StatelessWidget {
             end: absStart + hl.text.trim().length,
             hl: hl,
           ));
+          continue;
+        }
+      }
+      final s = hl.locationStart;
+      final e = hl.locationEnd;
+      if (s != null && e != null && e > s) {
+        if (s < block.charEnd && e > block.charStart) {
+          out.add((start: s, end: e, hl: hl));
         }
       }
     }
@@ -2557,26 +2881,11 @@ class _AstBlockRenderer extends StatelessWidget {
       case 'image':
         if (block.src.trim().isEmpty) return const SizedBox.shrink();
         final headers = buildRefererHeaders(block.src, sourceUrl);
-        HighlightItem? matchedImageHl;
-        for (final hl in highlights) {
-          final s = hl.locationStart;
-          final e = hl.locationEnd;
-          if (s != null && e != null && e > s) {
-            if (block.charEnd > block.charStart) {
-              if (s < block.charEnd && e > block.charStart) {
-                matchedImageHl = hl;
-                break;
-              }
-            } else if (s < block.charStart && e > block.charStart) {
-              matchedImageHl = hl;
-              break;
-            }
-          }
-          if (hl.text.contains(block.src)) {
-            matchedImageHl = hl;
-            break;
-          }
-        }
+        final matchedImageHl = anchorMap != null
+            ? anchorMap!.highlightForImageBlock(blockIndex, block, highlights)
+            : highlights
+                .where((hl) => block.src.isNotEmpty && hl.text.contains(block.src))
+                .firstOrNull;
         return _AstImageCard(
           block: block,
           headers: headers,
@@ -2586,7 +2895,7 @@ class _AstBlockRenderer extends StatelessWidget {
           onZoom: () => onZoomImage(block, headers),
           onUploadAndHighlight: () => onUploadAndHighlightImage(block),
           onTapHighlightBadge: matchedImageHl != null
-              ? () => onTapExistingHighlight(matchedImageHl!)
+              ? () => onTapExistingHighlight(matchedImageHl)
               : null,
         );
 

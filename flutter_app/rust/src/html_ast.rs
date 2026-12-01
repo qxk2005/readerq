@@ -116,6 +116,45 @@ pub fn parse_html_to_blocks(raw_html: &str, base_url: Option<&str>) -> (String, 
         (start, *cursor)
     }
 
+    /// Trims leading/trailing whitespace from `raw_text` (`base_offset == 0`) and re-anchors
+    /// every `InlineSpan` so `plain_u16[sp.char_start .. sp.char_end] == sp.text.encode_utf16()`
+    /// holds with 0-character drift!
+    fn realign_trimmed_spans(
+        raw_text: &str,
+        trimmed: &str,
+        block_start: usize,
+        spans: Vec<InlineSpan>,
+    ) -> Vec<InlineSpan> {
+        let lead_bytes = raw_text.len().saturating_sub(raw_text.trim_start().len());
+        let keep_start = utf16_len(&raw_text[..lead_bytes]);
+        let trim_u16 = utf16_len(trimmed);
+        let keep_end = keep_start + trim_u16;
+
+        let mut out = Vec::with_capacity(spans.len());
+        for mut sp in spans {
+            let cs = sp.char_start.max(keep_start);
+            let ce = sp.char_end.min(keep_end);
+            if ce <= cs {
+                continue;
+            }
+            if !sp.math && (cs > sp.char_start || ce < sp.char_end) {
+                let u16_vec: Vec<u16> = sp.text.encode_utf16().collect();
+                let rel_s = (cs - sp.char_start).min(u16_vec.len());
+                let rel_e = (ce - sp.char_start).min(u16_vec.len());
+                if rel_e <= rel_s {
+                    continue;
+                }
+                if let Ok(sliced) = String::from_utf16(&u16_vec[rel_s..rel_e]) {
+                    sp.text = sliced;
+                }
+            }
+            sp.char_start = block_start + (cs - keep_start);
+            sp.char_end = block_start + (ce - keep_start);
+            out.push(sp);
+        }
+        out
+    }
+
     fn collect_inline_spans(
         el: ElementRef,
         bold: bool,
@@ -254,32 +293,29 @@ pub fn parse_html_to_blocks(raw_html: &str, base_url: Option<&str>) -> (String, 
                     match tag {
                         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                             let level = tag[1..].parse::<u8>().unwrap_or(2);
-                            let base = if plain_buf.is_empty() {
-                                *cursor
-                            } else {
-                                *cursor + 1
-                            };
                             let mut local = 0usize;
                             let mut text = String::new();
                             let mut spans = Vec::new();
                             collect_inline_spans(
-                                el_ref, false, false, false, None, base, &mut local, &mut text,
+                                el_ref, false, false, false, None, 0, &mut local, &mut text,
                                 &mut spans,
                             );
                             let trimmed = text.trim().to_string();
                             if !trimmed.is_empty() {
                                 let (start, end) = push_plain(plain_buf, cursor, &trimmed);
+                                let aligned_spans =
+                                    realign_trimmed_spans(&text, &trimmed, start, spans);
                                 blocks.push(ArticleBlock::Heading {
                                     level,
                                     text: trimmed,
                                     char_start: start,
                                     char_end: end,
-                                    spans,
+                                    spans: aligned_spans,
                                 });
                             }
                         }
                         "p" => {
-                            // Extract embedded images inside <p> as well
+                            // Extract embedded images inside <p> without polluting `plain_buf` text offsets!
                             for img in el_ref.select(&scraper::Selector::parse("img").unwrap()) {
                                 let raw_src = img
                                     .value()
@@ -290,56 +326,53 @@ pub fn parse_html_to_blocks(raw_html: &str, base_url: Option<&str>) -> (String, 
                                 let resolved = resolve_image_url(raw_src, base_url);
                                 if !resolved.is_empty() {
                                     let alt = img.value().attr("alt").unwrap_or("").to_string();
-                                    let (img_start, img_end) =
-                                        push_plain(plain_buf, cursor, "\u{FFFC}");
+                                    let img_anchor = *cursor;
                                     blocks.push(ArticleBlock::Image {
                                         src: resolved,
                                         alt,
-                                        char_start: img_start,
-                                        char_end: img_end,
+                                        char_start: img_anchor,
+                                        char_end: img_anchor,
                                     });
                                 }
                             }
-                            let base = if plain_buf.is_empty() {
-                                *cursor
-                            } else {
-                                *cursor + 1
-                            };
                             let mut local = 0usize;
                             let mut text = String::new();
                             let mut spans = Vec::new();
                             collect_inline_spans(
-                                el_ref, false, false, false, None, base, &mut local, &mut text,
+                                el_ref, false, false, false, None, 0, &mut local, &mut text,
                                 &mut spans,
                             );
                             let trimmed = text.trim().to_string();
                             if !trimmed.is_empty() {
                                 emit_paragraph_or_math_blocks(
-                                    &trimmed, spans, plain_buf, cursor, blocks,
+                                    &text,
+                                    &trimmed,
+                                    spans,
+                                    realign_trimmed_spans,
+                                    plain_buf,
+                                    cursor,
+                                    blocks,
                                 );
                             }
                         }
                         "blockquote" => {
-                            let base = if plain_buf.is_empty() {
-                                *cursor
-                            } else {
-                                *cursor + 1
-                            };
                             let mut local = 0usize;
                             let mut text = String::new();
                             let mut spans = Vec::new();
                             collect_inline_spans(
-                                el_ref, false, false, false, None, base, &mut local, &mut text,
+                                el_ref, false, false, false, None, 0, &mut local, &mut text,
                                 &mut spans,
                             );
                             let trimmed = text.trim().to_string();
                             if !trimmed.is_empty() {
                                 let (start, end) = push_plain(plain_buf, cursor, &trimmed);
+                                let aligned_spans =
+                                    realign_trimmed_spans(&text, &trimmed, start, spans);
                                 blocks.push(ArticleBlock::Blockquote {
                                     text: trimmed,
                                     char_start: start,
                                     char_end: end,
-                                    spans,
+                                    spans: aligned_spans,
                                 });
                             }
                         }
@@ -383,29 +416,27 @@ pub fn parse_html_to_blocks(raw_html: &str, base_url: Option<&str>) -> (String, 
                             for li_child in el_ref.children() {
                                 if let Some(li_ref) = ElementRef::wrap(li_child) {
                                     if li_ref.value().name() == "li" {
-                                        let base = if plain_buf.is_empty() {
-                                            *cursor
-                                        } else {
-                                            *cursor + 1
-                                        };
                                         let mut local = 0usize;
                                         let mut text = String::new();
                                         let mut spans = Vec::new();
                                         collect_inline_spans(
-                                            li_ref, false, false, false, None, base, &mut local,
+                                            li_ref, false, false, false, None, 0, &mut local,
                                             &mut text, &mut spans,
                                         );
                                         let trimmed = text.trim().to_string();
                                         if !trimmed.is_empty() {
                                             let (start, end) =
                                                 push_plain(plain_buf, cursor, &trimmed);
+                                            let aligned_spans = realign_trimmed_spans(
+                                                &text, &trimmed, start, spans,
+                                            );
                                             blocks.push(ArticleBlock::ListItem {
                                                 ordered,
                                                 index: idx,
                                                 text: trimmed,
                                                 char_start: start,
                                                 char_end: end,
-                                                spans,
+                                                spans: aligned_spans,
                                             });
                                             idx += 1;
                                         }
@@ -422,13 +453,12 @@ pub fn parse_html_to_blocks(raw_html: &str, base_url: Option<&str>) -> (String, 
                             let resolved = resolve_image_url(raw_src, base_url);
                             if !resolved.is_empty() {
                                 let alt = el.attr("alt").unwrap_or("").to_string();
-                                let (img_start, img_end) =
-                                    push_plain(plain_buf, cursor, "\u{FFFC}");
+                                let img_anchor = *cursor;
                                 blocks.push(ArticleBlock::Image {
                                     src: resolved,
                                     alt,
-                                    char_start: img_start,
-                                    char_end: img_end,
+                                    char_start: img_anchor,
+                                    char_end: img_anchor,
                                 });
                             }
                         }
@@ -493,8 +523,10 @@ pub fn parse_html_to_blocks(raw_html: &str, base_url: Option<&str>) -> (String, 
 }
 
 fn emit_paragraph_or_math_blocks(
+    raw_text: &str,
     trimmed: &str,
     spans: Vec<InlineSpan>,
+    realign: fn(&str, &str, usize, Vec<InlineSpan>) -> Vec<InlineSpan>,
     plain_buf: &mut String,
     cursor: &mut usize,
     blocks: &mut Vec<ArticleBlock>,
@@ -526,11 +558,12 @@ fn emit_paragraph_or_math_blocks(
     let start = *cursor;
     plain_buf.push_str(trimmed);
     *cursor += utf16_len(trimmed);
+    let aligned_spans = realign(raw_text, trimmed, start, spans);
     blocks.push(ArticleBlock::Paragraph {
         text: trimmed.to_string(),
         char_start: start,
         char_end: *cursor,
-        spans,
+        spans: aligned_spans,
     });
 }
 
@@ -1118,33 +1151,47 @@ pub fn align_highlights_to_plain_text(plain_text: &str, highlights: &mut [Highli
     }
 
     for hl in highlights.iter_mut() {
-        // 1. Verify existing UTF-16 offset first!
+        let clean_q = MD_IMG_RE.replace_all(&hl.text, "").trim().to_string();
+        if clean_q.is_empty() {
+            continue;
+        }
+
+        // 1. Verify existing UTF-16 offset first against exact `clean_q`!
         if let (Some(s), Some(e)) = (hl.location_start, hl.location_end) {
             if s >= 0 && e > s && (e as usize) <= plain_u16.len() {
                 if let Ok(seg) = String::from_utf16(&plain_u16[s as usize..e as usize]) {
-                    if seg.trim() == hl.text.trim() {
+                    if seg == clean_q {
                         continue; // Exact UTF-16 position verified!
                     }
                 }
             }
         }
 
-        // 2. Clean markdown image syntax from highlight text before matching
-        let clean_q = MD_IMG_RE.replace_all(&hl.text, "").trim().to_string();
-        if clean_q.is_empty() {
-            continue;
-        }
+        let hint_start = hl.location_start;
 
-        // 3. Direct substring match -> UTF-16 offset
-        if let Some(byte_idx) = plain_text.find(&clean_q) {
+        // 2. Direct substring match -> pick occurrence closest to `location_start` (disambiguates repeated phrases & heals drifted offsets!)
+        let mut best_direct: Option<(usize, usize, i64)> = None;
+        let q_u16_len = utf16_len(&clean_q);
+        for (byte_idx, _) in plain_text.match_indices(&clean_q) {
             let start_u16 = utf16_len(&plain_text[..byte_idx]);
-            let end_u16 = start_u16 + utf16_len(&clean_q);
-            hl.location_start = Some(start_u16 as i64);
-            hl.location_end = Some(end_u16 as i64);
+            let end_u16 = start_u16 + q_u16_len;
+            let dist = hint_start
+                .map(|h| (start_u16 as i64 - h).abs())
+                .unwrap_or(start_u16 as i64);
+            if best_direct.map(|b| dist < b.2).unwrap_or(true) {
+                best_direct = Some((start_u16, end_u16, dist));
+                if hint_start.is_none() {
+                    break;
+                }
+            }
+        }
+        if let Some((s_u16, e_u16, _)) = best_direct {
+            hl.location_start = Some(s_u16 as i64);
+            hl.location_end = Some(e_u16 as i64);
             continue;
         }
 
-        // 4. Alphanumeric sequence match (handles cross-paragraph whitespace/punctuation diffs)
+        // 3. Alphanumeric sequence match (handles cross-paragraph whitespace/image/punctuation diffs) -> closest to `location_start`
         let needle_chars: Vec<char> = clean_q
             .chars()
             .filter(|c| c.is_alphanumeric())
@@ -1152,14 +1199,60 @@ pub fn align_highlights_to_plain_text(plain_text: &str, highlights: &mut [Highli
             .collect();
         if needle_chars.len() >= 3 {
             let needle: String = needle_chars.iter().collect();
-            if let Some(match_byte) = stripped_haystack.find(&needle) {
+            let leading_non_alnum: Vec<u16> = clean_q
+                .chars()
+                .take_while(|c| !c.is_alphanumeric())
+                .collect::<String>()
+                .encode_utf16()
+                .collect();
+            let trailing_non_alnum: Vec<u16> = clean_q
+                .chars()
+                .rev()
+                .take_while(|c| !c.is_alphanumeric())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<String>()
+                .encode_utf16()
+                .collect();
+
+            let mut best_fuzzy: Option<(usize, usize, i64)> = None;
+            for (match_byte, _) in stripped_haystack.match_indices(&needle) {
                 if let Some(&first_idx) = stripped_byte_to_idx.get(&match_byte) {
                     let last_idx = first_idx + needle_chars.len() - 1;
                     if last_idx < stripped_u16_end.len() {
-                        hl.location_start = Some(stripped_u16_start[first_idx] as i64);
-                        hl.location_end = Some(stripped_u16_end[last_idx] as i64);
+                        let mut s_u16 = stripped_u16_start[first_idx];
+                        let mut e_u16 = stripped_u16_end[last_idx];
+                        // Extend cleanly over matching leading/trailing quotes or sentence periods (e.g. `。`, `”`, `》`)
+                        if !leading_non_alnum.is_empty() && s_u16 >= leading_non_alnum.len() {
+                            let cand_s = s_u16 - leading_non_alnum.len();
+                            if plain_u16[cand_s..s_u16] == leading_non_alnum[..] {
+                                s_u16 = cand_s;
+                            }
+                        }
+                        if !trailing_non_alnum.is_empty()
+                            && e_u16 + trailing_non_alnum.len() <= plain_u16.len()
+                        {
+                            let cand_e = e_u16 + trailing_non_alnum.len();
+                            if plain_u16[e_u16..cand_e] == trailing_non_alnum[..] {
+                                e_u16 = cand_e;
+                            }
+                        }
+                        let dist = hint_start
+                            .map(|h| (s_u16 as i64 - h).abs())
+                            .unwrap_or(s_u16 as i64);
+                        if best_fuzzy.map(|b| dist < b.2).unwrap_or(true) {
+                            best_fuzzy = Some((s_u16, e_u16, dist));
+                            if hint_start.is_none() {
+                                break;
+                            }
+                        }
                     }
                 }
+            }
+            if let Some((s_u16, e_u16, _)) = best_fuzzy {
+                hl.location_start = Some(s_u16 as i64);
+                hl.location_end = Some(e_u16 as i64);
             }
         }
     }

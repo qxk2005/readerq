@@ -834,3 +834,118 @@ class _CircularMuseumIconButton extends StatelessWidget {
     );
   }
 }
+
+/// Smooth optical edge-fade mask (`ShaderMask` with `BlendMode.dstIn`) for horizontal card & chip carousels.
+/// Dynamically feathers the right edge when more off-screen items exist to the right, feathers the left edge
+/// once scrolled away from the start, and turns off completely when all items fit or reach the end —
+/// dissolving seamlessly into both World Masterpiece oil paintings and solid reading paper!
+class HorizontalEdgeFadeMask extends StatefulWidget {
+  final Widget child;
+  final double leftFadeWidth;
+  final double rightFadeWidth;
+
+  const HorizontalEdgeFadeMask({
+    super.key,
+    required this.child,
+    this.leftFadeWidth = 24.0,
+    this.rightFadeWidth = 48.0,
+  });
+
+  @override
+  State<HorizontalEdgeFadeMask> createState() => _HorizontalEdgeFadeMaskState();
+}
+
+class _HorizontalEdgeFadeMaskState extends State<HorizontalEdgeFadeMask> {
+  bool _showLeftFade = false;
+  bool _showRightFade = false;
+
+  void _syncFromMetrics(ScrollMetrics metrics) {
+    if (metrics.axis != Axis.horizontal) return;
+    final nextLeft = metrics.pixels > 6.0;
+    final nextRight = (metrics.maxScrollExtent - metrics.pixels) > 6.0;
+    if (nextLeft != _showLeftFade || nextRight != _showRightFade) {
+      setState(() {
+        _showLeftFade = nextLeft;
+        _showRightFade = nextRight;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final trackedChild = NotificationListener<ScrollMetricsNotification>(
+      onNotification: (notification) {
+        _syncFromMetrics(notification.metrics);
+        return false;
+      },
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (notification) {
+          _syncFromMetrics(notification.metrics);
+          return false;
+        },
+        child: widget.child,
+      ),
+    );
+
+    if (!_showLeftFade && !_showRightFade) {
+      return trackedChild;
+    }
+
+    return ShaderMask(
+      blendMode: BlendMode.dstIn,
+      shaderCallback: (Rect bounds) {
+        final w = bounds.width;
+        if (w <= 2.0) {
+          return const LinearGradient(
+            colors: [Colors.white, Colors.white],
+          ).createShader(bounds);
+        }
+
+        final lSpan = _showLeftFade
+            ? (widget.leftFadeWidth / w).clamp(0.0, 0.30)
+            : 0.0;
+        final rSpan = _showRightFade
+            ? (widget.rightFadeWidth / w).clamp(0.0, 0.38)
+            : 0.0;
+        final rStart = (1.0 - rSpan).clamp(lSpan, 1.0);
+
+        const c0 = Color(0x00FFFFFF);
+        const c22 = Color(0x38FFFFFF);
+        const c62 = Color(0x9EFFFFFF);
+        const c100 = Color(0xFFFFFFFF);
+
+        final colors = <Color>[];
+        final stops = <double>[];
+
+        if (_showLeftFade && lSpan > 0.001) {
+          colors.addAll(const [c0, c22, c62, c100]);
+          stops.addAll([0.0, lSpan * 0.32, lSpan * 0.68, lSpan]);
+        } else {
+          colors.add(c100);
+          stops.add(0.0);
+        }
+
+        if (_showRightFade && rSpan > 0.001) {
+          colors.addAll(const [c100, c62, c22, c0]);
+          stops.addAll([
+            rStart,
+            rStart + rSpan * 0.32,
+            rStart + rSpan * 0.68,
+            1.0,
+          ]);
+        } else {
+          colors.add(c100);
+          stops.add(1.0);
+        }
+
+        return LinearGradient(
+          begin: Alignment.centerLeft,
+          end: Alignment.centerRight,
+          colors: colors,
+          stops: stops,
+        ).createShader(bounds);
+      },
+      child: trackedChild,
+    );
+  }
+}

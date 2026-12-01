@@ -8,10 +8,11 @@ pub mod sync_ai;
 
 use anyhow::{anyhow, Result};
 use db::{
-    empty_trash, get_document_full, get_highlights_for_document, get_library_stats, get_settings,
-    get_tag_stats, load_subtitles, migrate_legacy_db, move_documents, open_db, open_read_db,
-    query_documents, query_highlights, save_cold_asset, save_settings_map, update_reading_progress,
-    upsert_documents_batch, upsert_highlights_batch, DocumentInput, HighlightInput,
+    empty_trash, get_aligned_highlights_for_document, get_document_full, get_library_stats,
+    get_settings, get_tag_stats, load_subtitles, migrate_legacy_db, move_documents, open_db,
+    open_read_db, query_documents, query_highlights, save_cold_asset, save_settings_map,
+    update_reading_progress, upsert_documents_batch, upsert_highlights_batch, DocumentInput,
+    HighlightInput,
 };
 use fsrs_zen::{
     build_default_zen_questions, get_local_review_dashboard, recommend_zen_cards,
@@ -337,7 +338,7 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                     tags,
                 }],
             )?;
-            Ok(ok_json(get_highlights_for_document(&conn, &doc_id)?))
+            Ok(ok_json(get_aligned_highlights_for_document(&conn, &doc_id)?))
         }
         "update_highlight" => {
             let hl_id = payload
@@ -396,7 +397,7 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                         &json!({ "readwise_id": rid, "note": note }),
                     )?;
                 }
-                return Ok(ok_json(get_highlights_for_document(&conn, &doc_id)?));
+                return Ok(ok_json(get_aligned_highlights_for_document(&conn, &doc_id)?));
             }
             Ok(ok_json(Vec::<models::Highlight>::new()))
         }
@@ -422,7 +423,7 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                     "UPDATE documents_meta SET highlights_count = (SELECT COUNT(*) FROM highlights WHERE document_id = ?1) WHERE id = ?1",
                     params![did],
                 )?;
-                return Ok(ok_json(get_highlights_for_document(&conn, did)?));
+                return Ok(ok_json(get_aligned_highlights_for_document(&conn, did)?));
             }
             Ok(ok_json(Vec::<models::Highlight>::new()))
         }
@@ -1188,18 +1189,62 @@ mod tests {
 
     #[test]
     fn test_document_metadata_update_and_image_ast_spans() {
-        let html = r#"<p>第一段文字</p><img src="https://example.com/a.png" alt="示意图"/><p>第二段文字</p>"#;
-        let (_plain, blocks) = html_ast::parse_html_to_blocks(html, Some("https://example.com"));
-        assert_eq!(blocks.len(), 3);
-        if let models::ArticleBlock::Image {
+        let html = r#"
+            <img src="https://example.com/banner.png" alt="封面"/>
+            <h3>
+              三、效率涨了十倍，岗位是多还是少？再看需求
+            </h3>
+            <p>
+              电视降价，已有电视的人大多不会因此买二十台。价格下降会带来多少新增购买，就是采访里说的<strong>需求弹性</strong>。
+            </p>
+            <img src="https://example.com/chart.png" alt="示意图"/>
+        "#;
+        let (plain, blocks) = html_ast::parse_html_to_blocks(html, Some("https://example.com"));
+        assert_eq!(blocks.len(), 4);
+        assert!(!plain.contains('\u{FFFC}'), "plain_text must stay pure text without U+FFFC drift");
+        let plain_u16: Vec<u16> = plain.encode_utf16().collect();
+
+        if let models::ArticleBlock::Paragraph {
             char_start,
             char_end,
+            spans,
             ..
-        } = &blocks[1]
+        } = &blocks[2]
         {
-            assert!(char_end > char_start, "Image block must have non-zero span");
+            for sp in spans {
+                let slice = String::from_utf16(&plain_u16[sp.char_start..sp.char_end]).unwrap();
+                assert_eq!(slice, sp.text, "Every InlineSpan must match plain_text UTF-16 slice");
+            }
+            // Simulate a highlight whose stored offset drifted -5 chars into the previous heading ("？再看需求")
+            let quote = "电视降价，已有电视的人大多不会因此买二十台。价格下降会带来多少新增购买，就是采访里说的需求弹性。";
+            let mut hls = vec![models::Highlight {
+                id: "hl_drifted".to_string(),
+                document_id: "doc_1".to_string(),
+                text: quote.to_string(),
+                note: String::new(),
+                color: "yellow".to_string(),
+                location_start: Some((*char_start as i64) - 5),
+                location_end: Some((*char_end as i64) - 5),
+                created_at: "2026-12-01T00:00:00Z".to_string(),
+                updated_at: "2026-12-01T00:00:00Z".to_string(),
+                readwise_highlight_id: None,
+                tags: vec![],
+                document_title: None,
+                document_author: None,
+                source_url: None,
+                category: None,
+                fsrs_stability: 0.0,
+                fsrs_difficulty: 0.0,
+                fsrs_due_at: None,
+                fsrs_reps: 0,
+                fsrs_lapses: 0,
+                fsrs_state: 0,
+            }];
+            html_ast::align_highlights_to_plain_text(&plain, &mut hls);
+            assert_eq!(hls[0].location_start, Some(*char_start as i64));
+            assert_eq!(hls[0].location_end, Some(*char_end as i64));
         } else {
-            panic!("Expected image block at index 1");
+            panic!("Expected Paragraph block at index 2");
         }
 
         let tmp_db = std::env::temp_dir().join(format!(

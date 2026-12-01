@@ -750,51 +750,58 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                                 glassEnabled: glassScope.enabled,
                               ),
                             ),
-                            const SizedBox(height: 10),
+                            const SizedBox(height: 6),
                             SizedBox(
-                              height: isNarrowPane ? 306 : 330,
-                              child: ScrollConfiguration(
-                                behavior:
-                                    ScrollConfiguration.of(context).copyWith(
-                                  dragDevices: const {
-                                    PointerDeviceKind.touch,
-                                    PointerDeviceKind.mouse,
-                                    PointerDeviceKind.trackpad,
-                                  },
-                                ),
-                                child: ListView.separated(
-                                  scrollDirection: Axis.horizontal,
-                                  physics: const BouncingScrollPhysics(),
-                                  padding: EdgeInsets.symmetric(
-                                    horizontal: horizontalPad,
+                              height: isNarrowPane ? 324 : 348,
+                              child: HorizontalEdgeFadeMask(
+                                leftFadeWidth: 28,
+                                rightFadeWidth: isNarrowPane ? 56 : 68,
+                                child: ScrollConfiguration(
+                                  behavior:
+                                      ScrollConfiguration.of(context).copyWith(
+                                    dragDevices: const {
+                                      PointerDeviceKind.touch,
+                                      PointerDeviceKind.mouse,
+                                      PointerDeviceKind.trackpad,
+                                    },
                                   ),
-                                  itemCount: heroItems.length,
-                                  separatorBuilder: (_, __) =>
-                                      SizedBox(width: isNarrowPane ? 13 : 16),
-                                  itemBuilder: (context, idx) {
-                                    final doc = heroItems[idx];
-                                    final heroCardW = isNarrowPane
-                                        ? (width * 0.78).clamp(264.0, 316.0)
-                                        : 342.0;
-                                    return SizedBox(
-                                      width: heroCardW,
-                                      child: _AppleHeroPosterCard(
-                                        key: ValueKey('hero_${doc.id}'),
-                                        doc: doc,
-                                        colorSpec:
-                                            _ApplePosterColorSpec.resolve(
-                                          idx,
-                                          palette.isDark,
+                                  child: ListView.separated(
+                                    scrollDirection: Axis.horizontal,
+                                    physics: const BouncingScrollPhysics(),
+                                    padding: EdgeInsets.fromLTRB(
+                                      horizontalPad,
+                                      4,
+                                      horizontalPad,
+                                      14,
+                                    ),
+                                    itemCount: heroItems.length,
+                                    separatorBuilder: (_, __) =>
+                                        SizedBox(width: isNarrowPane ? 13 : 16),
+                                    itemBuilder: (context, idx) {
+                                      final doc = heroItems[idx];
+                                      final heroCardW = isNarrowPane
+                                          ? (width * 0.78).clamp(264.0, 316.0)
+                                          : 342.0;
+                                      return SizedBox(
+                                        width: heroCardW,
+                                        child: _AppleHeroPosterCard(
+                                          key: ValueKey('hero_${doc.id}'),
+                                          doc: doc,
+                                          colorSpec:
+                                              _ApplePosterColorSpec.resolve(
+                                            idx,
+                                            palette.isDark,
+                                          ),
+                                          isSelected: doc.id == selectedId,
+                                          palette: palette,
+                                          onOpen: () => _openDoc(doc),
+                                          onLater: () => _moveDoc(doc, 'later'),
+                                          onArchive: () =>
+                                              _moveDoc(doc, 'archive'),
                                         ),
-                                        isSelected: doc.id == selectedId,
-                                        palette: palette,
-                                        onOpen: () => _openDoc(doc),
-                                        onLater: () => _moveDoc(doc, 'later'),
-                                        onArchive: () =>
-                                            _moveDoc(doc, 'archive'),
-                                      ),
-                                    );
-                                  },
+                                      );
+                                    },
+                                  ),
                                 ),
                               ),
                             ),
