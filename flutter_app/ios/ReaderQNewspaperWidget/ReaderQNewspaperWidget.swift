@@ -873,6 +873,7 @@ struct ReaderQNewspaperWidgetEntryView: View {
 
   var body: some View {
     Group {
+      #if compiler(>=6.4)
       if #available(iOS 27.0, *), family == .systemExtraLargePortrait {
         fullScreenPortraitBroadsheet
       } else if family == .systemExtraLarge {
@@ -880,6 +881,13 @@ struct ReaderQNewspaperWidgetEntryView: View {
       } else {
         compactLargeBroadsheet
       }
+      #else
+      if family == .systemExtraLarge {
+        wideUnfoldedTwoColumnBroadsheet
+      } else {
+        compactLargeBroadsheet
+      }
+      #endif
     }
     .containerBackground(for: .widget) {
       palette.paperBg
@@ -1176,9 +1184,11 @@ struct ReaderQNewspaperWidget: Widget {
 
   private static var supportedNewspaperFamilies: [WidgetFamily] {
     var families: [WidgetFamily] = [.systemLarge, .systemExtraLarge]
+    #if compiler(>=6.4)
     if #available(iOS 27.0, *) {
       families.insert(.systemExtraLargePortrait, at: 0)
     }
+    #endif
     return families
   }
 
