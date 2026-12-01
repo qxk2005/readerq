@@ -295,6 +295,14 @@ pub struct AppSettings {
     pub home_folded_columns: i64,
     #[serde(default = "default_unfolded_cols")]
     pub home_unfolded_columns: i64,
+    #[serde(default = "default_true_bool")]
+    pub offline_inbox: bool,
+    #[serde(default)]
+    pub offline_later: bool,
+    #[serde(default)]
+    pub offline_archive: bool,
+    #[serde(default)]
+    pub offline_feed: bool,
 }
 
 fn default_true_bool() -> bool {

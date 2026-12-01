@@ -669,6 +669,10 @@ class AppSettings {
   final double wallpaperGlassOpacity;
   final int homeFoldedColumns;
   final int homeUnfoldedColumns;
+  final bool offlineInbox;
+  final bool offlineLater;
+  final bool offlineArchive;
+  final bool offlineFeed;
 
   const AppSettings({
     this.readwiseToken,
@@ -705,6 +709,10 @@ class AppSettings {
     this.wallpaperGlassOpacity = 0.82,
     this.homeFoldedColumns = 2,
     this.homeUnfoldedColumns = 3,
+    this.offlineInbox = true,
+    this.offlineLater = false,
+    this.offlineArchive = false,
+    this.offlineFeed = false,
   });
 
   bool get isWallpaperEnabled => wallpaperMode != 'off';
@@ -750,6 +758,10 @@ class AppSettings {
           ((j['home_folded_columns'] as num?)?.toInt() ?? 2).clamp(1, 2),
       homeUnfoldedColumns:
           ((j['home_unfolded_columns'] as num?)?.toInt() ?? 3).clamp(2, 6),
+      offlineInbox: j['offline_inbox'] != false,
+      offlineLater: j['offline_later'] == true,
+      offlineArchive: j['offline_archive'] == true,
+      offlineFeed: j['offline_feed'] == true,
     );
   }
 }

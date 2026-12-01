@@ -189,6 +189,11 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                 Ok(ok_json(crate::db::get_widget_briefing(conn)?))
             });
         }
+        "get_offline_and_sync_status" => {
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(crate::db::get_offline_and_sync_status(conn)?))
+            });
+        }
         "get_tag_stats" => {
             return with_read_conn(db_path, |conn| Ok(ok_json(get_tag_stats(conn)?)));
         }
@@ -420,6 +425,26 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
             }
             let hl_id = format!("local_{}", chrono::Utc::now().timestamp_micros());
             let now = chrono::Utc::now().to_rfc3339();
+            let parent_doc_info: Option<(String, Option<String>, Option<String>, String)> = conn
+                .query_row(
+                    "SELECT title, author, COALESCE(source_url, url), category FROM documents_meta WHERE id = ?1",
+                    params![doc_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .ok();
+            let outbox_payload = json!({
+                "document_id": doc_id,
+                "text": text,
+                "note": note,
+                "color": color,
+                "tags": tags,
+                "title": parent_doc_info.as_ref().map(|d| d.0.clone()).unwrap_or_else(|| "ReaderQ 精读摘录".to_string()),
+                "author": parent_doc_info.as_ref().and_then(|d| d.1.clone()),
+                "source_url": parent_doc_info.as_ref().and_then(|d| d.2.clone()),
+                "category": parent_doc_info.as_ref().map(|d| d.3.clone()).unwrap_or_else(|| "articles".to_string()),
+                "location_start": loc_start,
+                "highlighted_at": now,
+            });
             upsert_highlights_batch(
                 &mut conn,
                 &[HighlightInput {
@@ -435,6 +460,13 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                     tags,
                 }],
             )?;
+            let _ = crate::db::enqueue_outbox_mutation(
+                &conn,
+                "highlight",
+                &hl_id,
+                "create",
+                &outbox_payload,
+            );
             Ok(ok_json(get_aligned_highlights_for_document(&conn, &doc_id)?))
         }
         "update_highlight" => {
@@ -491,8 +523,30 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                         "highlight",
                         hl_id,
                         "update_note",
-                        &json!({ "readwise_id": rid, "note": note }),
+                        &json!({ "readwise_id": rid, "note": note, "tags": tags }),
                     )?;
+                } else {
+                    // Update pending `create` outbox mutation if highlight hasn't flushed to Readwise yet
+                    if let Ok(raw_existing) = conn.query_row(
+                        "SELECT id, payload_json FROM outbox_mutations
+                         WHERE entity_type = 'highlight' AND entity_id = ?1 AND action = 'create'
+                         ORDER BY id DESC LIMIT 1",
+                        params![hl_id],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                    ) {
+                        let (mut_row_id, p_str) = raw_existing;
+                        if let Ok(mut p_val) = serde_json::from_str::<Value>(&p_str) {
+                            if let Some(obj) = p_val.as_object_mut() {
+                                obj.insert("note".to_string(), json!(note));
+                                obj.insert("color".to_string(), json!(color));
+                                obj.insert("tags".to_string(), json!(tags));
+                                let _ = conn.execute(
+                                    "UPDATE outbox_mutations SET payload_json = ?2 WHERE id = ?1",
+                                    params![mut_row_id, p_val.to_string()],
+                                );
+                            }
+                        }
+                    }
                 }
                 return Ok(ok_json(get_aligned_highlights_for_document(&conn, &doc_id)?));
             }
@@ -588,6 +642,17 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
             let rep = migrate_legacy_db(&mut conn, Path::new(legacy_path))?;
             Ok(ok_json(rep))
         }
+        "clear_bucket_offline_bodies" => {
+            let bucket = payload
+                .get("bucket")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let cleared = crate::db::clear_bucket_offline_bodies(&mut conn, bucket)?;
+            Ok(ok_json(json!({
+                "cleared": cleared,
+                "status": crate::db::get_offline_and_sync_status(&conn)?
+            })))
+        }
         _ => Err(anyhow!("Unknown sync method: {method}")),
     }
 }
@@ -657,6 +722,23 @@ async fn dispatch_async(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             sync_ai::run_readwise_sync(&db_path, full, is_desktop, cancel, |prog| {
+                let evt = json!({ "event": "progress", "data": prog }).to_string();
+                callback(request_id, 0, to_c_char(evt));
+            })
+            .await
+        }
+        "probe_cloud_sync_diff" => sync_ai::probe_cloud_sync_diff(&db_path).await,
+        "sync_bucket_offline" => {
+            let bucket = payload
+                .get("bucket")
+                .and_then(|v| v.as_str())
+                .unwrap_or("inbox")
+                .to_string();
+            let download_bodies = payload
+                .get("download_bodies")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            sync_ai::sync_bucket_offline(&db_path, &bucket, download_bodies, cancel, |prog| {
                 let evt = json!({ "event": "progress", "data": prog }).to_string();
                 callback(request_id, 0, to_c_char(evt));
             })

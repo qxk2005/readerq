@@ -54,6 +54,7 @@ const Object _sentinel = Object();
 class SyncProgressState {
   final bool isSyncing;
   final String phase;
+  final String? activeBucket;
   final int fetched;
   final int total;
   final String? error;
@@ -63,6 +64,7 @@ class SyncProgressState {
   const SyncProgressState({
     this.isSyncing = false,
     this.phase = 'idle',
+    this.activeBucket,
     this.fetched = 0,
     this.total = 0,
     this.error,
@@ -73,6 +75,7 @@ class SyncProgressState {
   SyncProgressState copyWith({
     bool? isSyncing,
     String? phase,
+    String? activeBucket,
     int? fetched,
     int? total,
     String? error,
@@ -82,6 +85,7 @@ class SyncProgressState {
     return SyncProgressState(
       isSyncing: isSyncing ?? this.isSyncing,
       phase: phase ?? this.phase,
+      activeBucket: activeBucket ?? this.activeBucket,
       fetched: fetched ?? this.fetched,
       total: total ?? this.total,
       error: error,
@@ -1063,14 +1067,18 @@ class SyncController extends StateNotifier<SyncProgressState> {
       final nowMs = DateTime.now().millisecondsSinceEpoch;
       final d = evt['data'] as Map<String, dynamic>? ?? const {};
       final nextPhase = (d['phase'] ?? 'syncing').toString();
+      final nextBucket = d['bucket']?.toString();
       final nextFetched = (d['fetched'] as num?)?.toInt() ?? 0;
       final nextTotal = (d['total'] as num?)?.toInt() ?? 0;
 
-      if (nextPhase != state.phase || nowMs - lastUiTickMs >= 240) {
+      if (nextPhase != state.phase ||
+          nextBucket != state.activeBucket ||
+          nowMs - lastUiTickMs >= 240) {
         lastUiTickMs = nowMs;
         state = state.copyWith(
           isSyncing: true,
           phase: nextPhase,
+          activeBucket: nextBucket,
           fetched: nextFetched,
           total: nextTotal,
         );
@@ -1103,6 +1111,70 @@ class SyncController extends StateNotifier<SyncProgressState> {
         error: e.toString(),
       );
       _ref.read(libraryRefreshTickProvider.notifier).state++;
+      unawaited(IosWidgetBridgeService.instance.refreshNow());
+    }
+  }
+
+  /// Active Offline Downloader / Single-Bucket Backfill (`inbox | later | archive | feed`).
+  Future<void> startBucketOfflineSync(
+    String bucket, {
+    bool downloadBodies = true,
+  }) async {
+    if (state.isSyncing) return;
+    final task = ReaderQCoreBridge.instance.invokeStream('sync_bucket_offline', {
+      'bucket': bucket,
+      'download_bodies': downloadBodies,
+    });
+
+    state = SyncProgressState(
+      isSyncing: true,
+      phase: 'offline_bucket',
+      activeBucket: bucket,
+      cancelFn: task.cancel,
+    );
+
+    int lastUiTickMs = 0;
+    int lastLibraryRefreshMs = 0;
+
+    _sub?.cancel();
+    _sub = task.events.listen((evt) {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final d = evt['data'] as Map<String, dynamic>? ?? const {};
+      final nextFetched = (d['fetched'] as num?)?.toInt() ?? 0;
+      final nextTotal = (d['total'] as num?)?.toInt() ?? 0;
+
+      if (nowMs - lastUiTickMs >= 200) {
+        lastUiTickMs = nowMs;
+        state = state.copyWith(
+          isSyncing: true,
+          phase: 'offline_bucket',
+          activeBucket: bucket,
+          fetched: nextFetched,
+          total: nextTotal,
+        );
+      }
+      if (nextFetched > 0 && nowMs - lastLibraryRefreshMs >= 2500) {
+        lastLibraryRefreshMs = nowMs;
+        _ref.read(libraryRefreshTickProvider.notifier).state++;
+      }
+    });
+
+    try {
+      await task.result;
+      state = const SyncProgressState(
+        isSyncing: false,
+        phase: 'done',
+        lastResultSummary: '已完成分组离线同步',
+      );
+    } catch (e) {
+      state = SyncProgressState(
+        isSyncing: false,
+        phase: 'error',
+        error: e.toString(),
+      );
+    } finally {
+      _ref.read(libraryRefreshTickProvider.notifier).state++;
+      unawaited(IosWidgetBridgeService.instance.refreshNow());
     }
   }
 
@@ -1114,6 +1186,19 @@ class SyncController extends StateNotifier<SyncProgressState> {
 final syncControllerProvider =
     StateNotifierProvider<SyncController, SyncProgressState>(
         (ref) => SyncController(ref));
+
+final offlineSyncStatusProvider =
+    FutureProvider<Map<String, dynamic>>((ref) async {
+  ref.watch(libraryRefreshTickProvider);
+  ref.watch(settingsProvider.select((s) =>
+      '${s.offlineInbox}|${s.offlineLater}|${s.offlineArchive}|${s.offlineFeed}'));
+  if (!ReaderQCoreBridge.instance.isInitialized) {
+    return const <String, dynamic>{};
+  }
+  final raw = await ReaderQCoreBridge.instance.call('get_offline_and_sync_status')
+      as Map<String, dynamic>?;
+  return raw ?? const <String, dynamic>{};
+});
 
 /// Unified triage flow when updating the currently open document's location:
 /// - `archive` / `trash`: Immediately pushes state to Readwise V3, exits the current article, and routes:

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -63,7 +64,11 @@ class SettingsView extends ConsumerStatefulWidget {
 }
 
 class _SettingsViewState extends ConsumerState<SettingsView> {
-  String _selectedTab = 'api';
+  String _selectedTab = 'sync';
+
+  // Tab 0: Sync Diff & Offline Documents state
+  bool _isProbingCloudDiff = false;
+  String? _cloudProbeError;
 
   // Tab 1: API & AI Engine controllers
   late final TextEditingController _readwiseTokenCtrl;
@@ -135,6 +140,86 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       _controllersHydrated = true;
     }
     _refreshIcloudStatus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && ReaderQCoreBridge.instance.isInitialized) {
+        unawaited(_probeCloudDiffNow());
+      }
+    });
+  }
+
+  Future<void> _probeCloudDiffNow() async {
+    if (_isProbingCloudDiff || !ReaderQCoreBridge.instance.isInitialized) {
+      return;
+    }
+    final token = ref.read(settingsProvider).readwiseToken?.trim() ?? '';
+    if (token.isEmpty) return;
+
+    setState(() {
+      _isProbingCloudDiff = true;
+      _cloudProbeError = null;
+    });
+    try {
+      final task =
+          ReaderQCoreBridge.instance.invokeStream('probe_cloud_sync_diff');
+      final res = await task.result as Map<String, dynamic>?;
+      if (!mounted) return;
+      final err = res?['cloud_error']?.toString();
+      setState(() {
+        _isProbingCloudDiff = false;
+        _cloudProbeError = err;
+      });
+      ref.invalidate(offlineSyncStatusProvider);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isProbingCloudDiff = false;
+        _cloudProbeError = e.toString();
+      });
+    }
+  }
+
+  Future<void> _onToggleOfflineBucket(
+    String bucket,
+    String settingKey,
+    String label,
+    bool enabled,
+  ) async {
+    await ref.read(settingsProvider.notifier).updateMap({
+      settingKey: enabled.toString(),
+    });
+    if (!mounted) return;
+
+    final syncCtrl = ref.read(syncControllerProvider.notifier);
+    final syncState = ref.read(syncControllerProvider);
+
+    if (enabled) {
+      _showToast('已开启「$label」离线阅读，正在后台批量拉取全文排版包...');
+      if (!syncState.isSyncing) {
+        unawaited(
+          syncCtrl.startBucketOfflineSync(bucket, downloadBodies: true),
+        );
+      }
+    } else {
+      if (syncState.isSyncing && syncState.activeBucket == bucket) {
+        syncCtrl.cancelSync();
+      }
+      try {
+        final res = await ReaderQCoreBridge.instance.call(
+          'clear_bucket_offline_bodies',
+          {'bucket': bucket},
+        ) as Map<String, dynamic>?;
+        final cleared = (res?['cleared'] as num?)?.toInt() ?? 0;
+        ref.read(libraryRefreshTickProvider.notifier).state++;
+        ref.invalidate(offlineSyncStatusProvider);
+        _showToast(
+          cleared > 0
+              ? '已关闭「$label」离线开关，自动释放 $cleared 篇离线正文空间（标题与划线完整保留）'
+              : '已关闭「$label」离线自动下载',
+        );
+      } catch (e) {
+        _showToast('清理离线缓存时出错：$e', isError: true);
+      }
+    }
   }
 
   Future<void> _refreshIcloudStatus() async {
@@ -735,6 +820,12 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                       onChanged: (v) => setState(() => _selectedTab = v),
                       tabs: [
                         ShadTab<String>(
+                          value: 'sync',
+                          icon: const Icon(LucideIcons.refreshCw, size: 15),
+                          content: _buildSyncAndOfflineTab(palette, settings),
+                          child: const Text('同步与离线'),
+                        ),
+                        ShadTab<String>(
                           value: 'api',
                           icon: const Icon(LucideIcons.cpu, size: 15),
                           content: _buildApiAndAiTab(palette, settings),
@@ -771,6 +862,825 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     );
   }
 
+  String _formatSyncIsoShort(String? iso) {
+    if (iso == null || iso.trim().isEmpty) return '尚未完成首次同步';
+    final dt = DateTime.tryParse(iso)?.toLocal();
+    if (dt == null) return iso;
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${dt.month}-${two(dt.day)} ${two(dt.hour)}:${two(dt.minute)}:${two(dt.second)}';
+  }
+
+  String _formatCountWithComma(int n, {bool capped = false}) {
+    final s = n.toString();
+    final buf = StringBuffer();
+    for (var i = 0; i < s.length; i++) {
+      if (i > 0 && (s.length - i) % 3 == 0) buf.write(',');
+      buf.write(s[i]);
+    }
+    return capped ? '${buf.toString()}+' : buf.toString();
+  }
+
+  // ===========================================================================
+  // Tab 0 (Default First Screen): 同步与离线 (Cloud Diff + Official Reader Offline Toggles)
+  // ===========================================================================
+  Widget _buildSyncAndOfflineTab(ReaderPalette palette, AppSettings settings) {
+    final statusAsync = ref.watch(offlineSyncStatusProvider);
+    final syncState = ref.watch(syncControllerProvider);
+    final data = statusAsync.valueOrNull ?? const <String, dynamic>{};
+
+    final hasToken = (settings.readwiseToken ?? '').trim().isNotEmpty;
+    final lastV3Sync = data['last_v3_sync']?.toString();
+    final hasIncrementalCursor =
+        lastV3Sync != null && lastV3Sync.trim().isNotEmpty;
+
+    final localTotalDocs = (data['local_total_docs'] as num?)?.toInt() ?? 0;
+    final localHighlights = (data['local_highlights'] as num?)?.toInt() ?? 0;
+    final outboxPending = (data['outbox_pending'] as num?)?.toInt() ?? 0;
+    final bodyCacheBytes = (data['body_cache_bytes'] as num?)?.toInt() ?? 0;
+    final bodyCacheMb = (bodyCacheBytes / (1024 * 1024)).toStringAsFixed(1);
+
+    final localBuckets =
+        (data['buckets'] as Map?)?.cast<String, dynamic>() ?? const {};
+    final cloudMap =
+        (data['cached_cloud'] as Map?)?.cast<String, dynamic>();
+    final cloudBuckets =
+        (cloudMap?['buckets'] as Map?)?.cast<String, dynamic>() ?? const {};
+
+    final int? cloudTotalDocs = (cloudMap?['total_docs'] as num?)?.toInt();
+    final bool cloudTotalCapped = cloudMap?['total_docs_capped'] == true;
+    final int? cloudHighlights = (cloudMap?['highlights'] as num?)?.toInt();
+
+    ({int localMeta, int downloaded, int? cloudCount, bool cloudCapped})
+        readBucket(String key) {
+      final lb = (localBuckets[key] as Map?)?.cast<String, dynamic>();
+      final cb = (cloudBuckets[key] as Map?)?.cast<String, dynamic>();
+      return (
+        localMeta: (lb?['total_meta'] as num?)?.toInt() ?? 0,
+        downloaded: (lb?['downloaded_bodies'] as num?)?.toInt() ?? 0,
+        cloudCount: (cb?['count'] as num?)?.toInt(),
+        cloudCapped: cb?['capped'] == true,
+      );
+    }
+
+    final bInbox = readBucket('inbox');
+    final bLater = readBucket('later');
+    final bArchive = readBucket('archive');
+    final bFeed = readBucket('feed');
+
+    final hlDiff =
+        cloudHighlights != null ? (cloudHighlights - localHighlights) : null;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 1. Local vs Cloud Diff & Incremental Sync Card
+        FrostedShadCard(
+          palette: palette,
+          padding: const EdgeInsets.all(20),
+          title: Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(LucideIcons.cloudCog, size: 18, color: palette.accent),
+                  const SizedBox(width: 8),
+                  Text(
+                    '本地与云端同步对比',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                decoration: BoxDecoration(
+                  color: (hasIncrementalCursor
+                          ? palette.success
+                          : palette.warning)
+                      .withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  hasIncrementalCursor ? '● 极速增量已就绪' : '○ 待建立增量游标',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: hasIncrementalCursor
+                        ? palette.success
+                        : palette.warning,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          description: Text(
+            '实时对比本机已同步文章、划线数量与 Readwise 云端差异。日常点击「同步」仅拉取增量变更与已开启离线分组，1~2 秒即完成。',
+            style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.only(top: 14),
+            child: !hasToken
+                ? Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: palette.surfaceElevated.withValues(alpha: 0.7),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: palette.border),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '尚未配置 Readwise Access Token',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                            color: palette.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '请先前往「API 与 AI 引擎」填入 Token（或从 iCloud 一键拉取恢复），即可查看云端实时对比并开启增量同步。',
+                          style: TextStyle(
+                              fontSize: 12, color: palette.textSecondary),
+                        ),
+                        const SizedBox(height: 10),
+                        ShadButton.outline(
+                          size: ShadButtonSize.sm,
+                          onPressed: () => setState(() => _selectedTab = 'api'),
+                          child: const Text('前往配置 Readwise Token'),
+                        ),
+                      ],
+                    ),
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      // Summary KPI Grid (Articles + Highlights)
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _buildDiffMetricBox(
+                              palette: palette,
+                              icon: LucideIcons.fileText,
+                              label: '文章元数据',
+                              localText:
+                                  '本地 ${_formatCountWithComma(localTotalDocs)}',
+                              cloudText: cloudTotalDocs != null
+                                  ? '云端 ${_formatCountWithComma(cloudTotalDocs, capped: cloudTotalCapped)}'
+                                  : (_isProbingCloudDiff ? '云端校验中...' : '云端待校验'),
+                              badgeText: outboxPending > 0
+                                  ? '待回写 $outboxPending'
+                                  : null,
+                              badgeIsAccent: true,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: _buildDiffMetricBox(
+                              palette: palette,
+                              icon: LucideIcons.highlighter,
+                              label: '划线与批注',
+                              localText:
+                                  '本地 ${_formatCountWithComma(localHighlights)}',
+                              cloudText: cloudHighlights != null
+                                  ? '云端 ${_formatCountWithComma(cloudHighlights)}'
+                                  : (_isProbingCloudDiff ? '云端校验中...' : '云端待校验'),
+                              badgeText: hlDiff != null
+                                  ? (hlDiff > 0
+                                      ? '差 +${_formatCountWithComma(hlDiff)}'
+                                      : '✓ 已对齐')
+                                  : null,
+                              badgeIsAccent: (hlDiff ?? 0) > 0,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+
+                      // Per-Bucket Diff Breakdown Table
+                      Container(
+                        decoration: BoxDecoration(
+                          color: palette.surfaceElevated.withValues(alpha: 0.55),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: palette.border),
+                        ),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 8),
+                        child: Column(
+                          children: [
+                            _buildBucketDiffRow(
+                              palette: palette,
+                              icon: LucideIcons.inbox,
+                              title: '收件箱 (Inbox)',
+                              bucketKey: 'inbox',
+                              localCount: bInbox.localMeta,
+                              cloudCount: bInbox.cloudCount,
+                              cloudCapped: bInbox.cloudCapped,
+                              downloadBodiesOnSync: settings.offlineInbox,
+                              isSyncing: syncState.isSyncing,
+                            ),
+                            Divider(height: 12, color: palette.border),
+                            _buildBucketDiffRow(
+                              palette: palette,
+                              icon: LucideIcons.clock,
+                              title: '稍后阅读 (Later)',
+                              bucketKey: 'later',
+                              localCount: bLater.localMeta,
+                              cloudCount: bLater.cloudCount,
+                              cloudCapped: bLater.cloudCapped,
+                              downloadBodiesOnSync: settings.offlineLater,
+                              isSyncing: syncState.isSyncing,
+                            ),
+                            Divider(height: 12, color: palette.border),
+                            _buildBucketDiffRow(
+                              palette: palette,
+                              icon: LucideIcons.archive,
+                              title: '归档 (Archive)',
+                              bucketKey: 'archive',
+                              localCount: bArchive.localMeta,
+                              cloudCount: bArchive.cloudCount,
+                              cloudCapped: bArchive.cloudCapped,
+                              downloadBodiesOnSync: settings.offlineArchive,
+                              isSyncing: syncState.isSyncing,
+                            ),
+                            Divider(height: 12, color: palette.border),
+                            _buildBucketDiffRow(
+                              palette: palette,
+                              icon: LucideIcons.rss,
+                              title: 'RSS 订阅 (Feed)',
+                              bucketKey: 'feed',
+                              localCount: bFeed.localMeta,
+                              cloudCount: bFeed.cloudCount,
+                              cloudCapped: bFeed.cloudCapped,
+                              downloadBodiesOnSync: settings.offlineFeed,
+                              isSyncing: syncState.isSyncing,
+                            ),
+                          ],
+                        ),
+                      ),
+
+                      if (_cloudProbeError != null) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          '云端对比提示：$_cloudProbeError',
+                          style: TextStyle(fontSize: 12, color: palette.danger),
+                        ),
+                      ],
+
+                      const SizedBox(height: 10),
+                      Text(
+                        '最近增量时间点：${_formatSyncIsoShort(lastV3Sync)}',
+                        style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+                      ),
+                      const SizedBox(height: 12),
+
+                      // Action Buttons
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          if (syncState.isSyncing)
+                            ShadButton.destructive(
+                              size: ShadButtonSize.sm,
+                              icon: const Icon(LucideIcons.square, size: 13),
+                              onPressed: () => ref
+                                  .read(syncControllerProvider.notifier)
+                                  .cancelSync(),
+                              child: Text(
+                                syncState.total > 0
+                                    ? '停止同步 (${syncState.fetched}/${syncState.total})'
+                                    : '停止同步',
+                              ),
+                            )
+                          else
+                            ShadButton(
+                              size: ShadButtonSize.sm,
+                              icon: const Icon(LucideIcons.zap, size: 14),
+                              onPressed: () async {
+                                await ref
+                                    .read(syncControllerProvider.notifier)
+                                    .startSync(full: false);
+                                if (mounted) {
+                                  unawaited(_probeCloudDiffNow());
+                                }
+                              },
+                              child: const Text('立即增量同步'),
+                            ),
+                          ShadButton.outline(
+                            size: ShadButtonSize.sm,
+                            icon: _isProbingCloudDiff
+                                ? SizedBox(
+                                    width: 13,
+                                    height: 13,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: palette.accent,
+                                    ),
+                                  )
+                                : const Icon(LucideIcons.refreshCw, size: 13),
+                            onPressed:
+                                _isProbingCloudDiff ? null : _probeCloudDiffNow,
+                            child: Text(
+                              _isProbingCloudDiff ? '正在核对云端...' : '刷新云端对比',
+                            ),
+                          ),
+                          if (!syncState.isSyncing)
+                            ShadButton.ghost(
+                              size: ShadButtonSize.sm,
+                              onPressed: () => _confirmFullMetadataSync(palette),
+                              child: Text(
+                                '全量补齐历史索引',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: palette.textSecondary,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+          ),
+        ),
+
+        const SizedBox(height: 16),
+
+        // 2. Official Readwise Reader Style `Available Offline` 4-Bucket Card
+        FrostedShadCard(
+          palette: palette,
+          padding: const EdgeInsets.all(20),
+          title: Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(LucideIcons.hardDriveDownload,
+                      size: 18, color: palette.accent),
+                  const SizedBox(width: 8),
+                  Text(
+                    '离线文档下载',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                decoration: BoxDecoration(
+                  color: palette.accentSoft,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  '离线占用 $bodyCacheMb MB',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: palette.accent,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          description: Text(
+            '参考官方 Reader 离线策略：默认仅开启「收件箱」。勾选后自动在后台高速拉取全文排版包；关闭开关将自动清理该分组的离线正文缓存以释放空间（标题与划线完整保留）。',
+            style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.only(top: 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'AVAILABLE OFFLINE · 离线可用分组',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.8,
+                    color: palette.textMuted,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                _buildOfficialOfflineToggleItem(
+                  palette: palette,
+                  icon: LucideIcons.inbox,
+                  title: '收件箱 (Inbox)',
+                  bucketKey: 'inbox',
+                  settingKey: 'offline_inbox',
+                  enabled: settings.offlineInbox,
+                  downloadedBodies: bInbox.downloaded,
+                  localMeta: bInbox.localMeta,
+                  cloudCount: bInbox.cloudCount,
+                  cloudCapped: bInbox.cloudCapped,
+                  syncState: syncState,
+                ),
+                const SizedBox(height: 18),
+                _buildOfficialOfflineToggleItem(
+                  palette: palette,
+                  icon: LucideIcons.clock,
+                  title: '稍后阅读 (Later)',
+                  bucketKey: 'later',
+                  settingKey: 'offline_later',
+                  enabled: settings.offlineLater,
+                  downloadedBodies: bLater.downloaded,
+                  localMeta: bLater.localMeta,
+                  cloudCount: bLater.cloudCount,
+                  cloudCapped: bLater.cloudCapped,
+                  syncState: syncState,
+                ),
+                const SizedBox(height: 18),
+                _buildOfficialOfflineToggleItem(
+                  palette: palette,
+                  icon: LucideIcons.archive,
+                  title: '归档 (Archive)',
+                  bucketKey: 'archive',
+                  settingKey: 'offline_archive',
+                  enabled: settings.offlineArchive,
+                  downloadedBodies: bArchive.downloaded,
+                  localMeta: bArchive.localMeta,
+                  cloudCount: bArchive.cloudCount,
+                  cloudCapped: bArchive.cloudCapped,
+                  syncState: syncState,
+                ),
+                const SizedBox(height: 18),
+                _buildOfficialOfflineToggleItem(
+                  palette: palette,
+                  icon: LucideIcons.rss,
+                  title: 'RSS 订阅 (Feed)',
+                  bucketKey: 'feed',
+                  settingKey: 'offline_feed',
+                  enabled: settings.offlineFeed,
+                  downloadedBodies: bFeed.downloaded,
+                  localMeta: bFeed.localMeta,
+                  cloudCount: bFeed.cloudCount,
+                  cloudCapped: bFeed.cloudCapped,
+                  syncState: syncState,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildDiffMetricBox({
+    required ReaderPalette palette,
+    required IconData icon,
+    required String label,
+    required String localText,
+    required String cloudText,
+    String? badgeText,
+    bool badgeIsAccent = false,
+  }) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: palette.surfaceElevated.withValues(alpha: 0.65),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: palette.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icon, size: 14, color: palette.accent),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: palette.textSecondary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            localText,
+            style: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w800,
+              color: palette.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 3),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                cloudText,
+                style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+              ),
+              if (badgeText != null)
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                  decoration: BoxDecoration(
+                    color: (badgeIsAccent ? palette.warning : palette.success)
+                        .withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    badgeText,
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                      color: badgeIsAccent ? palette.warning : palette.success,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBucketDiffRow({
+    required ReaderPalette palette,
+    required IconData icon,
+    required String title,
+    required String bucketKey,
+    required int localCount,
+    required int? cloudCount,
+    required bool cloudCapped,
+    required bool downloadBodiesOnSync,
+    required bool isSyncing,
+  }) {
+    final int? diff =
+        cloudCount != null ? math.max(0, cloudCount - localCount) : null;
+    final hasGap = (diff != null && diff > 0) ||
+        (cloudCapped && localCount < (cloudCount ?? 10000));
+
+    return Row(
+      children: [
+        Icon(icon, size: 15, color: palette.textSecondary),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  color: palette.textPrimary,
+                ),
+              ),
+              Text(
+                cloudCount != null
+                    ? '本地 ${_formatCountWithComma(localCount)} · 云端 ${_formatCountWithComma(cloudCount, capped: cloudCapped)}'
+                    : '本地 ${_formatCountWithComma(localCount)} · 云端待校验',
+                style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+              ),
+            ],
+          ),
+        ),
+        if (cloudCount != null && !hasGap)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+              color: palette.success.withValues(alpha: 0.13),
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Text(
+              '✓ 已对齐',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                color: palette.success,
+              ),
+            ),
+          )
+        else if (hasGap)
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                '差 +${_formatCountWithComma(diff ?? 0, capped: cloudCapped)}',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: palette.warning,
+                ),
+              ),
+              const SizedBox(width: 6),
+              InkWell(
+                borderRadius: BorderRadius.circular(999),
+                onTap: isSyncing
+                    ? null
+                    : () => unawaited(
+                          ref
+                              .read(syncControllerProvider.notifier)
+                              .startBucketOfflineSync(
+                                bucketKey,
+                                downloadBodies: downloadBodiesOnSync,
+                              ),
+                        ),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+                  decoration: BoxDecoration(
+                    color: palette.accentSoft,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: palette.accent.withValues(alpha: 0.35),
+                    ),
+                  ),
+                  child: Text(
+                    '补齐',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: isSyncing ? palette.textMuted : palette.accent,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+      ],
+    );
+  }
+
+  Widget _buildOfficialOfflineToggleItem({
+    required ReaderPalette palette,
+    required IconData icon,
+    required String title,
+    required String bucketKey,
+    required String settingKey,
+    required bool enabled,
+    required int downloadedBodies,
+    required int localMeta,
+    required int? cloudCount,
+    required bool cloudCapped,
+    required SyncProgressState syncState,
+  }) {
+    final targetTotal =
+        cloudCount != null ? math.max(localMeta, cloudCount) : localMeta;
+    final shownDownloaded = enabled ? downloadedBodies : 0;
+    final isActivelyDownloadingThisBucket = syncState.isSyncing &&
+        syncState.activeBucket == bucketKey &&
+        enabled;
+
+    final double progressRatio;
+    if (!enabled) {
+      progressRatio = 0.0;
+    } else if (targetTotal <= 0) {
+      progressRatio = 1.0;
+    } else {
+      progressRatio = (shownDownloaded / targetTotal).clamp(0.0, 1.0);
+    }
+
+    final totalStr = _formatCountWithComma(
+      targetTotal,
+      capped: cloudCapped && targetTotal >= 10000,
+    );
+    final dlStr = _formatCountWithComma(shownDownloaded);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Icon(
+              icon,
+              size: 19,
+              color: enabled ? palette.textPrimary : palette.textMuted,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                title,
+                style: TextStyle(
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.w700,
+                  color: enabled ? palette.textPrimary : palette.textMuted,
+                ),
+              ),
+            ),
+            Switch.adaptive(
+              value: enabled,
+              activeTrackColor: palette.accent,
+              onChanged: (val) =>
+                  _onToggleOfflineBucket(bucketKey, settingKey, title, val),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(999),
+          child: LinearProgressIndicator(
+            value: isActivelyDownloadingThisBucket && shownDownloaded == 0
+                ? null
+                : progressRatio,
+            minHeight: 5.0,
+            backgroundColor: palette.border.withValues(alpha: 0.75),
+            valueColor: AlwaysStoppedAnimation<Color>(
+              enabled ? palette.accent : palette.border,
+            ),
+          ),
+        ),
+        const SizedBox(height: 6),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                isActivelyDownloadingThisBucket
+                    ? '正在高速下载全文包... 已离线 $dlStr / $totalStr 篇'
+                    : '已离线下载 $dlStr / $totalStr 篇 ($dlStr of $totalStr downloaded)',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: enabled ? palette.textSecondary : palette.textMuted,
+                ),
+              ),
+            ),
+            if (enabled &&
+                shownDownloaded < targetTotal &&
+                !syncState.isSyncing &&
+                (ref.read(settingsProvider).readwiseToken ?? '')
+                    .trim()
+                    .isNotEmpty)
+              InkWell(
+                onTap: () => unawaited(
+                  ref
+                      .read(syncControllerProvider.notifier)
+                      .startBucketOfflineSync(bucketKey, downloadBodies: true),
+                ),
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                  child: Text(
+                    '立即补齐 ›',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: palette.accent,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Future<void> _confirmFullMetadataSync(ReaderPalette palette) async {
+    final ok = await showShadDialog<bool>(
+      context: context,
+      builder: (ctx) => ShadDialog(
+        title: const Text('全量补齐云端历史索引？'),
+        description: const Text(
+          '此操作将扫描 Readwise 云端全部分组（包含历史归档与全部 RSS 订阅源元数据），文章量较大时可能需要数分钟。日常使用仅需点击「立即增量同步」或按分组点击「补齐」即可。',
+        ),
+        actions: [
+          ShadButton.outline(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          ShadButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('开始全量扫描'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true && mounted) {
+      await ref.read(syncControllerProvider.notifier).startSync(full: true);
+      if (mounted) {
+        unawaited(_probeCloudDiffNow());
+      }
+    }
+  }
+
   // ===========================================================================
   // Tab 1: API 与 AI 引擎
   // ===========================================================================
@@ -783,20 +1693,20 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         // Apple iCloud Bi-Directional Config Sync Card
         if (isApple) ...[
           FrostedShadCard(
-          palette: palette,
+            palette: palette,
             padding: const EdgeInsets.all(20),
-            title: Row(
+            title: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 Icon(LucideIcons.cloud, size: 18, color: palette.accent),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'Apple iCloud 免密跨设备配置同步',
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w800,
-                      color: palette.textPrimary,
-                    ),
+                Text(
+                  'Apple iCloud 免密跨设备配置同步',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: palette.textPrimary,
                   ),
                 ),
                 Container(

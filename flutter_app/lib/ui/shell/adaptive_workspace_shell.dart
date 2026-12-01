@@ -2221,12 +2221,25 @@ class _SyncFloatingPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final bucketName = switch (syncState.activeBucket) {
+      'inbox' => '收件箱',
+      'later' => '稍后阅读',
+      'archive' => '归档',
+      'feed' => 'RSS 订阅',
+      _ => '文章',
+    };
+    final countSuffix = syncState.total > 0
+        ? ' ${syncState.fetched}/${syncState.total}'
+        : (syncState.fetched > 0 ? ' ${syncState.fetched}' : '');
     final phaseLabel = switch (syncState.phase) {
-      'outbox' => '正在推送离线变更',
-      'documents' => '同步文章 ${syncState.fetched}/${syncState.total}',
-      'highlights' => '同步高亮 ${syncState.fetched}/${syncState.total}',
-      'prefetch' => '预缓存收件箱 ${syncState.fetched}/${syncState.total}',
-      _ => '正在同步 Readwise...',
+      'outbox' => '正在实时回写变更...',
+      'documents' => syncState.activeBucket != null
+          ? '同步$bucketName$countSuffix'
+          : '增量同步文章$countSuffix',
+      'highlights' => '增量同步划线$countSuffix',
+      'prefetch' => '离线缓存$bucketName$countSuffix',
+      'offline_bucket' => '离线下载$bucketName$countSuffix',
+      _ => '正在极速增量同步...',
     };
     return FrostedGlassSurface(
       palette: palette,

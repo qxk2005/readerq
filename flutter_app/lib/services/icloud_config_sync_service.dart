@@ -170,6 +170,10 @@ class IcloudConfigSyncService {
       'wallpaper_glass_opacity': s.wallpaperGlassOpacity.toStringAsFixed(2),
       'home_folded_columns': s.homeFoldedColumns.toString(),
       'home_unfolded_columns': s.homeUnfoldedColumns.toString(),
+      'offline_inbox': s.offlineInbox.toString(),
+      'offline_later': s.offlineLater.toString(),
+      'offline_archive': s.offlineArchive.toString(),
+      'offline_feed': s.offlineFeed.toString(),
     };
     void putIfNonEmpty(String k, String? v) {
       if (v != null && v.trim().isNotEmpty && !v.contains('•')) {

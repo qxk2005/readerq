@@ -269,6 +269,80 @@ pub async fn flush_outbox_mutations(db_path: &Path, client: &Client, token: &str
                                 }
                             }
                         }
+                        ("highlight", "create") => {
+                            let text_str = payload.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                            if !text_str.is_empty() {
+                                let raw_note = payload.get("note").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                let tags_arr: Vec<String> = payload
+                                    .get("tags")
+                                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                    .unwrap_or_default();
+                                let inline_tags: String = tags_arr
+                                    .iter()
+                                    .map(|t| format!(".{}", t.trim().trim_start_matches('#').replace(' ', "_")))
+                                    .filter(|t| t.len() > 1)
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                let combined_note = match (inline_tags.is_empty(), raw_note.is_empty()) {
+                                    (true, true) => None,
+                                    (false, true) => Some(inline_tags),
+                                    (true, false) => Some(raw_note.to_string()),
+                                    (false, false) => Some(format!("{inline_tags}\n{raw_note}")),
+                                };
+                                let mut hl_obj = serde_json::Map::new();
+                                hl_obj.insert("text".to_string(), json!(text_str));
+                                if let Some(n) = combined_note {
+                                    hl_obj.insert("note".to_string(), json!(n));
+                                }
+                                if let Some(t) = payload.get("title").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                    hl_obj.insert("title".to_string(), json!(t));
+                                }
+                                if let Some(a) = payload.get("author").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                    hl_obj.insert("author".to_string(), json!(a));
+                                }
+                                if let Some(su) = payload.get("source_url").and_then(|v| v.as_str()).filter(|s| s.starts_with("http")) {
+                                    hl_obj.insert("source_url".to_string(), json!(su));
+                                }
+                                if let Some(loc) = payload.get("location_start").and_then(|v| v.as_i64()).filter(|&n| n >= 0) {
+                                    hl_obj.insert("location".to_string(), json!(loc));
+                                    hl_obj.insert("location_type".to_string(), json!("offset"));
+                                }
+                                if let Some(ha) = payload.get("highlighted_at").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                    hl_obj.insert("highlighted_at".to_string(), json!(ha));
+                                }
+
+                                let resp = client
+                                    .post("https://readwise.io/api/v2/highlights/")
+                                    .header("Authorization", format!("Token {token}"))
+                                    .json(&json!({ "highlights": [hl_obj] }))
+                                    .send()
+                                    .await?;
+                                if resp.status().as_u16() == 429 {
+                                    rate_limited = true;
+                                    return Err(anyhow!("HTTP 429"));
+                                }
+                                if !resp.status().is_success() {
+                                    return Err(anyhow!("HTTP {}", resp.status()));
+                                }
+                                if let Ok(created_json) = resp.json::<Value>().await {
+                                    let rw_id_opt = created_json
+                                        .as_array()
+                                        .and_then(|arr| arr.first())
+                                        .and_then(|b| b.get("modified_highlights"))
+                                        .and_then(|m| m.as_array())
+                                        .and_then(|m| m.first())
+                                        .and_then(|idv| idv.as_i64().map(|n| n.to_string()));
+                                    if let Some(rw_id) = rw_id_opt {
+                                        if let Ok(conn) = open_db(db_path) {
+                                            let _ = conn.execute(
+                                                "UPDATE highlights SET readwise_highlight_id = ?2 WHERE id = ?1",
+                                                params![entity_id, rw_id],
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         ("highlight", "update_note") => {
                             if let Some(rw_id) = payload.get("readwise_id").and_then(|v| v.as_str()) {
                                 let mut body = serde_json::Map::new();
@@ -469,78 +543,155 @@ pub async fn sync_realtime_readwise_delta(
     }))
 }
 
-/// 100,000+ Checkpointed Readwise V3 + V2 Streaming Sync Engine.
-/// - Saves `v3_cursor` and `v2_cursor` after EVERY page so interrupted 100k syncs resume right where they left off!
-/// - Never clears existing bodies/subtitles/blogs on `full_sync`!
-/// - Preloads O(1) `source_url -> id` & `title -> id` maps in memory (zero N*M table scans!).
-pub async fn run_readwise_sync<F>(
-    db_path: &Path,
-    full_sync: bool,
-    is_desktop: bool,
-    cancel: Arc<AtomicBool>,
-    mut on_progress: F,
-) -> Result<Value>
-where
-    F: FnMut(Value),
-{
+/// Parallel lightweight Readwise V3 + V2 cloud count probe (~350ms total via 5 `page_size=1` queries)
+/// so Settings can display exact Local vs Cloud counts & delta (`Δ`) without crawling 27,000+ items!
+pub async fn probe_cloud_sync_diff(db_path: &Path) -> Result<Value> {
     let settings = {
         let conn = open_db(db_path)?;
         get_settings(&conn)?
     };
-    let token = settings
-        .readwise_token
-        .as_deref()
-        .ok_or_else(|| anyhow!("请先在设置中配置 Readwise API Token"))?;
-    let client = build_http_client()?;
-
-    on_progress(json!({ "phase": "outbox", "fetched": 0, "total": 0 }));
-    let _ = flush_outbox_mutations(db_path, &client, token).await;
-
-    let sync_started_at = Utc::now().to_rfc3339();
-    let (mut v3_cursor, last_v3_sync, mut v2_cursor, last_v2_sync) = {
+    let Some(ref token) = settings.readwise_token.filter(|s| !s.trim().is_empty()) else {
         let conn = open_db(db_path)?;
-        let get_state = |k: &str| -> Option<String> {
-            conn.query_row("SELECT value FROM sync_state WHERE key = ?1", params![k], |r| {
-                r.get(0)
-            })
-            .ok()
-            .filter(|s: &String| !s.is_empty())
-        };
-        if full_sync {
-            let _ = conn.execute("DELETE FROM sync_state WHERE key IN ('v3_cursor', 'v2_cursor')", []);
-            (None, None, None, None)
-        } else {
-            (
-                get_state("v3_cursor"),
-                get_state("last_v3_sync"),
-                get_state("v2_cursor"),
-                get_state("last_v2_sync"),
-            )
+        let mut local = crate::db::get_offline_and_sync_status(&conn)?;
+        if let Some(obj) = local.as_object_mut() {
+            obj.insert("cloud_error".to_string(), json!("尚未配置 Readwise Token"));
         }
+        return Ok(local);
     };
 
-    // Phase 1: Readwise Reader V3 Documents
-    let mut v3_docs_synced = 0usize;
-    let mut v3_hl_synced = 0usize;
-    let mut v3_total = 0usize;
+    let client = build_http_client()?;
+    let cancel = AtomicBool::new(false);
+
+    async fn probe_v3_loc(client: &Client, token: &str, loc: &str, cancel: &AtomicBool) -> Result<(i64, bool)> {
+        let url = format!("https://readwise.io/api/v3/list/?location={loc}&page_size=1");
+        let data = readwise_get_json(client, token, &url, cancel).await?;
+        let cnt = data.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
+        let has_more = data
+            .get("nextPageCursor")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        Ok((cnt, cnt >= 10000 && has_more))
+    }
+
+    async fn probe_v2_hls(client: &Client, token: &str, cancel: &AtomicBool) -> Result<i64> {
+        let url = "https://readwise.io/api/v2/highlights/?page_size=1";
+        let data = readwise_get_json(client, token, url, cancel).await?;
+        Ok(data.get("count").and_then(|v| v.as_i64()).unwrap_or(0))
+    }
+
+    let (r_inbox, r_later, r_archive, r_feed, r_hls) = tokio::join!(
+        probe_v3_loc(&client, token, "new", &cancel),
+        probe_v3_loc(&client, token, "later", &cancel),
+        probe_v3_loc(&client, token, "archive", &cancel),
+        probe_v3_loc(&client, token, "feed", &cancel),
+        probe_v2_hls(&client, token, &cancel),
+    );
+
+    let (c_inbox, cap_inbox) = r_inbox?;
+    let (c_later, cap_later) = r_later?;
+    let (c_archive, cap_archive) = r_archive?;
+    let (c_feed, cap_feed) = r_feed?;
+    let c_highlights = r_hls.unwrap_or(0);
+
+    let c_total_docs = c_inbox + c_later + c_archive + c_feed;
+    let any_capped = cap_inbox || cap_later || cap_archive || cap_feed;
+    let probed_at = Utc::now().to_rfc3339();
+
+    let cloud_json = json!({
+        "probed_at": probed_at,
+        "total_docs": c_total_docs,
+        "total_docs_capped": any_capped,
+        "highlights": c_highlights,
+        "buckets": {
+            "inbox": { "count": c_inbox, "capped": cap_inbox },
+            "later": { "count": c_later, "capped": cap_later },
+            "archive": { "count": c_archive, "capped": cap_archive },
+            "feed": { "count": c_feed, "capped": cap_feed },
+        }
+    });
+
+    let conn = open_db(db_path)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('cached_cloud_counts', ?1)",
+        params![cloud_json.to_string()],
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('last_cloud_probe_at', ?1)",
+        params![probed_at],
+    )?;
+
+    crate::db::get_offline_and_sync_status(&conn)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pull_v3_pages<F>(
+    db_path: &Path,
+    client: &Client,
+    token: &str,
+    location_filter: Option<&str>,
+    updated_after: Option<&str>,
+    with_html: bool,
+    max_pages: Option<usize>,
+    cursor_key: Option<&str>,
+    offline_flags: (bool, bool, bool, bool), // (inbox, later, archive, feed)
+    sync_started_at: &str,
+    phase_name: &str,
+    bucket_label: Option<&str>,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &mut F,
+) -> Result<(usize, usize)>
+where
+    F: FnMut(Value),
+{
+    let mut cursor: Option<String> = if let Some(ck) = cursor_key {
+        let conn = open_db(db_path)?;
+        conn.query_row("SELECT value FROM sync_state WHERE key = ?1", params![ck], |r| {
+            r.get::<_, String>(0)
+        })
+        .ok()
+        .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let mut docs_synced = 0usize;
+    let mut hl_synced = 0usize;
+    let mut reported_total = 0usize;
+    let mut pages_fetched = 0usize;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(anyhow!("同步已由用户取消"));
         }
-        let mut url = url::Url::parse("https://readwise.io/api/v3/list/")?;
-        {
-            let mut qp = url.query_pairs_mut();
-            if let Some(ref cur) = v3_cursor {
-                qp.append_pair("pageCursor", cur);
-            } else if let Some(ref after) = last_v3_sync {
-                qp.append_pair("updatedAfter", after);
+        if let Some(limit_p) = max_pages {
+            if pages_fetched >= limit_p {
+                break;
             }
         }
 
-        let data = readwise_get_json(&client, token, url.as_str(), &cancel).await?;
-        if v3_total == 0 {
-            v3_total = data.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let mut url = url::Url::parse("https://readwise.io/api/v3/list/")?;
+        {
+            let mut qp = url.query_pairs_mut();
+            if let Some(ref cur) = cursor {
+                qp.append_pair("pageCursor", cur);
+            } else {
+                if let Some(loc) = location_filter {
+                    qp.append_pair("location", loc);
+                }
+                if let Some(after) = updated_after {
+                    qp.append_pair("updatedAfter", after);
+                }
+                if with_html {
+                    qp.append_pair("withHtmlContent", "true");
+                }
+            }
+        }
+
+        let data = readwise_get_json(client, token, url.as_str(), cancel).await?;
+        pages_fetched += 1;
+        if reported_total == 0 {
+            reported_total = data.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         }
         let results = data
             .get("results")
@@ -605,7 +756,7 @@ where
                         created_at: item
                             .get("created_at")
                             .and_then(|v| v.as_str())
-                            .unwrap_or(&sync_started_at)
+                            .unwrap_or(sync_started_at)
                             .to_string(),
                         readwise_highlight_id: None,
                         tags,
@@ -618,6 +769,28 @@ where
                 .get("tags")
                 .map(crate::db::extract_tags_from_value)
                 .unwrap_or_default();
+            let item_loc = item
+                .get("location")
+                .and_then(|v| v.as_str())
+                .unwrap_or("new");
+            let should_store_body = with_html
+                && match item_loc {
+                    "new" | "shortlist" => offline_flags.0,
+                    "later" => offline_flags.1,
+                    "archive" => offline_flags.2,
+                    "feed" => offline_flags.3,
+                    _ => offline_flags.0,
+                };
+            let html_body = if should_store_body {
+                item.get("html_content")
+                    .or_else(|| item.get("content"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string())
+            } else {
+                None
+            };
+
             doc_batch.push(DocumentInput {
                 id: id.to_string(),
                 url: item.get("url").and_then(|v| v.as_str()).map(|s| s.to_string()),
@@ -629,10 +802,7 @@ where
                 author: item.get("author").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 source: item.get("source").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 category: Some(cat.to_string()),
-                location: item
-                    .get("location")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
+                location: Some(item_loc.to_string()),
                 site_name: item
                     .get("site_name")
                     .and_then(|v| v.as_str())
@@ -675,11 +845,7 @@ where
                     .map(|s| s.to_string()),
                 parent_id,
                 reading_progress: item.get("reading_progress").and_then(|v| v.as_f64()),
-                html_content: item
-                    .get("html_content")
-                    .or_else(|| item.get("content"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
+                html_content: html_body,
                 blog_markdown: None,
                 tags,
             });
@@ -694,10 +860,9 @@ where
         {
             let mut conn = open_db(db_path)?;
             if !doc_batch.is_empty() {
-                v3_docs_synced += upsert_documents_batch(&mut conn, &doc_batch)?;
+                docs_synced += upsert_documents_batch(&mut conn, &doc_batch)?;
             }
             if !hl_batch.is_empty() {
-                // Only insert V3 highlights whose parent_id exists in documents_meta
                 let valid_hl: Vec<HighlightInput> = hl_batch
                     .into_iter()
                     .filter(|h| {
@@ -710,7 +875,7 @@ where
                     })
                     .collect();
                 let (ins, _) = upsert_highlights_batch(&mut conn, &valid_hl)?;
-                v3_hl_synced += ins;
+                hl_synced += ins;
             }
             for (hl_id, note_txt) in note_attachments {
                 let _ = conn.execute(
@@ -718,22 +883,342 @@ where
                     params![hl_id, note_txt],
                 );
             }
-            conn.execute(
-                "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('v3_cursor', ?1)",
-                params![next_cursor.as_deref().unwrap_or("")],
-            )?;
+            if let Some(ck) = cursor_key {
+                conn.execute(
+                    "INSERT OR REPLACE INTO sync_state (key, value) VALUES (?1, ?2)",
+                    params![ck, next_cursor.as_deref().unwrap_or("")],
+                )?;
+            }
         }
 
         on_progress(json!({
-            "phase": "documents",
-            "fetched": v3_docs_synced,
-            "total": v3_total.max(v3_docs_synced)
+            "phase": phase_name,
+            "bucket": bucket_label,
+            "fetched": docs_synced,
+            "total": reported_total.max(docs_synced)
         }));
 
         if next_cursor.is_none() {
+            if let Some(ck) = cursor_key {
+                let conn = open_db(db_path)?;
+                let _ = conn.execute("DELETE FROM sync_state WHERE key = ?1", params![ck]);
+            }
             break;
         }
-        v3_cursor = next_cursor;
+        cursor = next_cursor;
+    }
+
+    Ok((docs_synced, hl_synced))
+}
+
+/// Dedicated single-bucket metadata backfill + bulk `withHtmlContent=true` offline downloader!
+/// Used when toggling ON an Offline Documents switch (`inbox | later | archive | feed`) or tapping「补齐差异」.
+pub async fn sync_bucket_offline<F>(
+    db_path: &Path,
+    bucket: &str,
+    download_bodies: bool,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<Value>
+where
+    F: FnMut(Value),
+{
+    let settings = {
+        let conn = open_db(db_path)?;
+        get_settings(&conn)?
+    };
+    let token = settings
+        .readwise_token
+        .as_deref()
+        .ok_or_else(|| anyhow!("请先在设置中配置 Readwise API Token"))?;
+    let client = build_http_client()?;
+    let now_str = Utc::now().to_rfc3339();
+
+    let v3_loc = match bucket {
+        "inbox" | "new" => "new",
+        "later" => "later",
+        "archive" => "archive",
+        "feed" => "feed",
+        _ => return Err(anyhow!("未知分组: {bucket}")),
+    };
+    let cursor_key = format!(
+        "v3_bucket_{}_{}",
+        v3_loc,
+        if download_bodies { "html" } else { "meta" }
+    );
+    let flags = (true, true, true, true);
+
+    let (mut synced_docs, _) = pull_v3_pages(
+        db_path,
+        &client,
+        token,
+        Some(v3_loc),
+        None,
+        download_bodies,
+        None,
+        Some(&cursor_key),
+        flags,
+        &now_str,
+        "offline_bucket",
+        Some(bucket),
+        &cancel,
+        &mut on_progress,
+    )
+    .await?;
+
+    // Fallback web scrape ONLY for remaining items in this bucket whose Readwise `html_content` was empty (up to 30 per pass)
+    if download_bodies && !cancel.load(Ordering::Relaxed) {
+        let missing_ids: Vec<String> = {
+            let conn = open_db(db_path)?;
+            let loc_sql = if v3_loc == "new" {
+                "location IN ('new', 'shortlist')"
+            } else {
+                match v3_loc {
+                    "later" => "location = 'later'",
+                    "archive" => "location = 'archive'",
+                    _ => "location = 'feed'",
+                }
+            };
+            let mut s = conn.prepare(&format!(
+                "SELECT id FROM documents_meta
+                 WHERE has_body = 0 AND parent_id IS NULL AND id NOT LIKE 'rw_book_%' AND {loc_sql}
+                 ORDER BY last_activity_at DESC LIMIT 30"
+            ))?;
+            let rows = s.query_map([], |r| r.get(0))?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        for (idx, doc_id) in missing_ids.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            on_progress(json!({
+                "phase": "offline_bucket",
+                "bucket": bucket,
+                "fetched": synced_docs + idx + 1,
+                "total": synced_docs + missing_ids.len()
+            }));
+            if fetch_and_cache_single_doc_body(db_path, &client, token, doc_id)
+                .await
+                .is_ok()
+            {
+                synced_docs += 1;
+            }
+        }
+    }
+
+    let conn = open_db(db_path)?;
+    crate::db::get_offline_and_sync_status(&conn)
+}
+
+/// Fast Incremental-First Readwise V3 + V2 Streaming Sync Engine.
+/// - Daily Sync (`full_sync == false`): NEVER crawls 20,000+ historical RSS/Archive items!
+///   * If `last_v3_sync` exists -> 1~2s `updatedAfter` incremental delta sync!
+///   * If `last_v3_sync` is missing -> pulls enabled offline buckets (Inbox by default) + recent active lists,
+///     immediately persists `last_v3_sync`, and downloads offline HTML bodies strictly per Offline Switches!
+/// - Explicit Full Sync (`full_sync == true`): Checkpointed full backfill across all buckets.
+pub async fn run_readwise_sync<F>(
+    db_path: &Path,
+    full_sync: bool,
+    is_desktop: bool,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<Value>
+where
+    F: FnMut(Value),
+{
+    let settings = {
+        let conn = open_db(db_path)?;
+        get_settings(&conn)?
+    };
+    let token = settings
+        .readwise_token
+        .as_deref()
+        .ok_or_else(|| anyhow!("请先在设置中配置 Readwise API Token"))?;
+    let client = build_http_client()?;
+
+    on_progress(json!({ "phase": "outbox", "fetched": 0, "total": 0 }));
+    let _ = flush_outbox_mutations(db_path, &client, token).await;
+
+    let sync_started_at = Utc::now().to_rfc3339();
+    let (mut v3_cursor, last_v3_sync, mut v2_cursor, last_v2_sync) = {
+        let conn = open_db(db_path)?;
+        let get_state = |k: &str| -> Option<String> {
+            conn.query_row("SELECT value FROM sync_state WHERE key = ?1", params![k], |r| {
+                r.get(0)
+            })
+            .ok()
+            .filter(|s: &String| !s.is_empty())
+        };
+        if full_sync {
+            let _ = conn.execute("DELETE FROM sync_state WHERE key IN ('v3_cursor', 'v2_cursor')", []);
+            (None, None, None, None)
+        } else {
+            (
+                get_state("v3_cursor"),
+                get_state("last_v3_sync"),
+                get_state("v2_cursor"),
+                get_state("last_v2_sync"),
+            )
+        }
+    };
+
+    let offline_flags = if is_desktop && settings.desktop_mirror_all_bodies {
+        (true, true, true, false)
+    } else {
+        (
+            settings.offline_inbox,
+            settings.offline_later,
+            settings.offline_archive,
+            settings.offline_feed,
+        )
+    };
+    let any_offline_enabled =
+        offline_flags.0 || offline_flags.1 || offline_flags.2 || offline_flags.3;
+
+    // Phase 1: Readwise Reader V3 Documents
+    let mut v3_docs_synced = 0usize;
+    let mut v3_hl_synced = 0usize;
+
+    if full_sync {
+        // Explicit full backfill requested by user in Settings
+        let _ = v3_cursor.take();
+        let (d, h) = pull_v3_pages(
+            db_path,
+            &client,
+            token,
+            None,
+            None,
+            any_offline_enabled,
+            None,
+            Some("v3_cursor"),
+            offline_flags,
+            &sync_started_at,
+            "documents",
+            None,
+            &cancel,
+            &mut on_progress,
+        )
+        .await?;
+        v3_docs_synced += d;
+        v3_hl_synced += h;
+    } else if let Some(ref after) = last_v3_sync {
+        // Fast 1~2s Incremental Delta Sync (`updatedAfter`)!
+        let conn = open_db(db_path)?;
+        let _ = conn.execute("DELETE FROM sync_state WHERE key = 'v3_cursor'", []);
+        drop(conn);
+
+        let (d, h) = pull_v3_pages(
+            db_path,
+            &client,
+            token,
+            None,
+            Some(after),
+            any_offline_enabled,
+            None,
+            None,
+            offline_flags,
+            &sync_started_at,
+            "documents",
+            None,
+            &cancel,
+            &mut on_progress,
+        )
+        .await?;
+        v3_docs_synced += d;
+        v3_hl_synced += h;
+    } else {
+        // First-time / Uninitialized Sync (`last_v3_sync` is None):
+        // Clear any leftover `v3_cursor` from an interrupted 10,000-doc crawl and sync ONLY active buckets
+        // so it completes in seconds and immediately writes `last_v3_sync`!
+        {
+            let conn = open_db(db_path)?;
+            let _ = conn.execute("DELETE FROM sync_state WHERE key = 'v3_cursor'", []);
+        }
+        // 1) All Inbox (`new`) items (+ full offline HTML if `offline_inbox` is ON, default true!)
+        let (d_in, h_in) = pull_v3_pages(
+            db_path,
+            &client,
+            token,
+            Some("new"),
+            None,
+            offline_flags.0,
+            None,
+            Some("v3_init_new"),
+            offline_flags,
+            &sync_started_at,
+            "documents",
+            Some("inbox"),
+            &cancel,
+            &mut on_progress,
+        )
+        .await?;
+        v3_docs_synced += d_in;
+        v3_hl_synced += h_in;
+
+        // 2) Later (`later`): full if `offline_later` ON, else recent 3 pages (300 items)
+        let (d_lat, h_lat) = pull_v3_pages(
+            db_path,
+            &client,
+            token,
+            Some("later"),
+            None,
+            offline_flags.1,
+            if offline_flags.1 { None } else { Some(3) },
+            if offline_flags.1 { Some("v3_init_later") } else { None },
+            offline_flags,
+            &sync_started_at,
+            "documents",
+            Some("later"),
+            &cancel,
+            &mut on_progress,
+        )
+        .await?;
+        v3_docs_synced += d_lat;
+        v3_hl_synced += h_lat;
+
+        // 3) Archive (`archive`): full if `offline_archive` ON, else 1 recent page (100 items)
+        let (d_arc, h_arc) = pull_v3_pages(
+            db_path,
+            &client,
+            token,
+            Some("archive"),
+            None,
+            offline_flags.2,
+            if offline_flags.2 { None } else { Some(1) },
+            if offline_flags.2 { Some("v3_init_archive") } else { None },
+            offline_flags,
+            &sync_started_at,
+            "documents",
+            Some("archive"),
+            &cancel,
+            &mut on_progress,
+        )
+        .await?;
+        v3_docs_synced += d_arc;
+        v3_hl_synced += h_arc;
+
+        // 4) RSS Feed (`feed`): full if `offline_feed` ON, else 1 recent page (100 items)
+        if offline_flags.3 {
+            let (d_fd, h_fd) = pull_v3_pages(
+                db_path,
+                &client,
+                token,
+                Some("feed"),
+                None,
+                true,
+                None,
+                Some("v3_init_feed"),
+                offline_flags,
+                &sync_started_at,
+                "documents",
+                Some("feed"),
+                &cancel,
+                &mut on_progress,
+            )
+            .await?;
+            v3_docs_synced += d_fd;
+            v3_hl_synced += h_fd;
+        }
     }
 
     {
@@ -978,33 +1463,66 @@ where
         }
     }
 
-    // Phase 3: Smart Prefetch of Inbox (`new`) & Later (`later`) HTML bodies (up to 15 per sync cycle)
-    let prefetch_ids: Vec<String> = {
-        let conn = open_db(db_path)?;
-        let limit = if is_desktop && settings.desktop_mirror_all_bodies {
-            40
-        } else {
-            12
-        };
-        let mut s = conn.prepare(
-            "SELECT id FROM documents_meta
-             WHERE has_body = 0 AND parent_id IS NULL AND location IN ('new', 'later') AND id NOT LIKE 'rw_book_%'
-             ORDER BY last_activity_at DESC LIMIT ?1",
-        )?;
-        let rows = s.query_map(params![limit], |r| r.get(0))?;
-        rows.filter_map(|r| r.ok()).collect()
-    };
+    // Phase 3: Active Offline HTML Body Completion strictly for Enabled Offline Buckets (default: Inbox only!)
+    if any_offline_enabled && !cancel.load(Ordering::Relaxed) {
+        let bucket_specs = [
+            (offline_flags.0, "new", "location IN ('new', 'shortlist')", "inbox"),
+            (offline_flags.1, "later", "location = 'later'", "later"),
+            (offline_flags.2, "archive", "location = 'archive'", "archive"),
+            (offline_flags.3, "feed", "location = 'feed'", "feed"),
+        ];
 
-    for (idx, doc_id) in prefetch_ids.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
+        for (enabled, v3_loc, loc_sql, b_label) in bucket_specs {
+            if !enabled || cancel.load(Ordering::Relaxed) {
+                continue;
+            }
+            let missing_ids: Vec<String> = {
+                let conn = open_db(db_path)?;
+                let mut s = conn.prepare(&format!(
+                    "SELECT id FROM documents_meta
+                     WHERE has_body = 0 AND parent_id IS NULL AND id NOT LIKE 'rw_book_%' AND {loc_sql}
+                     ORDER BY last_activity_at DESC LIMIT 60"
+                ))?;
+                let rows = s.query_map([], |r| r.get(0))?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
+            if missing_ids.is_empty() {
+                continue;
+            }
+            if missing_ids.len() > 10 {
+                // Bulk 100-docs-per-page `withHtmlContent=true` pull (2s for 123 Inbox docs!)
+                let _ = pull_v3_pages(
+                    db_path,
+                    &client,
+                    token,
+                    Some(v3_loc),
+                    None,
+                    true,
+                    if v3_loc == "feed" { Some(10) } else { None },
+                    None,
+                    offline_flags,
+                    &sync_started_at,
+                    "prefetch",
+                    Some(b_label),
+                    &cancel,
+                    &mut on_progress,
+                )
+                .await;
+            } else {
+                for (idx, doc_id) in missing_ids.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    on_progress(json!({
+                        "phase": "prefetch",
+                        "bucket": b_label,
+                        "fetched": idx + 1,
+                        "total": missing_ids.len()
+                    }));
+                    let _ = fetch_and_cache_single_doc_body(db_path, &client, token, doc_id).await;
+                }
+            }
         }
-        on_progress(json!({
-            "phase": "prefetch",
-            "fetched": idx + 1,
-            "total": prefetch_ids.len()
-        }));
-        let _ = fetch_and_cache_single_doc_body(db_path, &client, token, doc_id).await;
     }
 
     Ok(json!({

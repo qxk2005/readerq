@@ -116,6 +116,60 @@ void main() {
     final leiphoneCount =
         latestItems.where((e) => e['site_name'] == '雷峰网').length;
     expect(leiphoneCount, lessThanOrEqualTo(2));
+
+    // Verify `create_highlight` + `update_highlight` + `delete_highlight` over `html_z` column & real-time outbox
+    final createdHls = await ReaderQCoreBridge.instance.call(
+      'create_highlight',
+      {
+        'document_id': 'curated_inbox_1',
+        'text': '小群体中的信任和道德期待，不能直接放大为陌生人社会规则',
+        'note': '制度需要每一代重新解释',
+        'color': 'yellow',
+        'location_start': 10,
+        'location_end': 37,
+        'tags': ['制度', '政治哲学'],
+      },
+    ) as List<dynamic>;
+    expect(createdHls.length, equals(1));
+    final firstHl = HighlightItem.fromJson(createdHls.first as Map<String, dynamic>);
+    expect(firstHl.note, equals('制度需要每一代重新解释'));
+    expect(firstHl.tags, containsAll(['制度', '政治哲学']));
+
+    final updatedHls = await ReaderQCoreBridge.instance.call(
+      'update_highlight',
+      {
+        'id': firstHl.id,
+        'note': '更新后的深度批注',
+        'color': 'green',
+        'tags': ['制度'],
+      },
+    ) as List<dynamic>;
+    expect((updatedHls.first as Map<String, dynamic>)['color'], equals('green'));
+
+    // Verify default Offline Documents settings (`offlineInbox == true`, others `false`) & `get_offline_and_sync_status`
+    final settingsRaw = await ReaderQCoreBridge.instance.call('get_settings')
+        as Map<String, dynamic>;
+    final parsedSettings = AppSettings.fromJson(settingsRaw);
+    expect(parsedSettings.offlineInbox, isTrue);
+    expect(parsedSettings.offlineLater, isFalse);
+    expect(parsedSettings.offlineArchive, isFalse);
+    expect(parsedSettings.offlineFeed, isFalse);
+
+    final offlineStatus = await ReaderQCoreBridge.instance
+        .call('get_offline_and_sync_status') as Map<String, dynamic>;
+    expect(offlineStatus['local_total_docs'], equals(8));
+    expect(offlineStatus['local_highlights'], equals(1));
+    expect((offlineStatus['outbox_pending'] as num).toInt(), greaterThanOrEqualTo(1));
+    final buckets = offlineStatus['buckets'] as Map<String, dynamic>;
+    expect((buckets['inbox'] as Map)['total_meta'], equals(2));
+    expect((buckets['later'] as Map)['total_meta'], equals(2));
+    expect((buckets['feed'] as Map)['total_meta'], equals(4));
+
+    final clearedRes = await ReaderQCoreBridge.instance.call(
+      'clear_bucket_offline_bodies',
+      {'bucket': 'later'},
+    ) as Map<String, dynamic>;
+    expect(clearedRes['cleared'], equals(0));
   });
 
   test('AiModelCatalogHelper filters non-chat models and groups model families',

@@ -1008,7 +1008,7 @@ pub fn get_aligned_highlights_for_document(
 
     let body_bytes: Option<Vec<u8>> = conn
         .query_row(
-            "SELECT html_zstd FROM document_bodies WHERE document_id = ?1",
+            "SELECT html_z FROM document_bodies WHERE document_id = ?1",
             params![doc_id],
             |r| r.get(0),
         )
@@ -1816,6 +1816,22 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
             .and_then(|s| s.parse::<i64>().ok())
             .map(|v| v.clamp(2, 6))
             .unwrap_or(3),
+        offline_inbox: map
+            .get("offline_inbox")
+            .map(|s| s != "false")
+            .unwrap_or(true),
+        offline_later: map
+            .get("offline_later")
+            .map(|s| s == "true")
+            .unwrap_or(false),
+        offline_archive: map
+            .get("offline_archive")
+            .map(|s| s == "true")
+            .unwrap_or(false),
+        offline_feed: map
+            .get("offline_feed")
+            .map(|s| s == "true")
+            .unwrap_or(false),
     })
 }
 
@@ -2285,4 +2301,157 @@ pub fn get_widget_briefing(conn: &Connection) -> Result<serde_json::Value> {
         "reading_items": reading_json,
         "latest_items": latest_json,
     }))
+}
+
+/// Sub-millisecond local sync & 4-bucket offline cache summary (`inbox / later / archive / feed`).
+pub fn get_offline_and_sync_status(conn: &Connection) -> Result<serde_json::Value> {
+    let read_sync_key = |key: &str| -> Option<String> {
+        conn.query_row(
+            "SELECT value FROM sync_state WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    };
+
+    let last_v3_sync = read_sync_key("last_v3_sync");
+    let last_v2_sync = read_sync_key("last_v2_sync");
+    let last_cloud_probe_at = read_sync_key("last_cloud_probe_at");
+    let cached_cloud: Option<serde_json::Value> = read_sync_key("cached_cloud_counts")
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+
+    let local_total_docs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM documents_meta
+             WHERE parent_id IS NULL AND location != 'trash' AND id NOT LIKE 'rw_book_%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let local_virtual_books: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM documents_meta WHERE id LIKE 'rw_book_%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let local_highlights: i64 = conn
+        .query_row("SELECT COUNT(*) FROM highlights", [], |r| r.get(0))
+        .unwrap_or(0);
+
+    let outbox_pending: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM outbox_mutations WHERE retry_count < 5",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let body_cache_bytes: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(html_bytes), 0) FROM document_bodies",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let mut inbox_total = 0i64;
+    let mut inbox_dl = 0i64;
+    let mut later_total = 0i64;
+    let mut later_dl = 0i64;
+    let mut archive_total = 0i64;
+    let mut archive_dl = 0i64;
+    let mut feed_total = 0i64;
+    let mut feed_dl = 0i64;
+
+    let mut stmt = conn.prepare(
+        "SELECT location, COUNT(*), COALESCE(SUM(CASE WHEN has_body = 1 THEN 1 ELSE 0 END), 0)
+         FROM documents_meta
+         WHERE parent_id IS NULL AND location != 'trash' AND id NOT LIKE 'rw_book_%'
+         GROUP BY location",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    for row in rows.flatten() {
+        let (loc, tot, dl) = row;
+        match loc.as_str() {
+            "new" | "shortlist" => {
+                inbox_total += tot;
+                inbox_dl += dl;
+            }
+            "later" => {
+                later_total += tot;
+                later_dl += dl;
+            }
+            "archive" => {
+                archive_total += tot;
+                archive_dl += dl;
+            }
+            "feed" => {
+                feed_total += tot;
+                feed_dl += dl;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(serde_json::json!({
+        "last_v3_sync": last_v3_sync,
+        "last_v2_sync": last_v2_sync,
+        "last_cloud_probe_at": last_cloud_probe_at,
+        "local_total_docs": local_total_docs,
+        "local_virtual_books": local_virtual_books,
+        "local_highlights": local_highlights,
+        "outbox_pending": outbox_pending,
+        "body_cache_bytes": body_cache_bytes,
+        "cached_cloud": cached_cloud,
+        "buckets": {
+            "inbox": { "total_meta": inbox_total, "downloaded_bodies": inbox_dl },
+            "later": { "total_meta": later_total, "downloaded_bodies": later_dl },
+            "archive": { "total_meta": archive_total, "downloaded_bodies": archive_dl },
+            "feed": { "total_meta": feed_total, "downloaded_bodies": feed_dl },
+        }
+    }))
+}
+
+/// Clears cached offline HTML bodies for a specific bucket (`inbox | later | archive | feed`)
+/// when the user turns OFF that bucket's Offline toggle, preserving all article metadata, AI blogs & highlights!
+pub fn clear_bucket_offline_bodies(conn: &mut Connection, bucket: &str) -> Result<usize> {
+    let where_loc = match bucket {
+        "inbox" | "new" => "location IN ('new', 'shortlist')",
+        "later" => "location = 'later'",
+        "archive" => "location = 'archive' AND id NOT LIKE 'rw_book_%'",
+        "feed" => "location = 'feed'",
+        _ => return Ok(0),
+    };
+    let tx = conn.transaction()?;
+    let cleared = tx.execute(
+        &format!(
+            "UPDATE document_bodies
+             SET html_z = NULL, html_bytes = 0
+             WHERE html_z IS NOT NULL
+               AND document_id IN (SELECT id FROM documents_meta WHERE parent_id IS NULL AND {where_loc})"
+        ),
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM document_bodies WHERE html_z IS NULL AND blog_z IS NULL AND subtitles_z IS NULL",
+        [],
+    )?;
+    tx.execute(
+        &format!(
+            "UPDATE documents_meta SET has_body = 0 WHERE parent_id IS NULL AND {where_loc}"
+        ),
+        [],
+    )?;
+    tx.commit()?;
+    Ok(cleared)
 }

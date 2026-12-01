@@ -231,7 +231,11 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         ..write(':')
         ..write(h.locationEnd)
         ..write(':')
-        ..write(h.text.length);
+        ..write(h.text.length)
+        ..write(':')
+        ..write(h.note.length)
+        ..write(':')
+        ..write(h.tags.join(','));
     }
     final sig = buf.toString();
     if (_cachedAnchorSignature == sig && _cachedAnchorMap != null) {
@@ -367,7 +371,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       }
     }
 
-    final normQuery = clean.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final sanitizedClean = clean.replaceAll('\uFFFC', ' ');
+    final normQuery = sanitizedClean.replaceAll(RegExp(r'\s+'), ' ').trim();
     final fullNorm = normStream.toString();
     final matchIdx = fullNorm.indexOf(normQuery);
 
@@ -562,22 +567,34 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             return (start: r.start, end: r.end);
           }();
 
-    await ref.read(activeDocumentProvider.notifier).createHighlight(
-          text: clean,
-          note: note,
-          color: color,
-          locationStart: resolved.start,
-          locationEnd: resolved.end,
-          tags: tags,
-        );
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(clean.contains('![') ? '已保存图文摘录与划线笔记' : '已保存划线笔记'),
-        duration: const Duration(milliseconds: 1200),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
+    try {
+      await ref.read(activeDocumentProvider.notifier).createHighlight(
+            text: clean,
+            note: note,
+            color: color,
+            locationStart: resolved.start,
+            locationEnd: resolved.end,
+            tags: tags,
+          );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(clean.contains('![') ? '已保存图文摘录与划线笔记' : '已保存划线笔记'),
+          duration: const Duration(milliseconds: 1200),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('保存划线失败：$e'),
+          backgroundColor: ref.read(paletteProvider).danger,
+          duration: const Duration(milliseconds: 2500),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
   }
 
   Future<void> _showCreateHighlightDialog({
@@ -605,7 +622,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     final confirmed = await showShadDialog<bool>(
       context: context,
       builder: (ctx) {
-        final maxBodyH = MediaQuery.of(ctx).size.height * 0.60;
+        final kbBottom = MediaQuery.viewInsetsOf(ctx).bottom;
+        final availH = MediaQuery.sizeOf(ctx).height - kbBottom;
+        final maxBodyH = (availH * (kbBottom > 40 ? 0.44 : 0.60)).clamp(140.0, 520.0);
         return StatefulBuilder(
           builder: (ctx, setModalState) {
             return ShadDialog(
@@ -616,22 +635,28 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                       ? null
                       : Text(
                           cleanQuote,
-                          maxLines: 3,
+                          maxLines: kbBottom > 40 ? 2 : 3,
                           overflow: TextOverflow.ellipsis,
                         )),
               actions: [
                 ShadButton.outline(
-                  onPressed: () => Navigator.of(ctx).pop(false),
+                  onPressed: () {
+                    FocusManager.instance.primaryFocus?.unfocus();
+                    Navigator.of(ctx).pop(false);
+                  },
                   child: const Text('取消'),
                 ),
                 ShadButton(
-                  onPressed: () => Navigator.of(ctx).pop(true),
+                  onPressed: () {
+                    FocusManager.instance.primaryFocus?.unfocus();
+                    Navigator.of(ctx).pop(true);
+                  },
                   child: const Text('保存划线'),
                 ),
               ],
               child: ConstrainedBox(
                 constraints: BoxConstraints(
-                  maxHeight: maxBodyH.clamp(240.0, 520.0),
+                  maxHeight: maxBodyH,
                 ),
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.symmetric(vertical: 8),
@@ -741,8 +766,12 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
 
     final note = noteCtrl.text.trim();
     final tags = tagCapsuleCtrl.finalizeTags();
-    noteCtrl.dispose();
-    tagCapsuleCtrl.dispose();
+    // Defer disposal until after dialog exit transition completes (~300ms)
+    // so `ShadInput` & `TagCapsuleEditor` NEVER access a disposed controller mid-animation!
+    Future<void>.delayed(const Duration(milliseconds: 350), () {
+      noteCtrl.dispose();
+      tagCapsuleCtrl.dispose();
+    });
 
     if (confirmed == true && mounted) {
       await _saveQuickHighlight(
@@ -2518,7 +2547,10 @@ class DocumentHighlightAnchorMap {
         }
 
         // 3. Normalized stream search (handles multi-paragraph, `<br>`, & mixed `文字+图+文字` highlights!)
-        final normQ = cleanQuote.replaceAll(_wsCollapseRe, ' ').trim();
+        final normQ = cleanQuote
+            .replaceAll('\uFFFC', ' ')
+            .replaceAll(_wsCollapseRe, ' ')
+            .trim();
         if (bestStart == null && normQ.isNotEmpty && fullNorm.isNotEmpty) {
           int? bestDist;
           var searchFrom = 0;
@@ -2544,6 +2576,37 @@ class DocumentHighlightAnchorMap {
               }
             }
             searchFrom = mIdx + 1;
+          }
+        }
+
+        // 3b. Whitespace-agnostic CJK/inline-span search (handles iOS SelectionArea span boundary spacing differences!)
+        if (bestStart == null && normQ.isNotEmpty && fullNorm.isNotEmpty) {
+          final compactStreamBuf = StringBuffer();
+          final compactToStreamIdx = <int>[];
+          for (var sIdx = 0; sIdx < fullNorm.length; sIdx++) {
+            final cu = fullNorm.codeUnitAt(sIdx);
+            if (cu != 0x20) {
+              compactStreamBuf.writeCharCode(cu);
+              compactToStreamIdx.add(sIdx);
+            }
+          }
+          final compactQ = normQ.replaceAll(' ', '');
+          final compactFull = compactStreamBuf.toString();
+          if (compactQ.length >= 4 && compactFull.isNotEmpty) {
+            final cIdx = compactFull.indexOf(compactQ);
+            if (cIdx >= 0 && cIdx + compactQ.length <= compactToStreamIdx.length) {
+              final mStart = compactToStreamIdx[cIdx];
+              final mEnd = compactToStreamIdx[cIdx + compactQ.length - 1];
+              if (mEnd < charToDocOffset.length) {
+                bestStart = charToDocOffset[mStart];
+                final lastB = charToBlockIdx[mEnd];
+                bestEnd = (charToDocOffset[mEnd] + 1)
+                    .clamp(bestStart + 1, math.max(bestStart + 1, doc.blocks[lastB].charEnd))
+                    .toInt();
+                firstMatchedBlock = charToBlockIdx[mStart];
+                lastMatchedBlock = lastB;
+              }
+            }
           }
         }
 
