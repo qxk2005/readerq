@@ -1,4 +1,5 @@
 import Flutter
+import QuartzCore
 import Security
 import UIKit
 
@@ -302,11 +303,43 @@ final class ReaderQDuoHostViewController: UIViewController {
   override func viewSafeAreaInsetsDidChange() {
     super.viewSafeAreaInsetsDidChange()
     syncSafeAreaToFlutter()
+    syncMetalDrawableSizeIfNeeded()
   }
 
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
+    if flutterVC.view.frame != view.bounds {
+      flutterVC.view.frame = view.bounds
+    }
     syncSafeAreaToFlutter()
+    syncMetalDrawableSizeIfNeeded()
+  }
+
+  /// Ensures Apple's native `CAMetalLayer` (`FLTUseFlutterMetalLayer = false`) always matches
+  /// the active outer (`466x678`) or unfolded inner (`951x669`) screen pixel dimensions immediately,
+  /// preventing stale outer-screen drawables from ever stretching across the unfolded inner screen!
+  func syncMetalDrawableSizeIfNeeded() {
+    let bounds = flutterVC.view.bounds
+    guard bounds.width > 0, bounds.height > 0 else { return }
+    let sceneScale = view.window?.windowScene?.screen.scale ?? traitCollection.displayScale
+    let scale = sceneScale > 0 ? sceneScale : 3.0
+    if flutterVC.view.contentScaleFactor != scale {
+      flutterVC.view.contentScaleFactor = scale
+    }
+    if let metalLayer = flutterVC.view.layer as? CAMetalLayer {
+      let targetDrawable = CGSize(
+        width: (bounds.width * scale).rounded(),
+        height: (bounds.height * scale).rounded()
+      )
+      if metalLayer.contentsScale != scale {
+        metalLayer.contentsScale = scale
+      }
+      if metalLayer.drawableSize != targetDrawable {
+        metalLayer.drawableSize = targetDrawable
+        flutterVC.view.setNeedsLayout()
+        flutterVC.view.layoutIfNeeded()
+      }
+    }
   }
 
   func syncSafeAreaToFlutter() {
@@ -439,6 +472,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
       self.syncTabBarVisibility(animated: false)
       self.reportMetricsIfChanged()
       self.hostOwner?.syncSafeAreaToFlutter()
+      self.hostOwner?.syncMetalDrawableSizeIfNeeded()
     }
   }
 
@@ -454,13 +488,15 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     if nowUnfolded != isUnfoldedState {
       isUnfoldedState = nowUnfolded
       rebuildVerticalBarItems(force: true)
-      // Re-sync metrics & safe area after fold/unfold animation settles so Flutter viewport never desyncs!
-      for delay in [0.05, 0.16] {
+      hostOwner?.syncMetalDrawableSizeIfNeeded()
+      // Re-sync metrics, safe area & Metal drawable size after fold/unfold animation settles so Flutter viewport never desyncs!
+      for delay in [0.05, 0.16, 0.32] {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
           guard let self = self else { return }
           self.syncTabBarVisibility(animated: false)
           self.reportMetricsIfChanged()
           self.hostOwner?.syncSafeAreaToFlutter()
+          self.hostOwner?.syncMetalDrawableSizeIfNeeded()
           self.hostOwner?.flutterVC.view.setNeedsLayout()
         }
       }

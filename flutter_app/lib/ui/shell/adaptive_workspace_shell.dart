@@ -649,11 +649,32 @@ class _AdaptiveWorkspaceShellState
 
     final activeArtwork =
         MasterpieceGalleryCatalog.resolveActiveArtwork(settings);
+    final bool isDuoFullStageBrowse = (filter.navTab == 'home' ||
+            filter.navTab == 'zen' ||
+            filter.navTab == 'review' ||
+            filter.navTab == 'settings') &&
+        activeDoc.selectedId == null;
+    final bool isAndroidFullStageBrowse = (filter.navTab == 'home' ||
+            filter.navTab == 'zen' ||
+            filter.navTab == 'review' ||
+            filter.navTab == 'settings' ||
+            filter.navTab == 'highlights') &&
+        activeDoc.selectedId == null;
+    final bool isSplitBookWithIsolatedLeftCanvas = settings.isWallpaperEnabled &&
+        ((isIosDuoMode &&
+                isDuoUnfolded &&
+                !isDuoFullStageBrowse &&
+                !duoLeftCollapsed) ||
+            (isAndroidFoldableBook && !isAndroidFullStageBrowse));
     final bool showMasterpieceCanvas = settings.isWallpaperEnabled &&
         (activeDoc.selectedId == null ||
-            (isDuoUnfolded && !duoLeftCollapsed) ||
+            (isIosDuoMode && isDuoUnfolded && !duoLeftCollapsed) ||
             isAndroidFoldableBook ||
             (!isIosDuoMode && !isCompactPhone));
+    // Never mount a full-screen Masterpiece layer behind the right-hand reading page during split-book reading!
+    // Instead, the left companion page mounts its own self-contained Masterpiece + BackdropFilter inside a single RepaintBoundary.
+    final bool showRootFullBleedWallpaper =
+        showMasterpieceCanvas && !isSplitBookWithIsolatedLeftCanvas;
 
     return PopScope(
       canPop: activeDoc.selectedId == null && rightTab == null,
@@ -683,18 +704,13 @@ class _AdaptiveWorkspaceShellState
               : null,
           body: Stack(
             children: [
-              // Layer 0: Full-bleed World Masterpiece Canvas (extends beneath iOS 27 Liquid Glass Vertical Bar & Android Floating Capsule!)
-              if (settings.isWallpaperEnabled)
+              // Layer 0: Full-bleed World Masterpiece Canvas ONLY on full-stage browse views (never behind unfolded reading pane!)
+              if (showRootFullBleedWallpaper)
                 Positioned.fill(
-                  child: AnimatedOpacity(
-                    duration: const Duration(milliseconds: 340),
-                    curve: Curves.easeOutCubic,
-                    opacity: showMasterpieceCanvas ? 1.0 : 0.0,
-                    child: IgnorePointer(
-                      child: MasterpieceStageBackground(
-                        artwork: activeArtwork,
-                        palette: palette,
-                      ),
+                  child: IgnorePointer(
+                    child: MasterpieceStageBackground(
+                      artwork: activeArtwork,
+                      palette: palette,
                     ),
                   ),
                 ),
@@ -705,6 +721,8 @@ class _AdaptiveWorkspaceShellState
                         ? _buildIosDuoUnfoldedBookWorkspace(
                             mq: mq,
                             palette: palette,
+                            settings: settings,
+                            activeArtwork: activeArtwork,
                             filter: filter,
                             activeDoc: activeDoc,
                             rightTab: rightTab,
@@ -733,6 +751,8 @@ class _AdaptiveWorkspaceShellState
                             ? _buildFoldableHingeSplitLayout(
                                 mq: mq,
                                 palette: palette,
+                                settings: settings,
+                                activeArtwork: activeArtwork,
                                 filter: filter,
                                 activeDoc: activeDoc,
                                 rightTab: rightTab,
@@ -897,6 +917,8 @@ class _AdaptiveWorkspaceShellState
   Widget _buildIosDuoUnfoldedBookWorkspace({
     required MediaQueryData mq,
     required ReaderPalette palette,
+    required AppSettings settings,
+    required MasterpieceArtwork activeArtwork,
     required WorkspaceFilter filter,
     required ActiveDocumentState activeDoc,
     required String? rightTab,
@@ -942,15 +964,21 @@ class _AdaptiveWorkspaceShellState
       );
     }
 
-    final rightBookPage = _DuoBookRightReadingStage(
-      palette: palette,
-      inspectorTab: rightTab,
-      onCloseInspector: () =>
-          ref.read(rightInspectorTabProvider.notifier).state = null,
-      readerPage: NativeReadingPane(
-        key: ValueKey('duo_inner_reader_${activeDoc.selectedId ?? "none"}'),
-        hideTopToolbar: true,
-        isFoldableTabletop: isTabletop,
+    final rightBookPage = MasterpieceGlassScope(
+      enabled: false,
+      glassOpacity: settings.wallpaperGlassOpacity,
+      artwork: activeArtwork,
+      wallpaperMode: settings.wallpaperMode,
+      child: _DuoBookRightReadingStage(
+        palette: palette,
+        inspectorTab: rightTab,
+        onCloseInspector: () =>
+            ref.read(rightInspectorTabProvider.notifier).state = null,
+        readerPage: NativeReadingPane(
+          key: ValueKey('duo_inner_reader_${activeDoc.selectedId ?? "none"}'),
+          hideTopToolbar: true,
+          isFoldableTabletop: isTabletop,
+        ),
       ),
     );
 
@@ -1005,21 +1033,21 @@ class _AdaptiveWorkspaceShellState
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Expanded(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: palette.background,
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: palette.isDark ? 0.34 : 0.12,
+                child: RepaintBoundary(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: palette.background,
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(
+                            alpha: palette.isDark ? 0.34 : 0.12,
+                          ),
+                          blurRadius: 16,
+                          offset: const Offset(4, 0),
                         ),
-                        blurRadius: 16,
-                        offset: const Offset(4, 0),
-                      ),
-                    ],
-                  ),
-                  child: ClipRect(
-                    child: RepaintBoundary(
+                      ],
+                    ),
+                    child: ClipRect(
                       child: Padding(
                         padding: EdgeInsets.only(
                           top: mq.padding.top,
@@ -1034,14 +1062,28 @@ class _AdaptiveWorkspaceShellState
               foldCreaseGutter,
               SizedBox(
                 width: rightCompanionWidth + mq.padding.right,
-                child: ClipRect(
-                  child: RepaintBoundary(
-                    child: Padding(
-                      padding: EdgeInsets.only(
-                        top: mq.padding.top,
-                        right: mq.padding.right,
-                      ),
-                      child: companionPage,
+                child: RepaintBoundary(
+                  child: ClipRect(
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        if (settings.isWallpaperEnabled)
+                          IgnorePointer(
+                            child: MasterpieceStageBackground(
+                              artwork: activeArtwork,
+                              palette: palette,
+                            ),
+                          )
+                        else
+                          ColoredBox(color: palette.background),
+                        Padding(
+                          padding: EdgeInsets.only(
+                            top: mq.padding.top,
+                            right: mq.padding.right,
+                          ),
+                          child: companionPage,
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -1061,35 +1103,49 @@ class _AdaptiveWorkspaceShellState
           children: [
             SizedBox(
               width: mq.padding.left + naturalLeftPageWidth,
-              child: ClipRect(
-                child: RepaintBoundary(
-                  child: Padding(
-                    padding: EdgeInsets.only(
-                      top: mq.padding.top,
-                      left: mq.padding.left,
-                    ),
-                    child: companionPage,
+              child: RepaintBoundary(
+                child: ClipRect(
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      if (settings.isWallpaperEnabled)
+                        IgnorePointer(
+                          child: MasterpieceStageBackground(
+                            artwork: activeArtwork,
+                            palette: palette,
+                          ),
+                        )
+                      else
+                        ColoredBox(color: palette.background),
+                      Padding(
+                        padding: EdgeInsets.only(
+                          top: mq.padding.top,
+                          left: mq.padding.left,
+                        ),
+                        child: companionPage,
+                      ),
+                    ],
                   ),
                 ),
               ),
             ),
             foldCreaseGutter,
             Expanded(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: palette.background,
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(
-                        alpha: palette.isDark ? 0.34 : 0.12,
+              child: RepaintBoundary(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: palette.background,
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(
+                          alpha: palette.isDark ? 0.34 : 0.12,
+                        ),
+                        blurRadius: 16,
+                        offset: const Offset(-4, 0),
                       ),
-                      blurRadius: 16,
-                      offset: const Offset(-4, 0),
-                    ),
-                  ],
-                ),
-                child: ClipRect(
-                  child: RepaintBoundary(
+                    ],
+                  ),
+                  child: ClipRect(
                     child: Padding(
                       padding: EdgeInsets.only(
                         top: mq.padding.top,
@@ -1187,6 +1243,8 @@ class _AdaptiveWorkspaceShellState
   Widget _buildFoldableHingeSplitLayout({
     required MediaQueryData mq,
     required ReaderPalette palette,
+    required AppSettings settings,
+    required MasterpieceArtwork activeArtwork,
     required WorkspaceFilter filter,
     required ActiveDocumentState activeDoc,
     required String? rightTab,
@@ -1253,18 +1311,24 @@ class _AdaptiveWorkspaceShellState
 
     final companionPage = const DuoArticleCompanionPane();
 
-    final rightBookPage = _DuoBookRightReadingStage(
-      palette: palette,
-      inspectorTab: rightTab,
-      onCloseInspector: () =>
-          ref.read(rightInspectorTabProvider.notifier).state = null,
-      readerPage: NativeReadingPane(
-        key: ValueKey('foldable_reader_${activeDoc.selectedId ?? "none"}'),
-        isFoldableTabletop: isTabletop,
-        onBack: activeDoc.selectedId != null
-            ? () =>
-                ref.read(activeDocumentProvider.notifier).selectDocument(null)
-            : null,
+    final rightBookPage = MasterpieceGlassScope(
+      enabled: false,
+      glassOpacity: settings.wallpaperGlassOpacity,
+      artwork: activeArtwork,
+      wallpaperMode: settings.wallpaperMode,
+      child: _DuoBookRightReadingStage(
+        palette: palette,
+        inspectorTab: rightTab,
+        onCloseInspector: () =>
+            ref.read(rightInspectorTabProvider.notifier).state = null,
+        readerPage: NativeReadingPane(
+          key: ValueKey('foldable_reader_${activeDoc.selectedId ?? "none"}'),
+          isFoldableTabletop: isTabletop,
+          onBack: activeDoc.selectedId != null
+              ? () =>
+                  ref.read(activeDocumentProvider.notifier).selectDocument(null)
+              : null,
+        ),
       ),
     );
 
@@ -1292,48 +1356,69 @@ class _AdaptiveWorkspaceShellState
                 gutterWidth * 0.5 +
                 _duoSplitDelta)
             .clamp(minLeft, maxLeft);
-        final rightPaperStartX =
-            mq.padding.left + naturalLeftWidth + gutterWidth * 0.5;
 
-        return Stack(
-          fit: StackFit.expand,
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Positioned(
-              left: rightPaperStartX.clamp(0.0, fullSceneW),
-              right: 0,
-              top: 0,
-              bottom: 0,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: palette.background,
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(
-                        alpha: palette.isDark ? 0.34 : 0.12,
+            SizedBox(
+              width: mq.padding.left + naturalLeftWidth,
+              child: RepaintBoundary(
+                child: ClipRect(
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      if (settings.isWallpaperEnabled)
+                        IgnorePointer(
+                          child: MasterpieceStageBackground(
+                            artwork: activeArtwork,
+                            palette: palette,
+                          ),
+                        )
+                      else
+                        ColoredBox(color: palette.background),
+                      Padding(
+                        padding: EdgeInsets.only(
+                          top: mq.padding.top,
+                          left: mq.padding.left,
+                        ),
+                        child: Row(
+                          children: [
+                            navRail,
+                            Expanded(child: companionPage),
+                          ],
+                        ),
                       ),
-                      blurRadius: 16,
-                      offset: const Offset(-4, 0),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
-            SafeArea(
-              bottom: false,
-              child: Row(
-                children: [
-                  SizedBox(
-                    width: naturalLeftWidth,
-                    child: Row(
-                      children: [
-                        navRail,
-                        Expanded(child: companionPage),
-                      ],
+            foldCreaseGutter,
+            Expanded(
+              child: RepaintBoundary(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: palette.background,
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(
+                          alpha: palette.isDark ? 0.34 : 0.12,
+                        ),
+                        blurRadius: 16,
+                        offset: const Offset(-4, 0),
+                      ),
+                    ],
+                  ),
+                  child: ClipRect(
+                    child: Padding(
+                      padding: EdgeInsets.only(
+                        top: mq.padding.top,
+                        right: mq.padding.right,
+                      ),
+                      child: rightBookPage,
                     ),
                   ),
-                  foldCreaseGutter,
-                  Expanded(child: rightBookPage),
-                ],
+                ),
               ),
             ),
           ],
