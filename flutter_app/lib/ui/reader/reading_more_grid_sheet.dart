@@ -782,6 +782,180 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                             ],
                           ),
                         ),
+                        const SizedBox(height: 7),
+                        if (settings.isWallpaperEnabled)
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Container(
+                                  height: 35,
+                                  decoration: BoxDecoration(
+                                    color: palette.surfaceElevated
+                                        .withValues(alpha: 0.75),
+                                    borderRadius: BorderRadius.circular(11),
+                                    border: Border.all(color: palette.border),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Expanded(
+                                        child: InkWell(
+                                          key: const ValueKey(
+                                            'more_grid_glass_dec',
+                                          ),
+                                          borderRadius:
+                                              const BorderRadius.horizontal(
+                                            left: Radius.circular(10),
+                                          ),
+                                          onTap: () {
+                                            ReaderHaptics.selectionTick(
+                                              bypassThrottle: true,
+                                            );
+                                            ref
+                                                .read(settingsProvider.notifier)
+                                                .adjustReaderGlassOpacity(
+                                                  -0.04,
+                                                );
+                                          },
+                                          child: Center(
+                                            child: Text(
+                                              '通透 -',
+                                              style: TextStyle(
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w700,
+                                                color: palette.textPrimary,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      Container(
+                                        width: 1,
+                                        height: 16,
+                                        color: palette.border,
+                                      ),
+                                      Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 9,
+                                        ),
+                                        child: Text(
+                                          '毛玻璃 ${(settings.readerGlassOpacity * 100).round()}%',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w800,
+                                            color: palette.accent,
+                                          ),
+                                        ),
+                                      ),
+                                      Container(
+                                        width: 1,
+                                        height: 16,
+                                        color: palette.border,
+                                      ),
+                                      Expanded(
+                                        child: InkWell(
+                                          key: const ValueKey(
+                                            'more_grid_glass_inc',
+                                          ),
+                                          borderRadius:
+                                              const BorderRadius.horizontal(
+                                            right: Radius.circular(10),
+                                          ),
+                                          onTap: () {
+                                            ReaderHaptics.selectionTick(
+                                              bypassThrottle: true,
+                                            );
+                                            ref
+                                                .read(settingsProvider.notifier)
+                                                .adjustReaderGlassOpacity(0.04);
+                                          },
+                                          child: Center(
+                                            child: Text(
+                                              '浓润 +',
+                                              style: TextStyle(
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w700,
+                                                color: palette.textPrimary,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Tooltip(
+                                message: '切换底层大师名画',
+                                child: InkWell(
+                                  key: const ValueKey(
+                                    'more_grid_cycle_artwork',
+                                  ),
+                                  borderRadius: BorderRadius.circular(11),
+                                  onTap: () {
+                                    ReaderHaptics.lightTap();
+                                    final curArt = MasterpieceGalleryCatalog
+                                        .resolveActiveArtwork(settings);
+                                    final nextId = MasterpieceGalleryCatalog
+                                        .nextArtworkId(curArt.id);
+                                    ref
+                                        .read(settingsProvider.notifier)
+                                        .updateMap({
+                                      'wallpaper_mode': 'fixed',
+                                      'wallpaper_id': nextId,
+                                    });
+                                  },
+                                  child: Container(
+                                    width: 38,
+                                    height: 35,
+                                    decoration: BoxDecoration(
+                                      color: palette.accentSoft,
+                                      borderRadius: BorderRadius.circular(11),
+                                      border: Border.all(
+                                        color: palette.accent
+                                            .withValues(alpha: 0.45),
+                                      ),
+                                    ),
+                                    child: Icon(
+                                      LucideIcons.palette,
+                                      size: 16,
+                                      color: palette.accent,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          )
+                        else
+                          InkWell(
+                            borderRadius: BorderRadius.circular(11),
+                            onTap: () {
+                              ReaderHaptics.lightTap();
+                              ref.read(settingsProvider.notifier).updateMap({
+                                'wallpaper_mode': 'daily',
+                              });
+                            },
+                            child: Container(
+                              height: 34,
+                              decoration: BoxDecoration(
+                                color: palette.accentSoft,
+                                borderRadius: BorderRadius.circular(11),
+                                border: Border.all(
+                                  color: palette.accent.withValues(alpha: 0.4),
+                                ),
+                              ),
+                              child: Center(
+                                child: Text(
+                                  '✨ 开启世界名画毛玻璃背景',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: palette.accent,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                   ),

@@ -1194,6 +1194,14 @@ void main() {
     await tester.pump(const Duration(milliseconds: 150));
     expect(capturedRef.read(activeDocumentProvider).selectedId, 'duo_step_doc_1');
 
+    // Verify MasterpieceStageBackground spans 100% of the screen (`466x678`, including right vertical bar!)
+    // and FrostedReadingScrollSheet wraps the reading column!
+    expect(find.byType(MasterpieceStageBackground), findsOneWidget);
+    final bgSize = tester.getSize(find.byType(MasterpieceStageBackground));
+    expect(bgSize.width, closeTo(466.0, 0.5));
+    expect(bgSize.height, closeTo(678.0, 0.5));
+    expect(find.byType(FrostedReadingScrollSheet), findsOneWidget);
+
     // 1) Emit `toggle_more_sheet` -> opens 2-column Liquid Glass More Panel with `归档本文` & `移至稍后读` side-by-side at top!
     IosDuoShellService.instance.debugEmitCommand('toggle_more_sheet');
     await tester.pump();
@@ -1210,6 +1218,8 @@ void main() {
     expect(find.text('移至稍后读'), findsOneWidget);
     expect(find.text('文章标签'), findsOneWidget);
     expect(find.text('点选划线'), findsOneWidget);
+    expect(find.textContaining('毛玻璃 85%'), findsOneWidget);
+    expect(find.byKey(const ValueKey('more_grid_cycle_artwork')), findsOneWidget);
 
     // Tapping theme swatch inside More sheet triggers selection haptic WITHOUT closing the sheet!
     recordedHaptics.clear();

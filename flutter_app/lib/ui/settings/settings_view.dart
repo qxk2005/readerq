@@ -3414,6 +3414,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         MasterpieceGalleryCatalog.resolveActiveArtwork(settings);
     final dailyArt = MasterpieceGalleryCatalog.dailyArtwork();
     final pct = (settings.wallpaperGlassOpacity * 100).round();
+    final readerPct = (settings.readerGlassOpacity * 100).round();
 
     return FrostedShadCard(
       palette: palette,
@@ -3435,7 +3436,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         ],
       ),
       description: Text(
-        '在发现、文库、订阅目录树、禅读与设置等非正文界面展示全出血世界名画，前景卡片采用随主题色温自适应的高对比光学毛玻璃；进入文章正文时自动恢复纯净护眼纸张。',
+        '世界名画 100% 全出血铺满全屏（包含右侧竖栏与拇指留白区），发现/文库卡片与正文阅读画卷均采用随主题色温自适应的高柔光光学毛玻璃，兼顾艺术质感与长文护眼清晰度。',
         style: TextStyle(fontSize: 12.5, height: 1.48, color: palette.textSecondary),
       ),
       child: Padding(
@@ -3488,7 +3489,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
               const SizedBox(height: 16),
               _buildSliderRow(
                 palette: palette,
-                label: '前景毛玻璃底衬浓度（越高文字对比越强）',
+                label: '浏览卡片毛玻璃浓度（发现 / 文库 / 设置）',
                 valueText: '$pct%',
                 value: settings.wallpaperGlassOpacity.clamp(0.58, 0.95),
                 min: 0.58,
@@ -3497,6 +3498,20 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                 onChanged: (v) {
                   ref.read(settingsProvider.notifier).updateMap({
                     'wallpaper_glass_opacity': v.toStringAsFixed(2),
+                  });
+                },
+              ),
+              _buildSliderRow(
+                palette: palette,
+                label: '正文画卷毛玻璃浓度（阅读护眼 · 推荐 82%~88%）',
+                valueText: '$readerPct%',
+                value: settings.readerGlassOpacity.clamp(0.58, 0.96),
+                min: 0.58,
+                max: 0.96,
+                divisions: 38,
+                onChanged: (v) {
+                  ref.read(settingsProvider.notifier).updateMap({
+                    'reader_glass_opacity': v.toStringAsFixed(2),
                   });
                 },
               ),

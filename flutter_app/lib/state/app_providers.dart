@@ -376,6 +376,11 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
     final next = (state.fontSize + delta).clamp(13.0, 28.0);
     await updateMap({'font_size': next.toStringAsFixed(0)});
   }
+
+  Future<void> adjustReaderGlassOpacity(double delta) async {
+    final next = (state.readerGlassOpacity + delta).clamp(0.58, 0.96);
+    await updateMap({'reader_glass_opacity': next.toStringAsFixed(2)});
+  }
 }
 
 final settingsProvider =

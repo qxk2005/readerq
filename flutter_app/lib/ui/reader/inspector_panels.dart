@@ -9,6 +9,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../models/reader_models.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
+import '../common/masterpiece_glass.dart';
 import '../common/native_markdown_view.dart';
 import '../common/tag_capsule_editor.dart';
 import 'duo_article_companion_cover.dart';
@@ -544,8 +545,11 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
       }
     });
 
+    final glassActive =
+        MasterpieceGlassScope.isActive(context) && !widget.isSheet;
+
     return ColoredBox(
-      color: palette.sidebarBg,
+      color: glassActive ? Colors.transparent : palette.sidebarBg,
       child: SafeArea(
         left: widget.isSheet,
         right: widget.isSheet,
@@ -1307,13 +1311,17 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
   // TAB 3: GHOSTREADER AI ('ai')
   // ===========================================================================
   Widget _buildGhostReaderTab(DocumentFull? doc, ReaderPalette palette) {
+    final glassActive =
+        MasterpieceGlassScope.isActive(context) && !widget.isSheet;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         // Context Header Banner
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          color: palette.surface,
+          color: glassActive
+              ? palette.surface.withValues(alpha: 0.45)
+              : palette.surface,
           child: Row(
             children: [
               Icon(LucideIcons.sparkles, size: 14, color: palette.accent),
@@ -1472,7 +1480,9 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
         Container(
           padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
           decoration: BoxDecoration(
-            color: palette.surface,
+            color: glassActive
+                ? palette.surface.withValues(alpha: 0.52)
+                : palette.surface,
             border: Border(top: BorderSide(color: palette.border)),
           ),
           child: Row(

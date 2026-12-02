@@ -163,6 +163,7 @@ class MasterpieceGalleryCatalog {
 class MasterpieceGlassScope extends InheritedWidget {
   final bool enabled;
   final double glassOpacity;
+  final double readerGlassOpacity;
   final MasterpieceArtwork? artwork;
   final String wallpaperMode;
 
@@ -170,6 +171,7 @@ class MasterpieceGlassScope extends InheritedWidget {
     super.key,
     required this.enabled,
     required this.glassOpacity,
+    this.readerGlassOpacity = 0.85,
     this.artwork,
     this.wallpaperMode = 'daily',
     required super.child,
@@ -178,6 +180,7 @@ class MasterpieceGlassScope extends InheritedWidget {
   static const MasterpieceGlassScope _disabledFallback = MasterpieceGlassScope(
     enabled: false,
     glassOpacity: 0.82,
+    readerGlassOpacity: 0.85,
     child: SizedBox.shrink(),
   );
 
@@ -192,6 +195,7 @@ class MasterpieceGlassScope extends InheritedWidget {
   bool updateShouldNotify(MasterpieceGlassScope oldWidget) {
     return enabled != oldWidget.enabled ||
         glassOpacity != oldWidget.glassOpacity ||
+        readerGlassOpacity != oldWidget.readerGlassOpacity ||
         artwork?.id != oldWidget.artwork?.id ||
         artwork?.customFilePath != oldWidget.artwork?.customFilePath ||
         wallpaperMode != oldWidget.wallpaperMode;
@@ -385,6 +389,92 @@ class FrostedGlassSurface extends StatelessWidget {
               border: Border.all(color: rim, width: bWidth),
             ),
             child: child,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Floating rounded optical frosted-glass paper scroll (`sigma=28`, specular `glassRimBorder`,
+/// subtle museum shadow) for `原文精读`, `AI 深度博客`, and `AI 导师 / 划线笔记 / 文章信息` panels.
+/// Keeps `RepaintBoundary` strictly INSIDE `BackdropFilter` so 120Hz scrolling never re-blurs
+/// the underlying full-screen World Masterpiece oil painting while preserving full backdrop sampling!
+class FrostedReadingScrollSheet extends StatelessWidget {
+  final ReaderPalette palette;
+  final EdgeInsetsGeometry margin;
+  final BorderRadius borderRadius;
+  final bool forceOpaqueInterior;
+  final Widget child;
+
+  const FrostedReadingScrollSheet({
+    super.key,
+    required this.palette,
+    required this.child,
+    this.margin = EdgeInsets.zero,
+    this.borderRadius = const BorderRadius.all(Radius.circular(22)),
+    this.forceOpaqueInterior = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final scope = MasterpieceGlassScope.of(context);
+    if (!scope.enabled) {
+      return ColoredBox(
+        color: palette.background,
+        child: RepaintBoundary(child: child),
+      );
+    }
+
+    final shadow = <BoxShadow>[
+      BoxShadow(
+        color: Colors.black.withValues(alpha: palette.isDark ? 0.30 : 0.11),
+        blurRadius: 22,
+        offset: const Offset(0, 6),
+      ),
+    ];
+
+    if (forceOpaqueInterior) {
+      return Padding(
+        padding: margin,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: palette.background,
+            borderRadius: borderRadius,
+            border: Border.all(color: palette.glassRimBorder, width: 1.05),
+            boxShadow: shadow,
+          ),
+          child: ClipRRect(
+            borderRadius: borderRadius,
+            child: RepaintBoundary(child: child),
+          ),
+        ),
+      );
+    }
+
+    final paperFill = palette.glassFill(scope.readerGlassOpacity);
+    return Padding(
+      padding: margin,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: borderRadius,
+          boxShadow: shadow,
+        ),
+        child: ClipRRect(
+          borderRadius: borderRadius,
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 28.0, sigmaY: 28.0),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: paperFill,
+                borderRadius: borderRadius,
+                border: Border.all(
+                  color: palette.glassRimBorder,
+                  width: 1.05,
+                ),
+              ),
+              child: RepaintBoundary(child: child),
+            ),
           ),
         ),
       ),

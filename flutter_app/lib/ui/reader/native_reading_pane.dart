@@ -1022,11 +1022,14 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       _handlePendingJumpOffset(doc, activeState.pendingJumpHighlightCharOffset);
     }
 
+    final glassScope = MasterpieceGlassScope.of(context);
+    final glassActive = glassScope.enabled;
+
     // 1. Empty / Loading / Error States when `doc == null`
     if (doc == null) {
       if (activeState.isLoadingBody) {
         return ColoredBox(
-          color: palette.background,
+          color: glassActive ? Colors.transparent : palette.background,
           child: Center(
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -1052,7 +1055,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
 
       if (activeState.error != null) {
         return ColoredBox(
-          color: palette.background,
+          color: glassActive ? Colors.transparent : palette.background,
           child: Center(
             child: Padding(
               padding: const EdgeInsets.all(28),
@@ -1105,7 +1108,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     }
 
     return ColoredBox(
-      color: palette.background,
+      color: (glassActive && _viewMode != 'web')
+          ? Colors.transparent
+          : palette.background,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1301,11 +1306,14 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     required String? rightTab,
   }) {
     final sourceUrl = doc.meta.sourceUrl ?? doc.meta.url;
+    final glassActive = MasterpieceGlassScope.isActive(context);
 
     return Container(
       height: 50,
       padding: const EdgeInsets.symmetric(horizontal: 10),
-      color: palette.surface,
+      color: glassActive
+          ? palette.surface.withValues(alpha: palette.isDark ? 0.36 : 0.44)
+          : palette.surface,
       child: Row(
         children: [
           if (widget.onBack != null) ...[
@@ -2104,6 +2112,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   }) {
     final hasSavedBlog =
         doc.blogMarkdown != null && doc.blogMarkdown!.trim().isNotEmpty;
+    final glassActive = MasterpieceGlassScope.isActive(context);
 
     // 1. Empty Blog Call-To-Action Card
     if (!activeState.isGeneratingBlog && !hasSavedBlog) {
@@ -2115,7 +2124,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             child: Container(
               padding: const EdgeInsets.all(28),
               decoration: BoxDecoration(
-                color: palette.surface,
+                color: glassActive
+                    ? palette.surface.withValues(alpha: 0.56)
+                    : palette.surface,
                 borderRadius: BorderRadius.circular(18),
                 border: Border.all(color: palette.border),
               ),
@@ -2289,7 +2300,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                           vertical: 10,
                         ),
                         decoration: BoxDecoration(
-                          color: palette.surface,
+                          color: glassActive
+                              ? palette.surface.withValues(alpha: 0.52)
+                              : palette.surface,
                           borderRadius: BorderRadius.circular(11),
                           border: Border.all(color: palette.border),
                         ),

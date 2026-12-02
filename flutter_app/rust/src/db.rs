@@ -1940,6 +1940,11 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
             .and_then(|s| s.parse::<f64>().ok())
             .map(|v| v.clamp(0.55, 0.96))
             .unwrap_or(0.82),
+        reader_glass_opacity: map
+            .get("reader_glass_opacity")
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|v| v.clamp(0.58, 0.96))
+            .unwrap_or(0.85),
         home_folded_columns: map
             .get("home_folded_columns")
             .and_then(|s| s.parse::<i64>().ok())

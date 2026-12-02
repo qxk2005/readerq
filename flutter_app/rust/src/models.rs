@@ -328,6 +328,8 @@ pub struct AppSettings {
     pub wallpaper_custom_path: Option<String>,
     #[serde(default = "default_glass_opacity")]
     pub wallpaper_glass_opacity: f64,
+    #[serde(default = "default_reader_glass_opacity")]
+    pub reader_glass_opacity: f64,
     #[serde(default = "default_folded_cols")]
     pub home_folded_columns: i64,
     #[serde(default = "default_unfolded_cols")]
@@ -358,6 +360,10 @@ fn default_wallpaper_id() -> String {
 
 fn default_glass_opacity() -> f64 {
     0.82
+}
+
+fn default_reader_glass_opacity() -> f64 {
+    0.85
 }
 
 fn default_folded_cols() -> i64 {
