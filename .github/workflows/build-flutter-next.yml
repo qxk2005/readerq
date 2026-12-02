@@ -7,7 +7,7 @@ on:
       - 'v2.*.*'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   rust-core-tests:
@@ -32,15 +32,19 @@ jobs:
         with:
           flutter-version: '3.27.4'
           channel: stable
-      - name: Build Windows Release
+      - name: Build & Package Windows Release
         working-directory: flutter_app
+        shell: pwsh
         run: |
           flutter pub get
           flutter build windows --release
+          $ver = if ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME } else { "v2.0.0" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "build/windows/x64/runner/Release/*" -DestinationPath "dist/ReaderQ-$ver-windows-x64.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: readerq-next-windows-x64
-          path: flutter_app/build/windows/x64/runner/Release/
+          name: readerq-windows-x64
+          path: flutter_app/dist/*.zip
 
   build-macos-ios:
     name: Build macOS & iOS/iPadOS Native
@@ -54,21 +58,24 @@ jobs:
         with:
           flutter-version: '3.27.4'
           channel: stable
-      - name: Build macOS & Unsigned iOS/iPadOS App
+      - name: Build & Package macOS + iOS/iPadOS Bundles
         working-directory: flutter_app
         run: |
           flutter pub get
           flutter build macos --release
           flutter build ios --release --no-codesign
+          VER="${GITHUB_REF_NAME:-v2.0.0}"
+          if [[ "$VER" != v* ]]; then VER="v2.0.0"; fi
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent build/macos/Build/Products/Release/readerq.app "dist/ReaderQ-${VER}-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent build/ios/iphoneos/Runner.app "dist/ReaderQ-${VER}-ios-unsigned.app.zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: readerq-next-apple-bundles
-          path: |
-            flutter_app/build/macos/Build/Products/Release/readerq.app
-            flutter_app/build/ios/iphoneos/Runner.app
+          name: readerq-apple-bundles
+          path: flutter_app/dist/*.zip
 
   build-android-next:
-    name: Build Android & Foldable APK (next + prod)
+    name: Build Android & Foldable APK + AAB
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -85,13 +92,84 @@ jobs:
         with:
           flutter-version: '3.27.4'
           channel: stable
-      - name: Build Android APKs
+      - name: Build Android APK (prod + next) & AAB (prod)
         working-directory: flutter_app
         run: |
           flutter pub get
-          flutter build apk --flavor next --release
           flutter build apk --flavor prod --release
+          flutter build apk --flavor next --release
+          flutter build appbundle --flavor prod --release
+          VER="${GITHUB_REF_NAME:-v2.0.0}"
+          if [[ "$VER" != v* ]]; then VER="v2.0.0"; fi
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-prod-release.apk "dist/ReaderQ-${VER}-android-prod.apk"
+          cp build/app/outputs/flutter-apk/app-next-release.apk "dist/ReaderQ-${VER}-android-next.apk"
+          cp build/app/outputs/bundle/prodRelease/app-prod-release.aab "dist/ReaderQ-${VER}-android-prod.aab"
       - uses: actions/upload-artifact@v4
         with:
-          name: readerq-next-android-apks
-          path: flutter_app/build/app/outputs/flutter-apk/*.apk
+          name: readerq-android-bundles
+          path: |
+            flutter_app/dist/*.apk
+            flutter_app/dist/*.aab
+
+  publish-release:
+    name: Publish GitHub Release (中文发行说明)
+    if: startsWith(github.ref, 'refs/tags/v2.')
+    needs: [rust-core-tests, build-windows, build-macos-ios, build-android-next]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download All Platform Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ./release-assets
+      - name: Collect Release Files
+        run: |
+          mkdir -p release-files
+          find ./release-assets -type f \( -name "*.zip" -o -name "*.apk" -o -name "*.aab" \) -exec cp {} release-files/ \;
+          ls -lh release-files/
+      - name: Generate Chinese Release Notes
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PREVIOUS_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || echo "")
+          cat <<EOF > RELEASE_NOTES_ZH.md
+          ## 🎉 ReaderQ ${TAG} 六端原生智能阅读系统正式发布
+
+          ### ✨ 核心架构与体验亮点
+          - **Rust 十万级本地存储与全文检索引擎**：基于 SQLite WAL + Zstd 冷存储 + FTS5 Trigram 索引，毫秒级检索十万篇文档与划线批注，支持旧库一键无损迁移。
+          - **跨越六端的 120Hz 原生阅读与折叠屏书卷自适应**：原生适配 **iPhone duo（外屏单手竖栏 + 展开双页书卷）**、iPhone / iPad、Android 直板机与折叠屏、macOS 及 Windows。
+          - **全屏世界名画铺底与悬浮圆角光学毛玻璃画卷**：名画 100% 铺满全屏（直通右侧竖栏与留白区），正文精读、AI 深度博客与 AI 导师/划线笔记统一承载于高柔光护眼毛玻璃画卷之上，支持边读边调通透度与一键换画。
+          - **移动端三级线性马达触觉反馈 & 液态玻璃双列「更多」面板 & 全局逐层返回栈**：提供细腻选区棘轮震动、高频流转状态置顶双列卡片，以及不丢失阅读/设置上下文的逐层 `<` 返回体验。
+          - **极速增量同步、官方风格四分组自动离线全文下载与二级 RSS 订阅目录树**：实时对比本地与 Readwise 云端差异，支持 Apple iCloud 免密跨设备同步与阿里云 OSS 端到端加密保险箱。
+
+          ### 📦 安装包下载指引
+          - **macOS (Apple Silicon)**：\`ReaderQ-${TAG}-macos-arm64.zip\`（解压后拖入应用程序即可）
+          - **Windows (x64)**：\`ReaderQ-${TAG}-windows-x64.zip\`（解压后运行 \`readerq.exe\`）
+          - **Android / 安卓折叠屏正式版**：\`ReaderQ-${TAG}-android-prod.apk\`（及 Google Play \`ReaderQ-${TAG}-android-prod.aab\`）
+          - **Android 共存测试版**：\`ReaderQ-${TAG}-android-next.apk\`（独立包名，可与旧版并存）
+          - **iOS / iPadOS / iPhone duo**：\`ReaderQ-${TAG}-ios-unsigned.app.zip\`（供自签名 / Xcode 安装）
+
+          ### 📝 详细更新记录
+          EOF
+          if [ -z "$PREVIOUS_TAG" ]; then
+            git log -n 30 --pretty=format:"- %s (%h)" >> RELEASE_NOTES_ZH.md
+          else
+            git log --pretty=format:"- %s (%h)" "${PREVIOUS_TAG}..HEAD" >> RELEASE_NOTES_ZH.md
+          fi
+          echo "" >> RELEASE_NOTES_ZH.md
+          if [ -n "$PREVIOUS_TAG" ]; then
+            echo "" >> RELEASE_NOTES_ZH.md
+            echo "**完整代码对比**：https://github.com/${GITHUB_REPOSITORY}/compare/${PREVIOUS_TAG}...${TAG}" >> RELEASE_NOTES_ZH.md
+          fi
+          sed -i 's/^          //' RELEASE_NOTES_ZH.md
+          cat RELEASE_NOTES_ZH.md
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "ReaderQ ${{ github.ref_name }} 六端原生正式版"
+          body_path: RELEASE_NOTES_ZH.md
+          fail_on_unmatched_files: false
+          files: release-files/*
