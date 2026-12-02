@@ -133,27 +133,24 @@ jobs:
       - name: Generate Chinese Release Notes
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${GITHUB_REF_NAME:-v2.0.0}"
           PREVIOUS_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || echo "")
-          cat <<EOF > RELEASE_NOTES_ZH.md
-          ## 🎉 ReaderQ ${TAG} 六端原生智能阅读系统正式发布
-
-          ### ✨ 核心架构与体验亮点
-          - **Rust 十万级本地存储与全文检索引擎**：基于 SQLite WAL + Zstd 冷存储 + FTS5 Trigram 索引，毫秒级检索十万篇文档与划线批注，支持旧库一键无损迁移。
-          - **跨越六端的 120Hz 原生阅读与折叠屏书卷自适应**：原生适配 **iPhone duo（外屏单手竖栏 + 展开双页书卷）**、iPhone / iPad、Android 直板机与折叠屏、macOS 及 Windows。
-          - **全屏世界名画铺底与悬浮圆角光学毛玻璃画卷**：名画 100% 铺满全屏（直通右侧竖栏与留白区），正文精读、AI 深度博客与 AI 导师/划线笔记统一承载于高柔光护眼毛玻璃画卷之上，支持边读边调通透度与一键换画。
-          - **移动端三级线性马达触觉反馈 & 液态玻璃双列「更多」面板 & 全局逐层返回栈**：提供细腻选区棘轮震动、高频流转状态置顶双列卡片，以及不丢失阅读/设置上下文的逐层 `<` 返回体验。
-          - **极速增量同步、官方风格四分组自动离线全文下载与二级 RSS 订阅目录树**：实时对比本地与 Readwise 云端差异，支持 Apple iCloud 免密跨设备同步与阿里云 OSS 端到端加密保险箱。
-
-          ### 📦 安装包下载指引
-          - **macOS (Apple Silicon)**：\`ReaderQ-${TAG}-macos-arm64.zip\`（解压后拖入应用程序即可）
-          - **Windows (x64)**：\`ReaderQ-${TAG}-windows-x64.zip\`（解压后运行 \`readerq.exe\`）
-          - **Android / 安卓折叠屏正式版**：\`ReaderQ-${TAG}-android-prod.apk\`（及 Google Play \`ReaderQ-${TAG}-android-prod.aab\`）
-          - **Android 共存测试版**：\`ReaderQ-${TAG}-android-next.apk\`（独立包名，可与旧版并存）
-          - **iOS / iPadOS / iPhone duo**：\`ReaderQ-${TAG}-ios-unsigned.app.zip\`（供自签名 / Xcode 安装）
-
-          ### 📝 详细更新记录
-          EOF
+          {
+            printf '## 🎉 ReaderQ %s 六端原生智能阅读系统正式发布\n\n' "$TAG"
+            printf '### ✨ 核心架构与体验亮点\n'
+            printf '%s\n' '- **Rust 十万级本地存储与全文检索引擎**：基于 SQLite WAL + Zstd 冷存储 + FTS5 Trigram 索引，毫秒级检索十万篇文档与划线批注，支持旧库一键无损迁移。'
+            printf '%s\n' '- **跨越六端的 120Hz 原生阅读与折叠屏书卷自适应**：原生适配 **iPhone duo（外屏单手竖栏 + 展开双页书卷）**、iPhone / iPad、Android 直板机与折叠屏、macOS 及 Windows。'
+            printf '%s\n' '- **全屏世界名画铺底与悬浮圆角光学毛玻璃画卷**：名画 100% 铺满全屏（直通右侧竖栏与留白区），正文精读、AI 深度博客与 AI 导师/划线笔记统一承载于高柔光护眼毛玻璃画卷之上，支持边读边调通透度与一键换画。'
+            printf '%s\n' '- **移动端三级线性马达触觉反馈 & 液态玻璃双列「更多」面板 & 全局逐层返回栈**：提供细腻选区棘轮震动、高频流转状态置顶双列卡片，以及不丢失阅读/设置上下文的逐层 `<` 返回体验。'
+            printf '%s\n\n' '- **极速增量同步、官方风格四分组自动离线全文下载与二级 RSS 订阅目录树**：实时对比本地与 Readwise 云端差异，支持 Apple iCloud 免密跨设备同步与阿里云 OSS 端到端加密保险箱。'
+            printf '### 📦 安装包下载指引\n'
+            printf -- '- **macOS (Apple Silicon)**：`ReaderQ-%s-macos-arm64.zip`（解压后拖入应用程序即可）\n' "$TAG"
+            printf -- '- **Windows (x64)**：`ReaderQ-%s-windows-x64.zip`（解压后运行 `readerq.exe`）\n' "$TAG"
+            printf -- '- **Android / 安卓折叠屏正式版**：`ReaderQ-%s-android-prod.apk`（及 Google Play `ReaderQ-%s-android-prod.aab`）\n' "$TAG" "$TAG"
+            printf -- '- **Android 共存测试版**：`ReaderQ-%s-android-next.apk`（独立包名，可与旧版并存）\n' "$TAG"
+            printf -- '- **iOS / iPadOS / iPhone duo**：`ReaderQ-%s-ios-unsigned.app.zip`（供自签名 / Xcode 安装）\n\n' "$TAG"
+            printf '### 📝 详细更新记录\n'
+          } > RELEASE_NOTES_ZH.md
           if [ -z "$PREVIOUS_TAG" ]; then
             git log -n 30 --pretty=format:"- %s (%h)" >> RELEASE_NOTES_ZH.md
           else
@@ -164,7 +161,6 @@ jobs:
             echo "" >> RELEASE_NOTES_ZH.md
             echo "**完整代码对比**：https://github.com/${GITHUB_REPOSITORY}/compare/${PREVIOUS_TAG}...${TAG}" >> RELEASE_NOTES_ZH.md
           fi
-          sed -i 's/^          //' RELEASE_NOTES_ZH.md
           cat RELEASE_NOTES_ZH.md
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
