@@ -296,7 +296,7 @@ class _DuoArticleCompanionPaneState
       children: [
         // Top Segmented Mode Bar (`本文封面` | `标准列表 / 订阅目录`)
         Padding(
-          padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
+          padding: const EdgeInsets.fromLTRB(12, 10, 8, 8),
           child: Row(
             children: [
               Expanded(
@@ -460,7 +460,7 @@ class _DuoArticleCompanionPaneState
     final headers = _coverRefererHeaders(coverUrl, meta.sourceUrl ?? meta.url);
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(14, 4, 14, 24),
+      padding: const EdgeInsets.fromLTRB(12, 4, 8, 24),
       child: FrostedGlassSurface(
         palette: palette,
         blurSigma: 24,

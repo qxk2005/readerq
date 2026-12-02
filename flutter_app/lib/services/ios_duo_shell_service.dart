@@ -16,6 +16,15 @@ class DuoShellState {
   /// True when unfolded onto the wide book inner display (`LCD-1`, ~951x669 pt).
   final bool isUnfolded;
 
+  /// True when `iPhone duo` (`UIHinge.Status.partiallyOpen`) is bent into half-folded book/tent posture.
+  final bool isHalfFolded;
+
+  /// `'unknown'` | `'closed'` | `'partiallyOpen'` | `'fullyOpen'`
+  final String hingeStatus;
+
+  /// Measured hinge angle in degrees when reported by iOS 27 `UIHingeInteraction`.
+  final double? hingeAngleDegrees;
+
   final double sceneWidth;
   final double sceneHeight;
 
@@ -23,6 +32,9 @@ class DuoShellState {
     this.isVerticalBarActive = false,
     this.verticalBarEdge = 'none',
     this.isUnfolded = false,
+    this.isHalfFolded = false,
+    this.hingeStatus = 'unknown',
+    this.hingeAngleDegrees,
     this.sceneWidth = 0,
     this.sceneHeight = 0,
   });
@@ -34,6 +46,9 @@ class DuoShellState {
     bool? isVerticalBarActive,
     String? verticalBarEdge,
     bool? isUnfolded,
+    bool? isHalfFolded,
+    String? hingeStatus,
+    double? hingeAngleDegrees,
     double? sceneWidth,
     double? sceneHeight,
   }) {
@@ -41,6 +56,9 @@ class DuoShellState {
       isVerticalBarActive: isVerticalBarActive ?? this.isVerticalBarActive,
       verticalBarEdge: verticalBarEdge ?? this.verticalBarEdge,
       isUnfolded: isUnfolded ?? this.isUnfolded,
+      isHalfFolded: isHalfFolded ?? this.isHalfFolded,
+      hingeStatus: hingeStatus ?? this.hingeStatus,
+      hingeAngleDegrees: hingeAngleDegrees ?? this.hingeAngleDegrees,
       sceneWidth: sceneWidth ?? this.sceneWidth,
       sceneHeight: sceneHeight ?? this.sceneHeight,
     );
@@ -52,10 +70,17 @@ class DuoShellState {
     final w = (map['width'] as num?)?.toDouble() ?? 0.0;
     final h = (map['height'] as num?)?.toDouble() ?? 0.0;
     final unfolded = map['isUnfolded'] == true || (active && w >= 620.0);
+    final status = (map['hingeStatus'] ?? 'unknown').toString();
+    final halfFolded =
+        unfolded && (map['isHalfFolded'] == true || status == 'partiallyOpen');
+    final angle = (map['hingeAngle'] as num?)?.toDouble();
     return DuoShellState(
       isVerticalBarActive: active,
       verticalBarEdge: edge,
       isUnfolded: unfolded,
+      isHalfFolded: halfFolded,
+      hingeStatus: status,
+      hingeAngleDegrees: angle,
       sceneWidth: w,
       sceneHeight: h,
     );
@@ -104,6 +129,11 @@ class IosDuoShellService {
       'action': action,
       ...extra,
     });
+  }
+
+  @visibleForTesting
+  void debugSetState(DuoShellState state) {
+    stateNotifier.value = state;
   }
 
   void _dispatchIncomingCommandMap(Map<String, dynamic> map) {

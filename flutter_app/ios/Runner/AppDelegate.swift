@@ -69,13 +69,20 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
       )
 
       #if compiler(>=6.4)
-      if #available(iOS 27.1, *),
-         windowScene.traitCollection.verticalBarEdge != .unspecified {
-        let hostController = ReaderQDuoHostViewController(
-          flutterViewController: flutterViewController
-        )
-        DuoShellBridge.shared.attachController(hostController.chromeTabController)
-        window.rootViewController = hostController
+      if #available(iOS 27.1, *) {
+        let screenBounds = windowScene.screen.bounds
+        let isDuoHardware = windowScene.traitCollection.verticalBarEdge != .unspecified ||
+          (UIDevice.current.userInterfaceIdiom == .phone &&
+            min(screenBounds.width, screenBounds.height) >= 450.0)
+        if isDuoHardware {
+          let hostController = ReaderQDuoHostViewController(
+            flutterViewController: flutterViewController
+          )
+          DuoShellBridge.shared.attachController(hostController.chromeTabController)
+          window.rootViewController = hostController
+        } else {
+          window.rootViewController = flutterViewController
+        }
       } else {
         window.rootViewController = flutterViewController
       }
@@ -144,6 +151,8 @@ final class DuoShellBridge {
           "isVerticalBarActive": false,
           "verticalBarEdge": "none",
           "isUnfolded": false,
+          "isHalfFolded": false,
+          "hingeStatus": "unknown",
           "width": 0.0,
           "height": 0.0,
         ])
@@ -341,6 +350,11 @@ final class DuoChromeOverlayView: UIView {
     // the top of the screen NEVER swallow Flutter taps (such as `返回正文` at top-right)!
     if let ctrl = chromeTabController, ctrl.presentedViewController == nil {
       let edge = ctrl.traitCollection.verticalBarEdge
+      if edge == .unspecified {
+        // Portrait unfolded (`669x951`): Flutter's full-bleed left sidebar owns navigation;
+        // pass 100% of touches straight down to Flutter!
+        return nil
+      }
       let slotInsets = ctrl.activeSlotViewController?.view.safeAreaInsets ?? .zero
       if edge == .trailing {
         let barZone = max(84.0, slotInsets.right + 6.0)
@@ -382,6 +396,7 @@ final class ReaderQDuoHostViewController: UIViewController {
   let flutterVC: FlutterViewController
   let chromeTabController: ReaderQDuoTabBarController
   private let overlayContainer = DuoChromeOverlayView()
+  private var hingeInteraction: UIHingeInteraction?
 
   init(flutterViewController: FlutterViewController) {
     self.flutterVC = flutterViewController
@@ -424,6 +439,13 @@ final class ReaderQDuoHostViewController: UIViewController {
     chromeTabController.view.isOpaque = false
     overlayContainer.addSubview(chromeTabController.view)
     chromeTabController.didMove(toParent: self)
+
+    let interaction = UIHingeInteraction { [weak self] _, update in
+      guard let self = self else { return }
+      self.chromeTabController.applyHingeUpdate(hinge: update.hinge)
+    }
+    view.addInteraction(interaction)
+    hingeInteraction = interaction
   }
 
   override func viewSafeAreaInsetsDidChange() {
@@ -470,6 +492,16 @@ final class ReaderQDuoHostViewController: UIViewController {
 
   func syncSafeAreaToFlutter() {
     let edge = chromeTabController.traitCollection.verticalBarEdge
+    let hideNativeChrome = (edge == .unspecified) && chromeTabController.presentedViewController == nil
+    if overlayContainer.isHidden != hideNativeChrome {
+      overlayContainer.isHidden = hideNativeChrome
+    }
+    if edge == .unspecified {
+      if flutterVC.additionalSafeAreaInsets != .zero {
+        flutterVC.additionalSafeAreaInsets = .zero
+      }
+      return
+    }
     let slotInsets = chromeTabController.activeSlotViewController?.view.safeAreaInsets ?? .zero
     let baseInsets = view.safeAreaInsets
     // Enforce a 76pt floor on the active vertical-bar edge so mid-unfold transitions NEVER drop
@@ -529,6 +561,9 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
   private var canStepBack: Bool = false
   private var hapticsEnabled: Bool = true
   private var themeId: String = "light"
+  private var hingeStatusString: String = "unknown"
+  private var isHalfFoldedPosture: Bool = false
+  private var lastHingeAngleDegrees: Double = 180.0
 
   var activeSlotViewController: DuoPassThroughSlotViewController? {
     return slotControllers[activeTabId] ?? slotControllers["home"]
@@ -662,7 +697,53 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     hostOwner?.syncSafeAreaToFlutter()
   }
 
-  // MARK: - Metrics & Fold/Unfold/Edge Reporting
+  // MARK: - Metrics & Fold/Unfold/Edge/Hinge Reporting
+
+  func applyHingeUpdate(hinge: UIHinge?) {
+    guard let hinge = hinge else {
+      hingeStatusString = "unknown"
+      if isHalfFoldedPosture {
+        isHalfFoldedPosture = false
+        reportMetricsIfChanged()
+      }
+      return
+    }
+
+    let rawAngleRad = Double(hinge.angle)
+    let hasMeasuredAngle = rawAngleRad > 0.05
+    let deg = hasMeasuredAngle ? (rawAngleRad * 180.0 / Double.pi) : 180.0
+    if hasMeasuredAngle {
+      lastHingeAngleDegrees = deg
+    }
+
+    switch hinge.status {
+    case .closed:
+      hingeStatusString = "closed"
+      isHalfFoldedPosture = false
+    case .fullyOpen:
+      hingeStatusString = "fullyOpen"
+      isHalfFoldedPosture = false
+    case .partiallyOpen:
+      hingeStatusString = "partiallyOpen"
+      // Hysteresis guard: avoid false half-fold triggers from minor ~8° hand flex near 180° flat,
+      // while immediately snapping to 50:50 book posture when genuinely bent (<= 154°) or when only status is reported!
+      if !hasMeasuredAngle {
+        isHalfFoldedPosture = true
+      } else if isHalfFoldedPosture {
+        isHalfFoldedPosture = deg < 162.0
+      } else {
+        isHalfFoldedPosture = deg <= 154.0
+      }
+    case .unknown:
+      hingeStatusString = "unknown"
+      isHalfFoldedPosture = false
+    @unknown default:
+      hingeStatusString = "unknown"
+      isHalfFoldedPosture = false
+    }
+
+    reportMetricsIfChanged()
+  }
 
   func currentMetricsPayload() -> [String: Any] {
     let bounds = view.bounds
@@ -680,10 +761,14 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     }
     let active = edgeEnum != .unspecified
     let unfolded = active && bounds.width >= 620.0
+    let halfFolded = unfolded && isHalfFoldedPosture
     return [
       "isVerticalBarActive": active,
       "verticalBarEdge": edgeStr,
       "isUnfolded": unfolded,
+      "isHalfFolded": halfFolded,
+      "hingeStatus": hingeStatusString,
+      "hingeAngle": (lastHingeAngleDegrees * 10.0).rounded() / 10.0,
       "width": Double(bounds.width),
       "height": Double(bounds.height),
     ]
@@ -691,7 +776,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
 
   private func reportMetricsIfChanged() {
     let payload = currentMetricsPayload()
-    let sig = "\(payload["verticalBarEdge"] ?? "")|\(payload["isUnfolded"] ?? "")|\(Int(view.bounds.width))x\(Int(view.bounds.height))"
+    let sig = "\(payload["verticalBarEdge"] ?? "")|\(payload["isUnfolded"] ?? "")|\(payload["isHalfFolded"] ?? false)|\(Int(view.bounds.width))x\(Int(view.bounds.height))"
     guard sig != lastReportedSignature else { return }
     lastReportedSignature = sig
     DuoShellBridge.shared.notifyMetricsChanged()
@@ -762,6 +847,11 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
   }
 
   private var shouldHideBottomFiveTabs: Bool {
+    if traitCollection.verticalBarEdge == .unspecified {
+      // Portrait unfolded (`669x951`): hide native bottom tab bar so Flutter's full-height
+      // left sidebar is the single unified navigation bar (TickTick-style, zero duplication).
+      return true
+    }
     let physicallyUnfolded = view.bounds.width > 0 ? (view.bounds.width >= 620.0) : isUnfoldedState
     let hasInspector = !inspectorTab.isEmpty
     return !physicallyUnfolded && (isReading || hasInspector)

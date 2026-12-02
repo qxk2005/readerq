@@ -14,10 +14,12 @@ import '../common/masterpiece_glass.dart';
 /// 40px Compact Single-Row (`slim`) modes across 100,000+ Readwise articles.
 class DocumentListPane extends ConsumerStatefulWidget {
   final void Function(DocumentMeta doc)? onDocumentSelected;
+  final bool isDockedSidebar;
 
   const DocumentListPane({
     super.key,
     this.onDocumentSelected,
+    this.isDockedSidebar = false,
   });
 
   @override
@@ -168,33 +170,18 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
 
     final isSlim = docListMode == 'slim';
     final glassScope = MasterpieceGlassScope.of(context);
+    final mq = MediaQuery.of(context);
+    final docked = widget.isDockedSidebar;
+    final topSearchInset =
+        docked ? (mq.padding.top > 0 ? mq.padding.top + 8.0 : 12.0) : 10.0;
 
-    return ColoredBox(
-      color: glassScope.enabled ? Colors.transparent : palette.background,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          FrostedGlassSurface(
-            palette: palette,
-            margin: glassScope.enabled
-                ? const EdgeInsets.fromLTRB(8, 6, 8, 4)
-                : EdgeInsets.zero,
-            borderRadius: glassScope.enabled
-                ? BorderRadius.circular(14)
-                : BorderRadius.zero,
-            blurSigma: 24,
-            opacityBoost: 0.05,
-            showShadow: glassScope.enabled,
-            customBorderColor:
-                glassScope.enabled ? null : Colors.transparent,
-            borderWidth: glassScope.enabled ? 0.9 : 0.0,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // 1. Search Bar + Full/Slim Mode Toggle
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
-                  child: Row(
+    final headerControls = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 1. Search Bar + Full/Slim Mode Toggle
+        Padding(
+          padding: EdgeInsets.fromLTRB(12, topSearchInset, 12, 8),
+          child: Row(
                     children: [
                       Expanded(
                         child: SizedBox(
@@ -400,24 +387,78 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
                   ),
 
                 const SizedBox(height: 8),
-                if (!glassScope.enabled)
-                  Divider(height: 1, thickness: 1, color: palette.border),
+                if (!glassScope.enabled || docked)
+                  Divider(
+                    height: 1,
+                    thickness: 0.6,
+                    color: palette.border.withValues(alpha: docked ? 0.28 : 1.0),
+                  ),
               ],
-            ),
+            );
+
+    final mainListColumn = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (docked)
+          headerControls
+        else
+          FrostedGlassSurface(
+            palette: palette,
+            margin: glassScope.enabled
+                ? const EdgeInsets.fromLTRB(8, 6, 8, 4)
+                : EdgeInsets.zero,
+            borderRadius: glassScope.enabled
+                ? BorderRadius.circular(14)
+                : BorderRadius.zero,
+            blurSigma: 24,
+            opacityBoost: 0.05,
+            showShadow: glassScope.enabled,
+            customBorderColor: glassScope.enabled ? null : Colors.transparent,
+            borderWidth: glassScope.enabled ? 0.9 : 0.0,
+            child: headerControls,
           ),
 
-          // 4. 120Hz Virtualized SuperSliverList inside CustomScrollView
-          Expanded(
-            child: _buildListBody(
-              palette: palette,
-              listState: listState,
-              selectedDocId: selectedDocId,
-              isSlim: isSlim,
-              filter: filter,
+        // 4. 120Hz Virtualized SuperSliverList inside CustomScrollView
+        Expanded(
+          child: _buildListBody(
+            palette: palette,
+            listState: listState,
+            selectedDocId: selectedDocId,
+            isSlim: isSlim,
+            filter: filter,
+            bottomInset: mq.padding.bottom,
+          ),
+        ),
+      ],
+    );
+
+    if (docked) {
+      return FrostedGlassSurface(
+        palette: palette,
+        margin: EdgeInsets.zero,
+        borderRadius: BorderRadius.zero,
+        blurSigma: 26,
+        opacityBoost: 0.02,
+        showShadow: false,
+        customBorderColor: Colors.transparent,
+        borderWidth: 0,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            border: Border(
+              right: BorderSide(
+                width: 0.6,
+                color: palette.border.withValues(alpha: 0.30),
+              ),
             ),
           ),
-        ],
-      ),
+          child: mainListColumn,
+        ),
+      );
+    }
+
+    return ColoredBox(
+      color: glassScope.enabled ? Colors.transparent : palette.background,
+      child: mainListColumn,
     );
   }
 
@@ -427,6 +468,7 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
     required String? selectedDocId,
     required bool isSlim,
     required WorkspaceFilter filter,
+    required double bottomInset,
   }) {
     if ((listState.isLoading || listState.isFetchingCloudFeed) &&
         listState.items.isEmpty) {
@@ -557,9 +599,11 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
       slivers: [
         SliverPadding(
           // Horizontal inset prevents 0px screen-edge gesture collisions on OPPO ColorOS & iPhone!
-          padding: EdgeInsets.symmetric(
-            horizontal: 8,
-            vertical: isSlim ? 4 : 8,
+          padding: EdgeInsets.fromLTRB(
+            8,
+            isSlim ? 4 : 8,
+            8,
+            (isSlim ? 14.0 : 22.0) + bottomInset,
           ),
           sliver: SuperSliverList.builder(
             listController: _listController,

@@ -381,6 +381,16 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
     final next = (state.readerGlassOpacity + delta).clamp(0.58, 0.96);
     await updateMap({'reader_glass_opacity': next.toStringAsFixed(2)});
   }
+
+  Future<void> setUnfoldedReaderSplitRatio(double ratio) async {
+    final next = ratio.clamp(0.24, 0.58);
+    await updateMap({'unfolded_reader_split_ratio': next.toStringAsFixed(3)});
+  }
+
+  Future<void> setUnfoldedRssSplitRatio(double ratio) async {
+    final next = ratio.clamp(0.22, 0.54);
+    await updateMap({'unfolded_rss_split_ratio': next.toStringAsFixed(3)});
+  }
 }
 
 final settingsProvider =

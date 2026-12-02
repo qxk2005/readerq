@@ -12,6 +12,11 @@ import 'package:readerq/state/app_providers.dart';
 import 'package:readerq/theme/reader_theme.dart';
 import 'package:readerq/ui/common/masterpiece_glass.dart';
 import 'package:readerq/ui/common/native_latex_math.dart';
+import 'package:readerq/ui/common/pane_split_handle.dart';
+import 'package:readerq/ui/feeds/rss_feeds_view.dart';
+import 'package:readerq/ui/home/home_feed_view.dart';
+import 'package:readerq/ui/library/document_list_pane.dart';
+import 'package:readerq/ui/reader/duo_article_companion_cover.dart';
 import 'package:readerq/ui/reader/native_reading_pane.dart';
 import 'package:readerq/ui/settings/ai_model_combobox.dart';
 import 'package:readerq/ui/video/video_studio_pane.dart';
@@ -1288,6 +1293,333 @@ void main() {
     await tester.pump(const Duration(milliseconds: 150));
     expect(recordedHaptics, contains('HapticFeedbackType.mediumImpact'));
     expect(capturedRef.read(activeDocumentProvider).selectedId, isNull);
+  });
+
+  testWidgets(
+      'iPhone duo unfolded split: white-line-free GallerySplitStage defaults to wide 36:64 reader, supports drag & double-tap reset, snaps 50:50 when half-folded, and restores wide ratio when flat',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(951, 669);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    expect(const AppSettings().unfoldedReaderSplitRatio, closeTo(0.36, 0.001));
+    expect(const AppSettings().unfoldedRssSplitRatio, closeTo(0.34, 0.001));
+    expect(
+      DuoShellState.fromMap({
+        'isVerticalBarActive': true,
+        'verticalBarEdge': 'trailing',
+        'isUnfolded': true,
+        'isHalfFolded': true,
+        'hingeStatus': 'partiallyOpen',
+        'width': 951.0,
+        'height': 669.0,
+      }).isHalfFolded,
+      isTrue,
+    );
+
+    const sampleMeta = DocumentMeta(
+      id: 'duo_split_doc_1',
+      title: '【Harness 工程中文课程】R11｜初始化代理操作手册',
+      author: 'WalkingLab',
+      category: 'article',
+      location: 'new',
+      wordCount: 1600,
+      readingProgress: 1.0,
+      lastActivityAt: '2026-12-02T10:00:00Z',
+      highlightsCount: 1,
+      hasBody: true,
+      hasBlog: false,
+      hasSubtitles: false,
+      tags: ['AI智能体工程', 'Harness工程中文课程'],
+    );
+    const sampleDoc = DocumentFull(
+      meta: sampleMeta,
+      plainText: '初始化代理操作手册\n准备 AGENTS.md 等根指令，说明仓库用途与工作边界。',
+      blocks: [
+        ArticleBlockModel(
+          kind: 'heading',
+          level: 2,
+          text: '初始化代理操作手册',
+          charStart: 0,
+          charEnd: 9,
+        ),
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: '准备 AGENTS.md 等根指令，说明仓库用途与工作边界。',
+          charStart: 10,
+          charEnd: 40,
+        ),
+      ],
+      blogBlocks: [],
+      highlights: [],
+    );
+
+    final shellStateProvider = StateProvider<DuoShellState>(
+      (ref) => const DuoShellState(
+        isVerticalBarActive: true,
+        verticalBarEdge: 'trailing',
+        isUnfolded: true,
+        isHalfFolded: false,
+        hingeStatus: 'fullyOpen',
+        sceneWidth: 951,
+        sceneHeight: 669,
+      ),
+    );
+
+    late WidgetRef capturedRef;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          duoShellStateProvider.overrideWith(
+            (ref) => ref.watch(shellStateProvider),
+          ),
+          libraryStatsProvider.overrideWith(
+            (ref) async => const LibraryStats(
+              totalDocuments: 1,
+              totalHighlights: 1,
+              totalTags: 2,
+            ),
+          ),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, const [sampleMeta]),
+          ),
+          activeDocumentProvider.overrideWith(
+            (ref) => _SeededActiveDocumentNotifier(
+              ref,
+              {'duo_split_doc_1': sampleDoc},
+            ),
+          ),
+        ],
+        child: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(951, 669),
+            padding: EdgeInsets.only(right: 76, bottom: 12),
+          ),
+          child: Consumer(
+            builder: (ctx, ref, _) {
+              capturedRef = ref;
+              return const ReaderQApp();
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    await capturedRef
+        .read(activeDocumentProvider.notifier)
+        .selectDocument('duo_split_doc_1');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // 1) Flat unfolded (`180°`): GallerySplitStage active, right reading pane is significantly wider than left companion!
+    expect(find.byType(GallerySplitStage), findsOneWidget);
+    final handleFinder = find.byKey(const ValueKey('duo_reader_split_handle'));
+    expect(handleFinder, findsOneWidget);
+
+    final flatCompanionW =
+        tester.getSize(find.byType(DuoArticleCompanionPane)).width;
+    final flatReaderW = tester
+        .getSize(find.byKey(const ValueKey('frosted_reading_scroll_sheet')))
+        .width;
+    expect(flatCompanionW, closeTo(312.1, 6.0));
+    expect(flatReaderW, greaterThan(flatCompanionW + 180.0));
+
+    // 2) Manual horizontal drag widens left companion smoothly (`1:1`), and double-tap resets to golden 36:64!
+    await tester.drag(handleFinder, const Offset(90.0, 0.0));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    final draggedCompanionW =
+        tester.getSize(find.byType(DuoArticleCompanionPane)).width;
+    expect(draggedCompanionW, closeTo(flatCompanionW + 90.0, 8.0));
+
+    // Reset via double-tap on the floating capsule
+    final capsuleCenter = tester.getCenter(handleFinder);
+    await tester.tapAt(capsuleCenter);
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.tapAt(capsuleCenter);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final resetCompanionW =
+        tester.getSize(find.byType(DuoArticleCompanionPane)).width;
+    expect(resetCompanionW, closeTo(flatCompanionW, 4.0));
+
+    // 3) Fold into Half-Folded (`partiallyOpen`) posture -> automatically snaps to physical 50:50 center crease (`475.5pt`)!
+    capturedRef.read(shellStateProvider.notifier).state = const DuoShellState(
+      isVerticalBarActive: true,
+      verticalBarEdge: 'trailing',
+      isUnfolded: true,
+      isHalfFolded: true,
+      hingeStatus: 'partiallyOpen',
+      hingeAngleDegrees: 118.0,
+      sceneWidth: 951,
+      sceneHeight: 669,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 320));
+
+    final halfFoldHandleCenter = tester.getCenter(handleFinder);
+    expect(halfFoldHandleCenter.dx, closeTo(951.0 * 0.5, 2.0));
+
+    // 4) Unfold flat again (`fullyOpen`, 180°) -> automatically restores wide 36:64 content ratio!
+    capturedRef.read(shellStateProvider.notifier).state = const DuoShellState(
+      isVerticalBarActive: true,
+      verticalBarEdge: 'trailing',
+      isUnfolded: true,
+      isHalfFolded: false,
+      hingeStatus: 'fullyOpen',
+      hingeAngleDegrees: 180.0,
+      sceneWidth: 951,
+      sceneHeight: 669,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 320));
+
+    final restoredCompanionW =
+        tester.getSize(find.byType(DuoArticleCompanionPane)).width;
+    final restoredReaderW = tester
+        .getSize(find.byKey(const ValueKey('frosted_reading_scroll_sheet')))
+        .width;
+    expect(restoredCompanionW, closeTo(flatCompanionW, 4.0));
+    expect(restoredReaderW, greaterThan(restoredCompanionW + 180.0));
+  });
+
+  testWidgets(
+      'iPhone duo portrait unfolded (669x951): left primary rail & docked RSS directory tree / library list span full height (0..951) and HomeFeedView scrolls unclipped to bottom edge',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(669, 951);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final sampleDocs = List<DocumentMeta>.generate(
+      8,
+      (i) => DocumentMeta(
+        id: 'portrait_doc_$i',
+        sourceUrl: 'https://sspai.com/post/$i',
+        title: '竖屏展开通底卡片验证文章 $i',
+        author: '少数派',
+        category: 'rss',
+        location: 'feed',
+        wordCount: 1500,
+        readingProgress: 0.2,
+        lastActivityAt: '2026-12-02T12:00:00Z',
+        highlightsCount: 1,
+        hasBody: true,
+        hasBlog: false,
+        hasSubtitles: false,
+        tags: const ['测试'],
+      ),
+    );
+
+    const sampleTree = RssDirectoryTree(
+      totalArticles: 120,
+      totalUnread: 42,
+      totalSources: 2,
+      hasMoreCloudHistory: false,
+      groups: [
+        RssFeedGroupNode(
+          groupKey: 'blog',
+          label: '媒体专栏与博客',
+          totalCount: 120,
+          unreadCount: 42,
+          sourceCount: 2,
+          feeds: [
+            RssFeedSourceNode(
+              feedKey: 'domain::sspai.com',
+              title: '少数派',
+              domain: 'sspai.com',
+              groupKey: 'blog',
+              totalCount: 80,
+              unreadCount: 30,
+              latestActivityAt: '2026-12-02T12:00:00Z',
+            ),
+            RssFeedSourceNode(
+              feedKey: 'domain::ifanr.com',
+              title: '爱范儿',
+              domain: 'ifanr.com',
+              groupKey: 'blog',
+              totalCount: 40,
+              unreadCount: 12,
+              latestActivityAt: '2026-12-02T11:00:00Z',
+            ),
+          ],
+        ),
+      ],
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          // Portrait unfolded (`669x951`): `verticalBarEdge == none`, native bottom bar hidden
+          duoShellStateProvider.overrideWith(
+            (ref) => const DuoShellState(
+              isVerticalBarActive: false,
+              verticalBarEdge: 'none',
+              isUnfolded: false,
+              sceneWidth: 669,
+              sceneHeight: 951,
+            ),
+          ),
+          libraryStatsProvider.overrideWith(
+            (ref) async => const LibraryStats(
+              totalDocuments: 8,
+              totalHighlights: 8,
+              totalTags: 1,
+            ),
+          ),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, sampleDocs),
+          ),
+          rssWorkspaceProvider.overrideWith(
+            (ref) => _SeededRssWorkspaceNotifier(ref, sampleTree, sampleDocs),
+          ),
+        ],
+        child: const MediaQuery(
+          data: MediaQueryData(
+            size: Size(669, 951),
+            padding: EdgeInsets.only(top: 50, bottom: 34),
+          ),
+          child: ReaderQApp(),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    // 1) Home (`探索馆藏`) viewport reaches 100% physical bottom (`y == 951.0`, zero SafeArea bottom chop at `917.0`!)
+    //    and starts flush right against the full-height `64pt` primary left rail (`x == 64.0`, `top == 0.0`)!
+    final homeRect = tester.getRect(find.byType(HomeFeedView));
+    expect(homeRect.left, equals(64.0));
+    expect(homeRect.top, equals(0.0));
+    expect(homeRect.bottom, equals(951.0));
+    expect(find.byType(BottomNavigationBar), findsNothing);
+
+    // 2) Switch to `订阅` (`RssFeedsWorkspaceView`) -> dual-pane RSS Directory Tree docks flush at `x == 64.0`
+    //    and spans full height (`0.0 .. 951.0`) with zero gap!
+    await tester.tap(find.text('订阅').first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    final rssRect = tester.getRect(find.byType(RssFeedsWorkspaceView));
+    expect(rssRect.left, equals(64.0));
+    expect(rssRect.top, equals(0.0));
+    expect(rssRect.bottom, equals(951.0));
+    expect(find.text('RSS 订阅目录树'), findsOneWidget);
+
+    // 3) Switch to `文库` (`DocumentListPane`) -> docked list also spans full height (`0.0 .. 951.0`) flush at `x == 64.0`!
+    await tester.tap(find.text('文库').first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    final libRect = tester.getRect(find.byType(DocumentListPane));
+    expect(libRect.left, equals(64.0));
+    expect(libRect.top, equals(0.0));
+    expect(libRect.bottom, equals(951.0));
   });
 }
 

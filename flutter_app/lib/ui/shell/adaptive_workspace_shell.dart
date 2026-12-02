@@ -16,6 +16,7 @@ import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
+import '../common/pane_split_handle.dart';
 import '../feeds/rss_feeds_view.dart';
 import '../home/home_feed_view.dart';
 import '../library/document_list_pane.dart';
@@ -61,7 +62,9 @@ class _AdaptiveWorkspaceShellState
     extends ConsumerState<AdaptiveWorkspaceShell> {
   double _docListWidth = 340.0;
   double _rightPaneWidth = 350.0;
-  double _duoSplitDelta = 0.0;
+  double? _liveUnfoldedReaderRatio;
+  double _halfFoldedSessionDelta = 0.0;
+  bool _lastObservedHalfFolded = false;
 
   /// Preserves live scroll position, AST state, Zen deck & RSS Feeds workspace across iPhone duo fold/unfold & 2-page transitions!
   final GlobalKey _sharedDuoReaderKey = GlobalKey();
@@ -984,8 +987,7 @@ class _AdaptiveWorkspaceShellState
           backgroundColor: showRootFullBleedWallpaper
               ? Colors.transparent
               : palette.background,
-          extendBody:
-              isCompactPhone && (activeDoc.selectedId == null || showRootFullBleedWallpaper),
+          extendBody: isCompactPhone,
           // Never show bottom bar on iPhone duo — right-hand Liquid Glass vertical bar owns navigation!
           bottomNavigationBar: isCompactPhone && activeDoc.selectedId == null
               ? _CompactCapsuleBottomBar(
@@ -1238,7 +1240,10 @@ class _AdaptiveWorkspaceShellState
         activeDoc.selectedId == null;
 
     if (isFullStageOnly) {
+      final fullBleedDockedTab =
+          filter.navTab == 'home' || filter.navTab == 'feeds';
       return SafeArea(
+        top: !fullBleedDockedTab,
         bottom: false,
         child: switch (filter.navTab) {
           'home' => HomeFeedView(
@@ -1328,113 +1333,219 @@ class _AdaptiveWorkspaceShellState
     }
 
     final companionPage = const DuoArticleCompanionPane();
+    final isHalfFolded = duoState.isHalfFolded ||
+        (hinge?.state == DisplayFeatureState.postureHalfOpened);
+    if (isHalfFolded != _lastObservedHalfFolded) {
+      _lastObservedHalfFolded = isHalfFolded;
+      _halfFoldedSessionDelta = 0.0;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          ReaderHaptics.selectionTick();
+        }
+      });
+    }
 
     final gutterWidth =
-        hinge != null ? hinge.bounds.width.clamp(10.0, 28.0) : 14.0;
-    final foldCreaseGutter = _PaneDragDivider(
-      palette: palette,
-      width: gutterWidth,
-      isFoldCrease: true,
-      onDragDelta: (dx) {
-        setState(() {
-          _duoSplitDelta = (_duoSplitDelta + dx).clamp(-140.0, 140.0);
-        });
-      },
-    );
+        hinge != null ? hinge.bounds.width.clamp(8.0, 22.0) : 8.0;
 
     return LayoutBuilder(
       builder: (context, fullConstraints) {
         final fullSceneW = fullConstraints.maxWidth;
-        final availW = (fullSceneW - mq.padding.left - mq.padding.right)
+        final contentAvailW = (fullSceneW -
+                mq.padding.left -
+                mq.padding.right -
+                gutterWidth)
             .clamp(320.0, fullSceneW);
         final physicalFoldCenterX =
             hinge?.bounds.center.dx ?? (fullSceneW * 0.5);
-        final minCompanion = (availW * 0.34).clamp(220.0, 280.0);
-        final maxCompanion = (availW * 0.54).clamp(minCompanion, 480.0);
+        final minCompanion = (contentAvailW * 0.26).clamp(228.0, 272.0);
+        final maxCompanion =
+            (contentAvailW * 0.56).clamp(minCompanion + 24.0, 520.0);
+
+        final activeFlatRatio =
+            (_liveUnfoldedReaderRatio ?? settings.unfoldedReaderSplitRatio)
+                .clamp(0.26, 0.56);
 
         // If user rotates 180° left-handed (`isLeading`), mirror so Reader stays next to the thumb's vertical bar!
         if (duoState.isLeading) {
-          final rightCompanionWidth = (fullSceneW -
-                  physicalFoldCenterX -
-                  mq.padding.right -
-                  gutterWidth * 0.5 -
-                  _duoSplitDelta)
-              .clamp(minCompanion, maxCompanion);
-          return Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Expanded(
-                child: ClipRect(
-                  child: Padding(
-                    padding: EdgeInsets.only(
-                      top: mq.padding.top,
-                      left: mq.padding.left,
-                    ),
-                    child: rightBookPage,
-                  ),
-                ),
-              ),
-              foldCreaseGutter,
-              SizedBox(
-                width: rightCompanionWidth + mq.padding.right,
-                child: ClipRect(
-                  child: ColoredBox(
-                    color: settings.isWallpaperEnabled
-                        ? Colors.transparent
-                        : palette.background,
-                    child: Padding(
-                      padding: EdgeInsets.only(
-                        top: mq.padding.top,
-                        right: mq.padding.right,
-                      ),
-                      child: companionPage,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          );
-        }
+          final baseHalfFoldCompanion = fullSceneW -
+              physicalFoldCenterX -
+              mq.padding.right -
+              gutterWidth * 0.5;
+          final rightCompanionWidth = isHalfFolded
+              ? (baseHalfFoldCompanion + _halfFoldedSessionDelta)
+                  .clamp(minCompanion, (contentAvailW * 0.62).clamp(minCompanion, 540.0))
+              : (contentAvailW * activeFlatRatio)
+                  .clamp(minCompanion, maxCompanion);
 
-        final naturalLeftPageWidth = (physicalFoldCenterX -
-                mq.padding.left -
-                gutterWidth * 0.5 +
-                _duoSplitDelta)
-            .clamp(minCompanion, maxCompanion);
-
-        return Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            SizedBox(
-              width: mq.padding.left + naturalLeftPageWidth,
-              child: ClipRect(
-                child: ColoredBox(
-                  color: settings.isWallpaperEnabled
-                      ? Colors.transparent
-                      : palette.background,
-                  child: Padding(
-                    padding: EdgeInsets.only(
-                      top: mq.padding.top,
-                      left: mq.padding.left,
-                    ),
-                    child: companionPage,
-                  ),
+          return GallerySplitStage(
+            palette: palette,
+            fixedOnRight: true,
+            fixedExtent: rightCompanionWidth + mq.padding.right,
+            gutterWidth: gutterWidth,
+            topHitClearance: mq.padding.top + 56.0,
+            bottomHitClearance: 24.0,
+            isHalfFolded: isHalfFolded,
+            handleKey: const ValueKey('duo_reader_split_handle'),
+            onDragDelta: (dx) {
+              setState(() {
+                if (isHalfFolded) {
+                  final cur = (baseHalfFoldCompanion + _halfFoldedSessionDelta)
+                      .clamp(
+                    minCompanion,
+                    (contentAvailW * 0.62).clamp(minCompanion, 540.0),
+                  );
+                  final next = (cur - dx).clamp(minCompanion, maxCompanion);
+                  _halfFoldedSessionDelta = next - baseHalfFoldCompanion;
+                } else {
+                  final curRatio = (_liveUnfoldedReaderRatio ??
+                          settings.unfoldedReaderSplitRatio)
+                      .clamp(0.26, 0.56);
+                  final cur =
+                      (contentAvailW * curRatio).clamp(minCompanion, maxCompanion);
+                  final next = (cur - dx).clamp(minCompanion, maxCompanion);
+                  _liveUnfoldedReaderRatio =
+                      (next / contentAvailW).clamp(0.26, 0.56);
+                }
+              });
+            },
+            onDragEnd: () {
+              if (!isHalfFolded && _liveUnfoldedReaderRatio != null) {
+                unawaited(
+                  ref
+                      .read(settingsProvider.notifier)
+                      .setUnfoldedReaderSplitRatio(_liveUnfoldedReaderRatio!),
+                );
+              }
+            },
+            onDoubleTapReset: () {
+              setState(() {
+                if (isHalfFolded) {
+                  _halfFoldedSessionDelta = 0.0;
+                } else {
+                  _liveUnfoldedReaderRatio = 0.36;
+                }
+              });
+              if (!isHalfFolded) {
+                unawaited(
+                  ref
+                      .read(settingsProvider.notifier)
+                      .setUnfoldedReaderSplitRatio(0.36),
+                );
+              }
+            },
+            firstChild: ClipRect(
+              child: Padding(
+                padding: EdgeInsets.only(
+                  top: mq.padding.top,
+                  left: mq.padding.left,
                 ),
+                child: rightBookPage,
               ),
             ),
-            foldCreaseGutter,
-            Expanded(
-              child: ClipRect(
+            secondChild: ClipRect(
+              child: ColoredBox(
+                color: settings.isWallpaperEnabled
+                    ? Colors.transparent
+                    : palette.background,
                 child: Padding(
                   padding: EdgeInsets.only(
                     top: mq.padding.top,
                     right: mq.padding.right,
                   ),
-                  child: rightBookPage,
+                  child: companionPage,
                 ),
               ),
             ),
-          ],
+          );
+        }
+
+        final baseHalfFoldCompanion =
+            physicalFoldCenterX - mq.padding.left - gutterWidth * 0.5;
+        final naturalLeftPageWidth = isHalfFolded
+            ? (baseHalfFoldCompanion + _halfFoldedSessionDelta)
+                .clamp(minCompanion, (contentAvailW * 0.62).clamp(minCompanion, 540.0))
+            : (contentAvailW * activeFlatRatio)
+                .clamp(minCompanion, maxCompanion);
+
+        return GallerySplitStage(
+          palette: palette,
+          fixedExtent: mq.padding.left + naturalLeftPageWidth,
+          gutterWidth: gutterWidth,
+          topHitClearance: mq.padding.top + 56.0,
+          bottomHitClearance: 24.0,
+          isHalfFolded: isHalfFolded,
+          handleKey: const ValueKey('duo_reader_split_handle'),
+          onDragDelta: (dx) {
+            setState(() {
+              if (isHalfFolded) {
+                final cur = (baseHalfFoldCompanion + _halfFoldedSessionDelta)
+                    .clamp(
+                  minCompanion,
+                  (contentAvailW * 0.62).clamp(minCompanion, 540.0),
+                );
+                final next = (cur + dx).clamp(minCompanion, maxCompanion);
+                _halfFoldedSessionDelta = next - baseHalfFoldCompanion;
+              } else {
+                final curRatio = (_liveUnfoldedReaderRatio ??
+                        settings.unfoldedReaderSplitRatio)
+                    .clamp(0.26, 0.56);
+                final cur =
+                    (contentAvailW * curRatio).clamp(minCompanion, maxCompanion);
+                final next = (cur + dx).clamp(minCompanion, maxCompanion);
+                _liveUnfoldedReaderRatio =
+                    (next / contentAvailW).clamp(0.26, 0.56);
+              }
+            });
+          },
+          onDragEnd: () {
+            if (!isHalfFolded && _liveUnfoldedReaderRatio != null) {
+              unawaited(
+                ref
+                    .read(settingsProvider.notifier)
+                    .setUnfoldedReaderSplitRatio(_liveUnfoldedReaderRatio!),
+              );
+            }
+          },
+          onDoubleTapReset: () {
+            setState(() {
+              if (isHalfFolded) {
+                _halfFoldedSessionDelta = 0.0;
+              } else {
+                _liveUnfoldedReaderRatio = 0.36;
+              }
+            });
+            if (!isHalfFolded) {
+              unawaited(
+                ref
+                    .read(settingsProvider.notifier)
+                    .setUnfoldedReaderSplitRatio(0.36),
+              );
+            }
+          },
+          firstChild: ClipRect(
+            child: ColoredBox(
+              color: settings.isWallpaperEnabled
+                  ? Colors.transparent
+                  : palette.background,
+              child: Padding(
+                padding: EdgeInsets.only(
+                  top: mq.padding.top,
+                  left: mq.padding.left,
+                ),
+                child: companionPage,
+              ),
+            ),
+          ),
+          secondChild: ClipRect(
+            child: Padding(
+              padding: EdgeInsets.only(
+                top: mq.padding.top,
+                right: mq.padding.right,
+              ),
+              child: rightBookPage,
+            ),
+          ),
         );
       },
     );
@@ -1474,11 +1585,9 @@ class _AdaptiveWorkspaceShellState
       );
     }
 
-    final allowBleedUnderBottomPill =
-        filter.navTab == 'home' || filter.navTab == 'settings';
-
     return SafeArea(
-      bottom: !allowBleedUnderBottomPill,
+      top: filter.navTab != 'home',
+      bottom: false,
       child: switch (filter.navTab) {
         'home' => HomeFeedView(
             key: _sharedDuoHomeKey,
@@ -1550,12 +1659,17 @@ class _AdaptiveWorkspaceShellState
     );
 
     if (isFullStageOnly) {
-      return SafeArea(
-        bottom: false,
-        child: Row(
-          children: [
-            navRail,
-            Expanded(
+      final fullBleedTab =
+          filter.navTab == 'home' || filter.navTab == 'feeds';
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          navRail,
+          Expanded(
+            child: SafeArea(
+              top: !fullBleedTab,
+              bottom: false,
+              left: false,
               child: switch (filter.navTab) {
                 'home' => HomeFeedView(
                     key: _sharedDuoHomeKey,
@@ -1586,8 +1700,8 @@ class _AdaptiveWorkspaceShellState
                 _ => const SettingsView(),
               },
             ),
-          ],
-        ),
+          ),
+        ],
       );
     }
 
@@ -1633,69 +1747,129 @@ class _AdaptiveWorkspaceShellState
       ),
     );
 
-    final gutterWidth = hinge.bounds.width.clamp(10.0, 32.0);
-    final foldCreaseGutter = _PaneDragDivider(
-      palette: palette,
-      width: gutterWidth,
-      isFoldCrease: true,
-      onDragDelta: (dx) {
-        setState(() {
-          _duoSplitDelta = (_duoSplitDelta + dx).clamp(-140.0, 140.0);
-        });
-      },
-    );
+    final isAndroidHalfFolded =
+        hinge.state == DisplayFeatureState.postureHalfOpened;
+    if (isAndroidHalfFolded != _lastObservedHalfFolded) {
+      _lastObservedHalfFolded = isAndroidHalfFolded;
+      _halfFoldedSessionDelta = 0.0;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          ReaderHaptics.selectionTick();
+        }
+      });
+    }
+
+    final gutterWidth = hinge.bounds.width.clamp(8.0, 26.0);
 
     return LayoutBuilder(
       builder: (context, fullConstraints) {
         final fullSceneW = fullConstraints.maxWidth;
-        final availW = (fullSceneW - mq.padding.left - mq.padding.right)
-            .clamp(480.0, fullSceneW);
-        final minLeft = (availW * 0.36).clamp(288.0, 360.0);
-        final maxLeft = (availW * 0.60).clamp(minLeft, 580.0);
-        final naturalLeftWidth = (hinge.bounds.center.dx -
+        final contentAvailW = (fullSceneW -
                 mq.padding.left -
-                gutterWidth * 0.5 +
-                _duoSplitDelta)
-            .clamp(minLeft, maxLeft);
+                mq.padding.right -
+                gutterWidth)
+            .clamp(480.0, fullSceneW);
+        final minLeft = (contentAvailW * 0.32).clamp(280.0, 340.0);
+        final maxLeft = (contentAvailW * 0.58).clamp(minLeft + 24.0, 580.0);
+        final activeFlatRatio =
+            (_liveUnfoldedReaderRatio ?? settings.unfoldedReaderSplitRatio)
+                .clamp(0.32, 0.56);
+        final baseHalfFoldLeft =
+            hinge.bounds.center.dx - mq.padding.left - gutterWidth * 0.5;
+        final naturalLeftWidth = isAndroidHalfFolded
+            ? (baseHalfFoldLeft + _halfFoldedSessionDelta)
+                .clamp(minLeft, (contentAvailW * 0.62).clamp(minLeft, 600.0))
+            : (contentAvailW * (activeFlatRatio + 0.04))
+                .clamp(minLeft, maxLeft);
 
-        return Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            SizedBox(
-              width: mq.padding.left + naturalLeftWidth,
-              child: ClipRect(
-                child: ColoredBox(
-                  color: settings.isWallpaperEnabled
-                      ? Colors.transparent
-                      : palette.background,
-                  child: Padding(
-                    padding: EdgeInsets.only(
-                      top: mq.padding.top,
-                      left: mq.padding.left,
+        return GallerySplitStage(
+          palette: palette,
+          fixedExtent: mq.padding.left + naturalLeftWidth,
+          gutterWidth: gutterWidth,
+          topHitClearance: mq.padding.top + 56.0,
+          bottomHitClearance: 24.0,
+          isHalfFolded: isAndroidHalfFolded,
+          handleKey: const ValueKey('foldable_reader_split_handle'),
+          onDragDelta: (dx) {
+            setState(() {
+              if (isAndroidHalfFolded) {
+                final cur = (baseHalfFoldLeft + _halfFoldedSessionDelta)
+                    .clamp(
+                  minLeft,
+                  (contentAvailW * 0.62).clamp(minLeft, 600.0),
+                );
+                final next = (cur + dx).clamp(minLeft, maxLeft);
+                _halfFoldedSessionDelta = next - baseHalfFoldLeft;
+              } else {
+                final curRatio = (_liveUnfoldedReaderRatio ??
+                        settings.unfoldedReaderSplitRatio)
+                    .clamp(0.32, 0.56);
+                final cur = (contentAvailW * (curRatio + 0.04))
+                    .clamp(minLeft, maxLeft);
+                final next = (cur + dx).clamp(minLeft, maxLeft);
+                _liveUnfoldedReaderRatio =
+                    ((next / contentAvailW) - 0.04).clamp(0.26, 0.56);
+              }
+            });
+          },
+          onDragEnd: () {
+            if (!isAndroidHalfFolded && _liveUnfoldedReaderRatio != null) {
+              unawaited(
+                ref
+                    .read(settingsProvider.notifier)
+                    .setUnfoldedReaderSplitRatio(_liveUnfoldedReaderRatio!),
+              );
+            }
+          },
+          onDoubleTapReset: () {
+            setState(() {
+              if (isAndroidHalfFolded) {
+                _halfFoldedSessionDelta = 0.0;
+              } else {
+                _liveUnfoldedReaderRatio = 0.36;
+              }
+            });
+            if (!isAndroidHalfFolded) {
+              unawaited(
+                ref
+                    .read(settingsProvider.notifier)
+                    .setUnfoldedReaderSplitRatio(0.36),
+              );
+            }
+          },
+          firstChild: ClipRect(
+            child: ColoredBox(
+              color: settings.isWallpaperEnabled
+                  ? Colors.transparent
+                  : palette.background,
+              child: Padding(
+                padding: EdgeInsets.only(
+                  left: mq.padding.left,
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    navRail,
+                    Expanded(
+                      child: Padding(
+                        padding: EdgeInsets.only(top: mq.padding.top),
+                        child: companionPage,
+                      ),
                     ),
-                    child: Row(
-                      children: [
-                        navRail,
-                        Expanded(child: companionPage),
-                      ],
-                    ),
-                  ),
+                  ],
                 ),
               ),
             ),
-            foldCreaseGutter,
-            Expanded(
-              child: ClipRect(
-                child: Padding(
-                  padding: EdgeInsets.only(
-                    top: mq.padding.top,
-                    right: mq.padding.right,
-                  ),
-                  child: rightBookPage,
-                ),
+          ),
+          secondChild: ClipRect(
+            child: Padding(
+              padding: EdgeInsets.only(
+                top: mq.padding.top,
+                right: mq.padding.right,
               ),
+              child: rightBookPage,
             ),
-          ],
+          ),
         );
       },
     );
@@ -1711,6 +1885,17 @@ class _AdaptiveWorkspaceShellState
     required double screenWidth,
     required VoidCallback? onBack,
   }) {
+    final mq = MediaQuery.of(context);
+    final isDesktopOS = !kIsWeb &&
+        (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
+    final topInset = isDesktopOS
+        ? 8.0
+        : (mq.padding.top > 0 ? mq.padding.top + 4.0 : 8.0);
+    final bottomMargin = isDesktopOS ? 10.0 : 0.0;
+    final sheetRadius = isDesktopOS
+        ? BorderRadius.circular(20)
+        : const BorderRadius.vertical(top: Radius.circular(22));
+
     final readerPane = NativeReadingPane(
       key: _sharedDuoReaderKey,
       isFoldableTabletop: isTabletop,
@@ -1721,7 +1906,8 @@ class _AdaptiveWorkspaceShellState
         palette: palette,
         hasOpenArticle: hasOpenArticle,
         isWebMode: duoViewMode == 'web',
-        sheetMargin: const EdgeInsets.fromLTRB(8, 8, 8, 10),
+        sheetMargin: EdgeInsets.fromLTRB(8, topInset, 8, bottomMargin),
+        sheetBorderRadius: sheetRadius,
         inspectorTab: rightTab,
         onCloseInspector: () =>
             ref.read(rightInspectorTabProvider.notifier).state = null,
@@ -1733,14 +1919,15 @@ class _AdaptiveWorkspaceShellState
     }
     return FrostedReadingScrollSheet(
       palette: palette,
-      margin: const EdgeInsets.fromLTRB(8, 8, 8, 10),
-      borderRadius: BorderRadius.circular(20),
+      margin: EdgeInsets.fromLTRB(8, topInset, 8, bottomMargin),
+      borderRadius: sheetRadius,
       forceOpaqueInterior: duoViewMode == 'web',
       child: readerPane,
     );
   }
 
-  /// 3. iPad, macOS & Windows PC (`>= 600dp`): Linear / Readwise Reader Multi-Pane Resizable Workspace
+  /// 3. iPad, iPhone duo Portrait Unfolded (`669x951`), macOS & Windows PC (`>= 600dp`):
+  /// Full-bleed edge-to-edge unified sidebar (`y = 0 .. screenHeight`) + unclipped bottom scroll stage!
   Widget _buildDesktopAndTabletWorkspace({
     required ReaderPalette palette,
     required WorkspaceFilter filter,
@@ -1757,217 +1944,257 @@ class _AdaptiveWorkspaceShellState
         (filter.navTab == 'feeds' && activeDoc.selectedId == null) ||
         (filter.navTab == 'home' && activeDoc.selectedId == null);
     final glassScope = MasterpieceGlassScope.of(context);
+    final mq = MediaQuery.of(context);
+    final showSecondaryDockedPane =
+        !sidebarCollapsed && !isFullStageTab && screenWidth >= 760;
 
-    return SafeArea(
-      top: !_isMacOS,
-      child: Row(
-        children: [
-          if (!sidebarCollapsed)
-            _SideNavigationRail(
-              palette: palette,
-              currentTab: filter.navTab,
-              isMacOS: _isMacOS,
-              onSelectTab: _selectMainWorkspaceTab,
-              onAddUrl: _showSaveUrlDialog,
-              onCommandPalette: _showCommandPalette,
-            ),
-          if (!sidebarCollapsed && !isFullStageTab && screenWidth >= 760) ...[
-            SizedBox(
-              width: _docListWidth.clamp(250.0, screenWidth * 0.42),
-              child: switch (filter.navTab) {
-                'home' => HomeFeedView(
-                    key: _sharedDuoHomeKey,
-                    compactTopPadding: true,
-                    onOpenDocument: (d) => ref
-                        .read(activeDocumentProvider.notifier)
-                        .selectDocument(d.id),
+    final mainColumn = Column(
+      children: [
+        if (sidebarCollapsed)
+          FrostedGlassSurface(
+            palette: palette,
+            blurSigma: 22,
+            opacityBoost: 0.05,
+            showShadow: false,
+            borderRadius: BorderRadius.zero,
+            customFillColor: glassScope.enabled ? null : palette.sidebarBg,
+            customBorderColor: Colors.transparent,
+            child: Container(
+              height: 44 + (_isMacOS ? 0.0 : mq.padding.top),
+              padding: EdgeInsets.only(
+                top: _isMacOS ? 0.0 : mq.padding.top,
+                left: _isMacOS ? 78 : 12,
+                right: 12,
+              ),
+              decoration: BoxDecoration(
+                border: Border(
+                  bottom: BorderSide(
+                    color: glassScope.enabled
+                        ? palette.border.withValues(alpha: 0.35)
+                        : palette.border,
                   ),
-                'feeds' => RssFeedsWorkspaceView(
+                ),
+              ),
+              child: Row(
+                children: [
+                  IconButton(
+                    tooltip: '展开左侧导航栏 ([)',
+                    icon: Icon(LucideIcons.panelLeftOpen,
+                        size: 17, color: palette.textSecondary),
+                    onPressed: () => ref
+                        .read(leftSidebarCollapsedProvider.notifier)
+                        .state = false,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    'ReaderQ',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: palette.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        Expanded(
+          child: switch (filter.navTab) {
+            'zen' => activeDoc.selectedId != null
+                ? _buildDesktopReadingStage(
+                    context: context,
+                    palette: palette,
+                    hasOpenArticle: true,
+                    rightTab: rightTab,
+                    duoViewMode: duoViewMode,
+                    isTabletop: isTabletop,
+                    screenWidth: screenWidth,
+                    onBack: () => unawaited(_handleStepBack()),
+                  )
+                : SafeArea(
+                    top: !_isMacOS && !sidebarCollapsed,
+                    bottom: false,
+                    left: false,
+                    right: false,
+                    child: ZenReadView(
+                      key: _sharedDuoZenKey,
+                      preferMainWorkspaceOnOpen: true,
+                      onOpenDocument: (d) => ref
+                          .read(activeDocumentProvider.notifier)
+                          .selectDocument(d.id),
+                    ),
+                  ),
+            'feeds' => activeDoc.selectedId != null
+                ? _buildDesktopReadingStage(
+                    context: context,
+                    palette: palette,
+                    hasOpenArticle: true,
+                    rightTab: rightTab,
+                    duoViewMode: duoViewMode,
+                    isTabletop: isTabletop,
+                    screenWidth: screenWidth,
+                    onBack: () => unawaited(_handleStepBack()),
+                  )
+                : RssFeedsWorkspaceView(
                     key: _sharedDuoFeedsKey,
                     onOpenDocument: (d) => ref
                         .read(activeDocumentProvider.notifier)
                         .selectDocument(d.id),
                   ),
-                _ => DocumentListPane(
-                    key: _sharedDuoLibraryKey,
-                    onDocumentSelected: (d) => ref
+            'settings' => SafeArea(
+                top: !_isMacOS && !sidebarCollapsed,
+                bottom: false,
+                left: false,
+                right: false,
+                child: const SettingsView(),
+              ),
+            'highlights' => SafeArea(
+                top: !_isMacOS && !sidebarCollapsed,
+                bottom: false,
+                left: false,
+                right: false,
+                child: const InspectorPanels(initialTab: 'notebook'),
+              ),
+            'home' => activeDoc.selectedId != null
+                ? _buildDesktopReadingStage(
+                    context: context,
+                    palette: palette,
+                    hasOpenArticle: true,
+                    rightTab: rightTab,
+                    duoViewMode: duoViewMode,
+                    isTabletop: isTabletop,
+                    screenWidth: screenWidth,
+                    onBack: () => unawaited(_handleStepBack()),
+                  )
+                : HomeFeedView(
+                    key: _sharedDuoHomeKey,
+                    onOpenDocument: (d) => ref
                         .read(activeDocumentProvider.notifier)
                         .selectDocument(d.id),
                   ),
-              },
-            ),
-            _PaneDragDivider(
-              palette: palette,
-              onDragDelta: (dx) {
-                setState(() {
-                  _docListWidth =
-                      (_docListWidth + dx).clamp(250.0, screenWidth * 0.45);
-                });
-              },
-            ),
-          ],
-          Expanded(
-            child: Column(
-              children: [
-                if (sidebarCollapsed)
-                  FrostedGlassSurface(
+            _ => screenWidth < 760 && activeDoc.selectedId == null
+                ? DocumentListPane(
+                    key: _sharedDuoLibraryKey,
+                    isDockedSidebar: !sidebarCollapsed,
+                    onDocumentSelected: (d) => ref
+                        .read(activeDocumentProvider.notifier)
+                        .selectDocument(d.id),
+                  )
+                : _buildDesktopReadingStage(
+                    context: context,
                     palette: palette,
-                    blurSigma: 22,
-                    opacityBoost: 0.05,
-                    showShadow: false,
-                    borderRadius: BorderRadius.zero,
-                    customFillColor: glassScope.enabled
-                        ? null
-                        : palette.sidebarBg,
-                    customBorderColor: Colors.transparent,
-                    child: Container(
-                      height: 44,
-                      padding: EdgeInsets.only(
-                        left: _isMacOS ? 78 : 12,
-                        right: 12,
-                      ),
-                      decoration: BoxDecoration(
-                        border: Border(
-                          bottom: BorderSide(
-                            color: glassScope.enabled
-                                ? palette.glassRimBorder
-                                : palette.border,
-                          ),
-                        ),
-                      ),
-                      child: Row(
-                        children: [
-                          IconButton(
-                            tooltip: '展开左侧导航栏 ([)',
-                            icon: Icon(LucideIcons.panelLeftOpen,
-                                size: 17, color: palette.textSecondary),
-                            onPressed: () => ref
-                                .read(leftSidebarCollapsedProvider.notifier)
-                                .state = false,
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            'ReaderQ',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                              color: palette.textSecondary,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
+                    hasOpenArticle: activeDoc.selectedId != null &&
+                        (activeDoc.doc != null ||
+                            activeDoc.isLoadingBody ||
+                            activeDoc.error != null),
+                    rightTab: rightTab,
+                    duoViewMode: duoViewMode,
+                    isTabletop: isTabletop,
+                    screenWidth: screenWidth,
+                    onBack: screenWidth < 760
+                        ? () => unawaited(_handleStepBack())
+                        : null,
                   ),
-                Expanded(
-                  child: switch (filter.navTab) {
-                    'zen' => activeDoc.selectedId != null
-                        ? _buildDesktopReadingStage(
-                            context: context,
-                            palette: palette,
-                            hasOpenArticle: true,
-                            rightTab: rightTab,
-                            duoViewMode: duoViewMode,
-                            isTabletop: isTabletop,
-                            screenWidth: screenWidth,
-                            onBack: () => unawaited(_handleStepBack()),
-                          )
-                        : ZenReadView(
-                            key: _sharedDuoZenKey,
-                            preferMainWorkspaceOnOpen: true,
-                            onOpenDocument: (d) => ref
-                                .read(activeDocumentProvider.notifier)
-                                .selectDocument(d.id),
-                          ),
-                    'feeds' => activeDoc.selectedId != null
-                        ? _buildDesktopReadingStage(
-                            context: context,
-                            palette: palette,
-                            hasOpenArticle: true,
-                            rightTab: rightTab,
-                            duoViewMode: duoViewMode,
-                            isTabletop: isTabletop,
-                            screenWidth: screenWidth,
-                            onBack: () => unawaited(_handleStepBack()),
-                          )
-                        : RssFeedsWorkspaceView(
-                            key: _sharedDuoFeedsKey,
-                            onOpenDocument: (d) => ref
-                                .read(activeDocumentProvider.notifier)
-                                .selectDocument(d.id),
-                          ),
-                    'settings' => const SettingsView(),
-                    'highlights' =>
-                      const InspectorPanels(initialTab: 'notebook'),
-                    'home' => activeDoc.selectedId != null
-                        ? _buildDesktopReadingStage(
-                            context: context,
-                            palette: palette,
-                            hasOpenArticle: true,
-                            rightTab: rightTab,
-                            duoViewMode: duoViewMode,
-                            isTabletop: isTabletop,
-                            screenWidth: screenWidth,
-                            onBack: () => unawaited(_handleStepBack()),
-                          )
-                        : HomeFeedView(
-                            key: _sharedDuoHomeKey,
-                            onOpenDocument: (d) => ref
-                                .read(activeDocumentProvider.notifier)
-                                .selectDocument(d.id),
-                          ),
-                    _ => screenWidth < 760 && activeDoc.selectedId == null
-                        ? DocumentListPane(
-                            key: _sharedDuoLibraryKey,
-                            onDocumentSelected: (d) => ref
-                                .read(activeDocumentProvider.notifier)
-                                .selectDocument(d.id),
-                          )
-                        : _buildDesktopReadingStage(
-                            context: context,
-                            palette: palette,
-                            hasOpenArticle: activeDoc.selectedId != null &&
-                                (activeDoc.doc != null ||
-                                    activeDoc.isLoadingBody ||
-                                    activeDoc.error != null),
-                            rightTab: rightTab,
-                            duoViewMode: duoViewMode,
-                            isTabletop: isTabletop,
-                            screenWidth: screenWidth,
-                            onBack: screenWidth < 760
-                                ? () => unawaited(_handleStepBack())
-                                : null,
-                          ),
-                  },
-                ),
-              ],
-            ),
+          },
+        ),
+      ],
+    );
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (!sidebarCollapsed)
+          _SideNavigationRail(
+            palette: palette,
+            currentTab: filter.navTab,
+            isMacOS: _isMacOS,
+            onSelectTab: _selectMainWorkspaceTab,
+            onAddUrl: _showSaveUrlDialog,
+            onCommandPalette: _showCommandPalette,
           ),
-          if (rightTab != null && screenWidth >= 980) ...[
-            _PaneDragDivider(
+        Expanded(
+          child: showSecondaryDockedPane
+              ? GallerySplitStage(
+                  palette: palette,
+                  fixedExtent: _docListWidth.clamp(250.0, screenWidth * 0.42),
+                  gutterWidth: 0.0,
+                  topHitClearance: mq.padding.top + 54.0,
+                  bottomHitClearance: 20.0,
+                  handleKey: const ValueKey('desktop_doc_list_split_handle'),
+                  onDragDelta: (dx) {
+                    setState(() {
+                      _docListWidth =
+                          (_docListWidth + dx).clamp(250.0, screenWidth * 0.45);
+                    });
+                  },
+                  onDoubleTapReset: () {
+                    setState(() => _docListWidth = 340.0);
+                  },
+                  firstChild: switch (filter.navTab) {
+                    'home' => HomeFeedView(
+                        key: _sharedDuoHomeKey,
+                        compactTopPadding: true,
+                        onOpenDocument: (d) => ref
+                            .read(activeDocumentProvider.notifier)
+                            .selectDocument(d.id),
+                      ),
+                    'feeds' => RssFeedsWorkspaceView(
+                        key: _sharedDuoFeedsKey,
+                        forceCompactListOnly: true,
+                        isDockedSidebar: true,
+                        onOpenDocument: (d) => ref
+                            .read(activeDocumentProvider.notifier)
+                            .selectDocument(d.id),
+                      ),
+                    _ => DocumentListPane(
+                        key: _sharedDuoLibraryKey,
+                        isDockedSidebar: true,
+                        onDocumentSelected: (d) => ref
+                            .read(activeDocumentProvider.notifier)
+                            .selectDocument(d.id),
+                      ),
+                  },
+                  secondChild: mainColumn,
+                )
+              : mainColumn,
+        ),
+        if (rightTab != null && screenWidth >= 980) ...[
+          PaneSplitCapsuleDivider(
+            palette: palette,
+            width: 10.0,
+            onDragDelta: (dx) {
+              setState(() {
+                _rightPaneWidth =
+                    (_rightPaneWidth - dx).clamp(280.0, screenWidth * 0.40);
+              });
+            },
+            onDoubleTapReset: () {
+              ReaderHaptics.mediumConfirm();
+              setState(() => _rightPaneWidth = 350.0);
+            },
+          ),
+          SizedBox(
+            width: _rightPaneWidth,
+            child: FrostedReadingScrollSheet(
               palette: palette,
-              onDragDelta: (dx) {
-                setState(() {
-                  _rightPaneWidth =
-                      (_rightPaneWidth - dx).clamp(280.0, screenWidth * 0.40);
-                });
-              },
-            ),
-            SizedBox(
-              width: _rightPaneWidth,
-              child: FrostedReadingScrollSheet(
-                palette: palette,
-                margin: const EdgeInsets.fromLTRB(0, 8, 8, 10),
-                borderRadius: BorderRadius.circular(20),
-                child: InspectorPanels(
-                  initialTab: rightTab,
-                  onClose: () =>
-                      ref.read(rightInspectorTabProvider.notifier).state = null,
-                ),
+              margin: EdgeInsets.fromLTRB(
+                0,
+                _isMacOS ? 8.0 : (mq.padding.top > 0 ? mq.padding.top + 4.0 : 8.0),
+                8,
+                _isMacOS ? 10.0 : 0.0,
+              ),
+              borderRadius: _isMacOS
+                  ? BorderRadius.circular(20)
+                  : const BorderRadius.vertical(top: Radius.circular(20)),
+              child: InspectorPanels(
+                initialTab: rightTab,
+                onClose: () =>
+                    ref.read(rightInspectorTabProvider.notifier).state = null,
               ),
             ),
-          ],
+          ),
         ],
-      ),
+      ],
     );
   }
 }
@@ -1983,6 +2210,7 @@ class _DuoBookRightReadingStage extends StatelessWidget {
   final bool hasOpenArticle;
   final bool isWebMode;
   final EdgeInsetsGeometry sheetMargin;
+  final BorderRadius sheetBorderRadius;
 
   const _DuoBookRightReadingStage({
     required this.palette,
@@ -1992,6 +2220,7 @@ class _DuoBookRightReadingStage extends StatelessWidget {
     this.hasOpenArticle = true,
     this.isWebMode = false,
     this.sheetMargin = EdgeInsets.zero,
+    this.sheetBorderRadius = const BorderRadius.all(Radius.circular(22)),
   });
 
   @override
@@ -2023,6 +2252,7 @@ class _DuoBookRightReadingStage extends StatelessWidget {
       key: const ValueKey('frosted_reading_scroll_sheet'),
       palette: palette,
       margin: sheetMargin,
+      borderRadius: sheetBorderRadius,
       forceOpaqueInterior: isWebMode && !showInspector,
       child: stackBody,
     );
@@ -2035,45 +2265,6 @@ class RoundedCornerShapeBorder extends RoundedRectangleBorder {
           borderRadius: BorderRadius.circular(14),
           side: BorderSide(color: borderColor),
         );
-}
-
-class _PaneDragDivider extends StatelessWidget {
-  final ReaderPalette palette;
-  final ValueChanged<double> onDragDelta;
-  final double width;
-  final bool isFoldCrease;
-
-  const _PaneDragDivider({
-    required this.palette,
-    required this.onDragDelta,
-    this.width = 7.0,
-    this.isFoldCrease = false,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final glassActive = MasterpieceGlassScope.isActive(context);
-    return MouseRegion(
-      cursor: SystemMouseCursors.resizeColumn,
-      child: GestureDetector(
-        behavior: HitTestBehavior.translucent,
-        onHorizontalDragUpdate: (d) => onDragDelta(d.delta.dx),
-        child: Container(
-          width: width,
-          color: isFoldCrease
-              ? (glassActive
-                  ? Colors.black.withValues(alpha: 0.08)
-                  : palette.sidebarBg.withValues(alpha: 0.65))
-              : Colors.transparent,
-          alignment: Alignment.center,
-          child: Container(
-            width: 1,
-            color: glassActive ? palette.glassRimBorder : palette.border,
-          ),
-        ),
-      ),
-    );
-  }
 }
 
 /// Sleek Linear-style vertical rail (never overflows, traffic-light safe on macOS, Optical Frosted Glass over World Masterpiece)
@@ -2120,19 +2311,32 @@ class _SideNavigationRail extends ConsumerWidget {
       return currentTab == id;
     }
 
+    final mq = MediaQuery.of(context);
+    final topPad =
+        isMacOS ? 38.0 : (mq.padding.top > 0 ? mq.padding.top + 8.0 : 14.0);
+    final bottomPad = mq.padding.bottom > 0 ? mq.padding.bottom + 8.0 : 14.0;
+    final primaryRailGlassColor = glassScope.enabled
+        ? (palette.isDark
+            ? Color.lerp(palette.sidebarBg, Colors.black, 0.22)!
+                .withValues(alpha: (glassScope.glassOpacity + 0.08).clamp(0.76, 0.95))
+            : Color.lerp(palette.sidebarBg, Colors.black, 0.03)!
+                .withValues(alpha: (glassScope.glassOpacity + 0.07).clamp(0.76, 0.95)))
+        : palette.sidebarBg;
+
     final railBody = Container(
-      width: 68,
+      width: 64 + mq.padding.left,
       decoration: BoxDecoration(
-        color: glassScope.enabled
-            ? palette.glassFill(glassScope.glassOpacity, boost: 0.04)
-            : palette.sidebarBg,
+        color: primaryRailGlassColor,
         border: Border(
           right: BorderSide(
-            color: glassScope.enabled ? palette.glassRimBorder : palette.border,
+            width: 0.6,
+            color: glassScope.enabled
+                ? palette.border.withValues(alpha: 0.36)
+                : palette.border,
           ),
         ),
       ),
-      padding: EdgeInsets.only(top: isMacOS ? 38 : 12, bottom: 12),
+      padding: EdgeInsets.fromLTRB(mq.padding.left, topPad, 0, bottomPad),
       child: Column(
         children: [
           Tooltip(

@@ -690,7 +690,7 @@ class _VideoCinemaPlayerCardState extends ConsumerState<VideoCinemaPlayerCard> {
         // Ultra-slim 36pt Minimalist Control & Overflow Bar (zero visual clutter!)
         Container(
           height: 38,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 6),
           decoration: BoxDecoration(
             color: palette.surface,
             border: Border(
@@ -723,21 +723,25 @@ class _VideoCinemaPlayerCardState extends ConsumerState<VideoCinemaPlayerCard> {
                 palette: palette,
                 onTap: () => _session.seekTo(_session.currentTimeSec.value + 10),
               ),
-              const SizedBox(width: 4),
-              ValueListenableBuilder<double>(
-                valueListenable: _session.currentTimeSec,
-                builder: (_, sec, __) => Text(
-                  formatVideoTimecode(sec),
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                    fontWeight: FontWeight.w600,
-                    color: palette.textMuted,
+              const SizedBox(width: 2),
+              Expanded(
+                child: ValueListenableBuilder<double>(
+                  valueListenable: _session.currentTimeSec,
+                  builder: (_, sec, __) => Text(
+                    formatVideoTimecode(sec),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                      fontWeight: FontWeight.w600,
+                      color: palette.textMuted,
+                    ),
                   ),
                 ),
               ),
 
-              const Spacer(),
+              const SizedBox(width: 4),
 
               // Subtle 1-tap Fullscreen Theater Pill
               InkWell(
@@ -746,7 +750,7 @@ class _VideoCinemaPlayerCardState extends ConsumerState<VideoCinemaPlayerCard> {
                     ref.read(duoVideoFullscreenProvider.notifier).state = true,
                 child: Container(
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                      const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
                   decoration: BoxDecoration(
                     color: palette.surfaceElevated,
                     borderRadius: BorderRadius.circular(999),
@@ -756,8 +760,8 @@ class _VideoCinemaPlayerCardState extends ConsumerState<VideoCinemaPlayerCard> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Icon(LucideIcons.maximize2,
-                          size: 12, color: palette.textPrimary),
-                      const SizedBox(width: 4),
+                          size: 11.5, color: palette.textPrimary),
+                      const SizedBox(width: 3),
                       Text(
                         '大屏观影',
                         style: TextStyle(
@@ -771,12 +775,13 @@ class _VideoCinemaPlayerCardState extends ConsumerState<VideoCinemaPlayerCard> {
                 ),
               ),
 
-              const SizedBox(width: 6),
+              const SizedBox(width: 4),
 
               // Minimalist `⋯` Overflow Menu (YouTube Premium Login + Optional AI Bilingual Subtitles + External Link)
               PopupMenuButton<String>(
                 tooltip: '视频播放与账号选项',
                 padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 180),
                 color: palette.surface,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(12),
@@ -1006,10 +1011,10 @@ class _SlimIconAction extends StatelessWidget {
         borderRadius: BorderRadius.circular(6),
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.all(6),
+          padding: const EdgeInsets.all(4.5),
           child: Icon(
             icon,
-            size: 14.5,
+            size: 14,
             color: color ?? palette.textSecondary,
           ),
         ),

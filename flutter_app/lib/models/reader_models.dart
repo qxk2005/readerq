@@ -681,6 +681,8 @@ class AppSettings {
   final bool offlineArchive;
   final bool offlineFeed;
   final bool hapticsEnabled;
+  final double unfoldedReaderSplitRatio;
+  final double unfoldedRssSplitRatio;
 
   const AppSettings({
     this.readwiseToken,
@@ -723,6 +725,8 @@ class AppSettings {
     this.offlineArchive = false,
     this.offlineFeed = false,
     this.hapticsEnabled = true,
+    this.unfoldedReaderSplitRatio = 0.36,
+    this.unfoldedRssSplitRatio = 0.34,
   });
 
   bool get isWallpaperEnabled => wallpaperMode != 'off';
@@ -776,6 +780,12 @@ class AppSettings {
       offlineArchive: j['offline_archive'] == true,
       offlineFeed: j['offline_feed'] == true,
       hapticsEnabled: j['haptics_enabled'] != false,
+      unfoldedReaderSplitRatio:
+          ((j['unfolded_reader_split_ratio'] as num?)?.toDouble() ?? 0.36)
+              .clamp(0.24, 0.58),
+      unfoldedRssSplitRatio:
+          ((j['unfolded_rss_split_ratio'] as num?)?.toDouble() ?? 0.34)
+              .clamp(0.22, 0.54),
     );
   }
 }

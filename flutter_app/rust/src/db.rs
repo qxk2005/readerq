@@ -1975,6 +1975,16 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
             .get("haptics_enabled")
             .map(|s| s != "false")
             .unwrap_or(true),
+        unfolded_reader_split_ratio: map
+            .get("unfolded_reader_split_ratio")
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|v| v.clamp(0.24, 0.58))
+            .unwrap_or(0.36),
+        unfolded_rss_split_ratio: map
+            .get("unfolded_rss_split_ratio")
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|v| v.clamp(0.22, 0.54))
+            .unwrap_or(0.34),
     })
 }
 

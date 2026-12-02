@@ -344,10 +344,22 @@ pub struct AppSettings {
     pub offline_feed: bool,
     #[serde(default = "default_true_bool")]
     pub haptics_enabled: bool,
+    #[serde(default = "default_unfolded_reader_split_ratio")]
+    pub unfolded_reader_split_ratio: f64,
+    #[serde(default = "default_unfolded_rss_split_ratio")]
+    pub unfolded_rss_split_ratio: f64,
 }
 
 fn default_true_bool() -> bool {
     true
+}
+
+fn default_unfolded_reader_split_ratio() -> f64 {
+    0.36
+}
+
+fn default_unfolded_rss_split_ratio() -> f64 {
+    0.34
 }
 
 fn default_wallpaper_mode() -> String {

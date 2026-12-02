@@ -71,6 +71,8 @@ class IcloudConfigSyncService {
     'offline_archive',
     'offline_feed',
     'haptics_enabled',
+    'unfolded_reader_split_ratio',
+    'unfolded_rss_split_ratio',
   };
 
   bool _initialized = false;
@@ -182,6 +184,9 @@ class IcloudConfigSyncService {
       'offline_archive': s.offlineArchive.toString(),
       'offline_feed': s.offlineFeed.toString(),
       'haptics_enabled': s.hapticsEnabled.toString(),
+      'unfolded_reader_split_ratio':
+          s.unfoldedReaderSplitRatio.toStringAsFixed(3),
+      'unfolded_rss_split_ratio': s.unfoldedRssSplitRatio.toStringAsFixed(3),
     };
     void putIfNonEmpty(String k, String? v) {
       if (v != null && v.trim().isNotEmpty && !v.contains('•')) {

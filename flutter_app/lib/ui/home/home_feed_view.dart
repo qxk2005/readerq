@@ -492,9 +492,10 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                     padding: EdgeInsets.only(
                       top: glassScope.enabled
                           ? 0
-                          : (widget.compactTopPadding
-                              ? 10
-                              : (width < 640 ? 18 : 24)),
+                          : (MediaQuery.paddingOf(context).top +
+                              (widget.compactTopPadding
+                                  ? 10
+                                  : (width < 640 ? 18 : 24))),
                       bottom: 6,
                     ),
                     child: Column(
