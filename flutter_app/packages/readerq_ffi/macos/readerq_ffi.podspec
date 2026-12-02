@@ -46,8 +46,22 @@ Pod::Spec.new do |s|
         cargo build --release --manifest-path "$RUST_MANIFEST" --target "$TARGET"
         LIBS="$LIBS $RUST_DIR/target/${TARGET}/release/libreaderq_core.a"
       done
-      lipo -create $LIBS -output "$OUT_DIR/libreaderq_core_univ.a"
-      touch "$REAL_POD_DIR/Classes/readerq_ffi.c"
+      TMP_LIB="$OUT_DIR/libreaderq_core_univ.a.tmp"
+      DST_LIB="$OUT_DIR/libreaderq_core_univ.a"
+      FRAMEWORK_BIN="${TARGET_BUILD_DIR}/${EXECUTABLE_PATH}"
+      lipo -create $LIBS -output "$TMP_LIB"
+      if [ ! -f "$DST_LIB" ] || ! cmp -s "$TMP_LIB" "$DST_LIB"; then
+        mv "$TMP_LIB" "$DST_LIB"
+        touch "$REAL_POD_DIR/Classes/readerq_ffi.c"
+        if [ -n "${TARGET_BUILD_DIR}" ] && [ -n "${EXECUTABLE_PATH}" ]; then
+          rm -f "$FRAMEWORK_BIN"
+        fi
+      else
+        rm -f "$TMP_LIB"
+        if [ -n "${TARGET_BUILD_DIR}" ] && [ -n "${EXECUTABLE_PATH}" ] && [ -f "$FRAMEWORK_BIN" ] && [ "$DST_LIB" -nt "$FRAMEWORK_BIN" ]; then
+          rm -f "$FRAMEWORK_BIN"
+        fi
+      fi
     SCRIPT
   }
 

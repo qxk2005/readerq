@@ -424,7 +424,7 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                 tags.push("readerq".to_string());
             }
             let hl_id = format!("local_{}", chrono::Utc::now().timestamp_micros());
-            let now = chrono::Utc::now().to_rfc3339();
+            let now = crate::db::now_iso_utc();
             let parent_doc_info: Option<(String, Option<String>, Option<String>, String)> = conn
                 .query_row(
                     "SELECT title, author, COALESCE(source_url, url), category FROM documents_meta WHERE id = ?1",
@@ -483,7 +483,7 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                 .get("tags")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
-            let now = chrono::Utc::now().to_rfc3339();
+            let now = crate::db::now_iso_utc();
 
             let existing: Option<(String, Option<String>, String)> = conn
                 .query_row(
@@ -512,6 +512,13 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                 }
             }
             if let Some((doc_id, rw_id, hl_text)) = existing {
+                let _ = conn.execute(
+                    "UPDATE documents_meta
+                     SET last_highlighted_at = MAX(last_highlighted_at, ?2),
+                         last_activity_at = MAX(last_activity_at, ?2)
+                     WHERE id = ?1",
+                    params![doc_id, now],
+                );
                 let _ = conn.execute("DELETE FROM highlights_fts WHERE hl_id = ?1", params![hl_id]);
                 let _ = conn.execute(
                     "INSERT INTO highlights_fts (hl_id, doc_id, text, note, tags_text) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -580,7 +587,10 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                     );
                 }
                 conn.execute(
-                    "UPDATE documents_meta SET highlights_count = (SELECT COUNT(*) FROM highlights WHERE document_id = ?1) WHERE id = ?1",
+                    "UPDATE documents_meta
+                     SET highlights_count = (SELECT COUNT(*) FROM highlights WHERE document_id = ?1),
+                         last_highlighted_at = COALESCE((SELECT MAX(created_at) FROM highlights WHERE document_id = ?1), '')
+                     WHERE id = ?1",
                     params![did],
                 )?;
                 return Ok(ok_json(get_aligned_highlights_for_document(&conn, did)?));
@@ -728,6 +738,13 @@ async fn dispatch_async(
             .await
         }
         "probe_cloud_sync_diff" => sync_ai::probe_cloud_sync_diff(&db_path).await,
+        "fetch_feed_page" => {
+            let cursor = payload
+                .get("cursor")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            sync_ai::fetch_feed_stream_page(&db_path, cursor.as_deref(), cancel).await
+        }
         "sync_bucket_offline" => {
             let bucket = payload
                 .get("bucket")

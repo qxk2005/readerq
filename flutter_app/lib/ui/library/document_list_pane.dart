@@ -37,8 +37,8 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
     (id: 'all', label: '全部', icon: LucideIcons.layoutList),
     (id: 'new', label: '收件箱', icon: LucideIcons.inbox),
     (id: 'later', label: '稍后读', icon: LucideIcons.clock),
+    (id: 'feed', label: 'RSS 订阅', icon: LucideIcons.rss),
     (id: 'archive', label: '归档', icon: LucideIcons.archive),
-    (id: 'feed', label: '订阅源', icon: LucideIcons.rss),
     (id: 'trash', label: '垃圾箱', icon: LucideIcons.trash2),
   ];
 
@@ -244,6 +244,36 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
                         ),
                       ),
                       const SizedBox(width: 8),
+                      if (filter.location == 'feed') ...[
+                        Tooltip(
+                          message: '刷新云端最新 RSS 订阅流',
+                          child: ShadButton.outline(
+                            width: 36,
+                            height: 36,
+                            padding: EdgeInsets.zero,
+                            onPressed: listState.isFetchingCloudFeed
+                                ? null
+                                : () => ref
+                                    .read(documentListProvider.notifier)
+                                    .refresh(forceCloudFeed: true),
+                            child: listState.isFetchingCloudFeed
+                                ? SizedBox(
+                                    width: 15,
+                                    height: 15,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: palette.accent,
+                                    ),
+                                  )
+                                : Icon(
+                                    LucideIcons.refreshCw,
+                                    size: 15,
+                                    color: palette.accent,
+                                  ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                      ],
                       Tooltip(
                         message: isSlim ? '切换为丰富卡片视图' : '切换为紧凑单行视图',
                         child: ShadButton.outline(
@@ -376,7 +406,8 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
     required bool isSlim,
     required WorkspaceFilter filter,
   }) {
-    if (listState.isLoading && listState.items.isEmpty) {
+    if ((listState.isLoading || listState.isFetchingCloudFeed) &&
+        listState.items.isEmpty) {
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -391,7 +422,9 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
             ),
             const SizedBox(height: 10),
             Text(
-              '正在加载文库索引...',
+              filter.location == 'feed'
+                  ? '正在从云端拉取最新 RSS 订阅流...'
+                  : '正在加载文库索引...',
               style: TextStyle(fontSize: 13, color: palette.textMuted),
             ),
           ],

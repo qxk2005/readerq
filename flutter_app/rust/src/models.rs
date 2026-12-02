@@ -23,6 +23,8 @@ pub struct DocumentMeta {
     pub parent_id: Option<String>,
     pub reading_progress: f64,
     pub last_activity_at: String,
+    #[serde(default)]
+    pub last_highlighted_at: String,
     pub highlights_count: i64,
     pub has_body: bool,
     pub has_blog: bool,

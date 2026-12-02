@@ -170,6 +170,145 @@ void main() {
       {'bucket': 'later'},
     ) as Map<String, dynamic>;
     expect(clearedRes['cleared'], equals(0));
+
+    // Verify Global Recently-Highlighted Sorting + Pure Curated vs RSS Isolation:
+    // 1) Unhighlighted RSS `feed` items do NOT pollute `location: 'all'`, and `curated_inbox_1` (highlighted) is #1
+    var allCurated = (await ReaderQCoreBridge.instance.call('query_documents', {
+      'location': 'all',
+      'prioritize_inbox': true,
+      'limit': 20,
+    }) as List)
+        .cast<Map<String, dynamic>>();
+    expect(allCurated.length, equals(4));
+    expect(allCurated.first['id'], equals('curated_inbox_1'));
+    expect(allCurated.any((d) => (d['id'] as String).startsWith('rss_')), isFalse);
+
+    // 2) Highlighting a `later` article (`curated_later_2`) floats it to #1 ahead of unread `new` Inbox items!
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    await ReaderQCoreBridge.instance.call('create_highlight', {
+      'document_id': 'curated_later_2',
+      'text': 'Vitalik 数字极简主义实验精要',
+      'note': '稍后读划线应立即排到全局最前',
+      'color': 'blue',
+    });
+    allCurated = (await ReaderQCoreBridge.instance.call('query_documents', {
+      'location': 'all',
+      'prioritize_inbox': true,
+      'limit': 20,
+    }) as List)
+        .cast<Map<String, dynamic>>();
+    expect(allCurated.first['id'], equals('curated_later_2'));
+
+    final wbAfterLaterHl = await ReaderQCoreBridge.instance
+        .call('get_widget_briefing') as Map<String, dynamic>;
+    final wbReading =
+        (wbAfterLaterHl['reading_items'] as List).cast<Map<String, dynamic>>();
+    expect(wbReading.first['id'], equals('curated_later_2'));
+
+    // 3) Highlighting an RSS `feed` article (`rss_leiphone_3`) automatically surfaces it at #1 in both `all` and `feed`!
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    await ReaderQCoreBridge.instance.call('create_highlight', {
+      'document_id': 'rss_leiphone_3',
+      'text': 'RSS 深度好文划线摘录',
+      'note': '划过线的 RSS 自动浮现到馆藏首位',
+      'color': 'yellow',
+    });
+    allCurated = (await ReaderQCoreBridge.instance.call('query_documents', {
+      'location': 'all',
+      'prioritize_inbox': true,
+      'limit': 20,
+    }) as List)
+        .cast<Map<String, dynamic>>();
+    expect(allCurated.length, equals(5));
+    expect(allCurated.first['id'], equals('rss_leiphone_3'));
+
+    final feedList = (await ReaderQCoreBridge.instance.call('query_documents', {
+      'location': 'feed',
+      'limit': 20,
+    }) as List)
+        .cast<Map<String, dynamic>>();
+    expect(feedList.length, equals(4));
+    expect(feedList.first['id'], equals('rss_leiphone_3'));
+
+    // 4) Updating an older highlight (`curated_inbox_1`) promotes that article back to #1; archiving removes it from active list!
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    await ReaderQCoreBridge.instance.call('update_highlight', {
+      'id': firstHl.id,
+      'note': '二次补充批注后重回榜首',
+      'color': 'purple',
+      'tags': ['制度'],
+    });
+    allCurated = (await ReaderQCoreBridge.instance.call('query_documents', {
+      'location': 'all',
+      'prioritize_inbox': true,
+      'limit': 20,
+    }) as List)
+        .cast<Map<String, dynamic>>();
+    expect(allCurated.first['id'], equals('curated_inbox_1'));
+
+    await ReaderQCoreBridge.instance.call('move_documents', {
+      'ids': ['curated_inbox_1'],
+      'location': 'archive',
+    });
+    allCurated = (await ReaderQCoreBridge.instance.call('query_documents', {
+      'location': 'all',
+      'prioritize_inbox': true,
+      'limit': 20,
+    }) as List)
+        .cast<Map<String, dynamic>>();
+    expect(allCurated.any((d) => d['id'] == 'curated_inbox_1'), isFalse);
+
+    // 5) Deterministic OSS `-src<fnv1a32>-` captionless image highlight anchor matching
+    const rawImgSrc = 'https://mmbiz.qpic.cn/mmbiz_png/demo_chart_01/640?wx_fmt=png';
+    final fpHex = DocumentHighlightAnchorMap.fnv1a32Hex(rawImgSrc);
+    final ossImgUrl =
+        'https://mybucket.oss-cn-hangzhou.aliyuncs.com/readerq/images/doc1/170000-src$fpHex-a1b2.png';
+    final mockDoc = DocumentFull(
+      meta: DocumentMeta.fromJson({
+        'id': 'img_doc_1',
+        'title': '图片摘录实时高亮测试',
+        'category': 'article',
+        'location': 'new',
+        'word_count': 100,
+        'reading_progress': 0.1,
+        'last_activity_at': '2026-12-02T01:00:00.000Z',
+        'highlights_count': 1,
+        'has_body': true,
+        'has_blog': false,
+        'has_subtitles': false,
+        'tags': const <String>[],
+      }),
+      plainText: '第一段导语',
+      blocks: const [
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: '第一段导语',
+          charStart: 0,
+          charEnd: 5,
+        ),
+        ArticleBlockModel(
+          kind: 'image',
+          src: rawImgSrc,
+          alt: '',
+          charStart: 5,
+          charEnd: 5,
+        ),
+      ],
+      blogBlocks: const [],
+      highlights: [
+        HighlightItem(
+          id: 'hl_img_1',
+          documentId: 'img_doc_1',
+          text: '![]($ossImgUrl)',
+          note: '图表核心结论',
+          color: 'blue',
+          createdAt: '2026-12-02T01:00:00.000Z',
+          tags: const [],
+        ),
+      ],
+    );
+    final resolvedMap = DocumentHighlightAnchorMap.resolve(mockDoc);
+    expect(resolvedMap.imageBlockHighlights[1]?.id, equals('hl_img_1'));
   });
 
   test('AiModelCatalogHelper filters non-chat models and groups model families',
@@ -836,7 +975,7 @@ class _SeededDocumentListNotifier extends DocumentListNotifier {
   }
 
   @override
-  Future<void> refresh() async {}
+  Future<void> refresh({bool forceCloudFeed = false}) async {}
 
   @override
   Future<void> moveDocumentsOptimistic(

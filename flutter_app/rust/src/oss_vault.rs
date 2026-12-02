@@ -806,6 +806,15 @@ pub async fn fetch_anti_hotlink_image(
     Ok((resp.bytes().await?.to_vec(), ct))
 }
 
+fn fnv1a_32_hex(s: &str) -> String {
+    let mut h: u32 = 0x811c9dc5;
+    for &b in s.trim().as_bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    format!("{h:08x}")
+}
+
 pub async fn upload_highlight_image_to_oss(
     client: &Client,
     cfg: &OssConfig,
@@ -845,12 +854,14 @@ pub async fn upload_highlight_image_to_oss(
     } else {
         "jpg"
     };
+    let src_fp = fnv1a_32_hex(image_url);
     let rand_hex = hex::encode(rand::random::<[u8; 4]>());
     let key = format!(
-        "{}/images/{}/{}-{}.{}",
+        "{}/images/{}/{}-src{}-{}.{}",
         cfg.path_prefix,
         doc_id,
         Utc::now().timestamp_millis(),
+        src_fp,
         rand_hex,
         ext
     );

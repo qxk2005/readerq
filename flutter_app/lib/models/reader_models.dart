@@ -20,6 +20,7 @@ class DocumentMeta {
   final String? imageUrl;
   final double readingProgress;
   final String lastActivityAt;
+  final String lastHighlightedAt;
   final int highlightsCount;
   final bool hasBody;
   final bool hasBlog;
@@ -46,6 +47,7 @@ class DocumentMeta {
     this.imageUrl,
     required this.readingProgress,
     required this.lastActivityAt,
+    this.lastHighlightedAt = '',
     required this.highlightsCount,
     required this.hasBody,
     required this.hasBlog,
@@ -76,6 +78,8 @@ class DocumentMeta {
     Object? notes = _metaSentinel,
     String? location,
     double? readingProgress,
+    String? lastActivityAt,
+    String? lastHighlightedAt,
     int? highlightsCount,
     bool? hasBody,
     bool? hasBlog,
@@ -103,7 +107,8 @@ class DocumentMeta {
       notes: identical(notes, _metaSentinel) ? this.notes : notes as String?,
       imageUrl: imageUrl,
       readingProgress: readingProgress ?? this.readingProgress,
-      lastActivityAt: lastActivityAt,
+      lastActivityAt: lastActivityAt ?? this.lastActivityAt,
+      lastHighlightedAt: lastHighlightedAt ?? this.lastHighlightedAt,
       highlightsCount: highlightsCount ?? this.highlightsCount,
       hasBody: hasBody ?? this.hasBody,
       hasBlog: hasBlog ?? this.hasBlog,
@@ -133,6 +138,7 @@ class DocumentMeta {
       imageUrl: j['image_url'] as String?,
       readingProgress: (j['reading_progress'] as num?)?.toDouble() ?? 0.0,
       lastActivityAt: (j['last_activity_at'] ?? '').toString(),
+      lastHighlightedAt: (j['last_highlighted_at'] ?? '').toString(),
       highlightsCount: (j['highlights_count'] as num?)?.toInt() ?? 0,
       hasBody: j['has_body'] == true,
       hasBlog: j['has_blog'] == true,

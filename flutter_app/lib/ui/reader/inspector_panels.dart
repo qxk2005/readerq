@@ -462,8 +462,10 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
 
     final newNote = noteCtrl.text.trim();
     final newTags = tagCapsuleCtrl.finalizeTags();
-    noteCtrl.dispose();
-    tagCapsuleCtrl.dispose();
+    Future<void>.delayed(const Duration(milliseconds: 350), () {
+      noteCtrl.dispose();
+      tagCapsuleCtrl.dispose();
+    });
 
     if (saved != true || !mounted) return;
 

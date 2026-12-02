@@ -514,6 +514,7 @@ class DocumentListState {
   final List<DocumentMeta> items;
   final bool isLoading;
   final bool isLoadingMore;
+  final bool isFetchingCloudFeed;
   final bool hasMore;
   final String? error;
 
@@ -521,6 +522,7 @@ class DocumentListState {
     this.items = const [],
     this.isLoading = false,
     this.isLoadingMore = false,
+    this.isFetchingCloudFeed = false,
     this.hasMore = true,
     this.error,
   });
@@ -529,6 +531,7 @@ class DocumentListState {
     List<DocumentMeta>? items,
     bool? isLoading,
     bool? isLoadingMore,
+    bool? isFetchingCloudFeed,
     bool? hasMore,
     String? error,
   }) {
@@ -536,6 +539,7 @@ class DocumentListState {
       items: items ?? this.items,
       isLoading: isLoading ?? this.isLoading,
       isLoadingMore: isLoadingMore ?? this.isLoadingMore,
+      isFetchingCloudFeed: isFetchingCloudFeed ?? this.isFetchingCloudFeed,
       hasMore: hasMore ?? this.hasMore,
       error: error,
     );
@@ -545,12 +549,15 @@ class DocumentListState {
 class DocumentListNotifier extends StateNotifier<DocumentListState> {
   final Ref _ref;
   int _queryGeneration = 0;
+  String? _nextFeedCloudCursor;
+  int _lastFeedCloudRefreshMs = 0;
+  bool _isPullingFeedCloud = false;
   static const int _pageSize = 80;
 
   DocumentListNotifier(this._ref)
       : super(const DocumentListState(isLoading: true));
 
-  Future<void> refresh() async {
+  Future<void> refresh({bool forceCloudFeed = false}) async {
     if (!ReaderQCoreBridge.instance.isInitialized) return;
     final gen = ++_queryGeneration;
     final f = _ref.read(workspaceFilterProvider);
@@ -569,19 +576,105 @@ class DocumentListNotifier extends StateNotifier<DocumentListState> {
       final docs = raw
           .map((e) => DocumentMeta.fromJson(e as Map<String, dynamic>))
           .toList();
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final shouldPullFeedStream = f.location == 'feed' &&
+          f.search.trim().isEmpty &&
+          f.tag == null &&
+          (forceCloudFeed ||
+              docs.isEmpty ||
+              nowMs - _lastFeedCloudRefreshMs > 90000);
       state = DocumentListState(
         items: docs,
         isLoading: false,
-        hasMore: docs.length >= _pageSize,
+        isFetchingCloudFeed: shouldPullFeedStream || _isPullingFeedCloud,
+        hasMore: docs.length >= _pageSize ||
+            (f.location == 'feed' &&
+                (_nextFeedCloudCursor?.isNotEmpty == true ||
+                    shouldPullFeedStream)),
       );
+      if (shouldPullFeedStream) {
+        unawaited(_pullCloudFeedPage(resetCursor: true));
+      }
     } catch (e) {
       if (gen != _queryGeneration) return;
       state = state.copyWith(isLoading: false, error: e.toString());
     }
   }
 
+  Future<void> _pullCloudFeedPage({required bool resetCursor}) async {
+    if (_isPullingFeedCloud || !ReaderQCoreBridge.instance.isInitialized) {
+      return;
+    }
+    if (!resetCursor &&
+        (_nextFeedCloudCursor == null || _nextFeedCloudCursor!.isEmpty)) {
+      return;
+    }
+    _isPullingFeedCloud = true;
+    if (mounted) {
+      state = state.copyWith(isFetchingCloudFeed: true);
+    }
+    try {
+      final cursorArg = resetCursor ? null : _nextFeedCloudCursor;
+      final res = await ReaderQCoreBridge.instance.invokeStream(
+        'fetch_feed_page',
+        {if (cursorArg != null) 'cursor': cursorArg},
+      ).result as Map<String, dynamic>?;
+      final nextCur = res?['next_cursor']?.toString();
+      _nextFeedCloudCursor =
+          (nextCur != null && nextCur.isNotEmpty) ? nextCur : null;
+      if (resetCursor) {
+        _lastFeedCloudRefreshMs = DateTime.now().millisecondsSinceEpoch;
+      }
+      _ref.invalidate(libraryStatsProvider);
+      if (!mounted) return;
+      final f = _ref.read(workspaceFilterProvider);
+      if (f.location == 'feed') {
+        final targetLimit = state.items.length < _pageSize
+            ? _pageSize
+            : (state.items.length + _pageSize);
+        final raw = await ReaderQCoreBridge.instance.call('query_documents', {
+          'location': f.location,
+          'category': f.category,
+          'tag': f.tag,
+          'search': f.search,
+          'prioritize_inbox': f.prioritizeInbox,
+          'limit': targetLimit,
+          'offset': 0,
+        }) as List<dynamic>;
+        final docs = raw
+            .map((e) => DocumentMeta.fromJson(e as Map<String, dynamic>))
+            .toList();
+        if (mounted && _ref.read(workspaceFilterProvider).location == 'feed') {
+          state = state.copyWith(
+            items: docs,
+            isLoading: false,
+            isLoadingMore: false,
+            isFetchingCloudFeed: false,
+            hasMore: docs.length >= targetLimit ||
+                (_nextFeedCloudCursor != null &&
+                    _nextFeedCloudCursor!.isNotEmpty),
+          );
+        }
+      }
+    } catch (_) {
+      if (mounted) {
+        state = state.copyWith(
+          isFetchingCloudFeed: false,
+          isLoadingMore: false,
+        );
+      }
+    } finally {
+      _isPullingFeedCloud = false;
+    }
+  }
+
   Future<void> loadMore() async {
-    if (state.isLoading || state.isLoadingMore || !state.hasMore) return;
+    if (state.isLoading ||
+        state.isLoadingMore ||
+        state.isFetchingCloudFeed ||
+        !state.hasMore) {
+      return;
+    }
     final gen = _queryGeneration;
     final f = _ref.read(workspaceFilterProvider);
     state = state.copyWith(isLoadingMore: true);
@@ -601,11 +694,21 @@ class DocumentListNotifier extends StateNotifier<DocumentListState> {
           .toList();
       final existingIds = state.items.map((d) => d.id).toSet();
       final deduped = more.where((d) => !existingIds.contains(d.id)).toList();
+      final merged = [...state.items, ...deduped];
+      final canPullMoreCloudFeed = f.location == 'feed' &&
+          f.search.trim().isEmpty &&
+          f.tag == null &&
+          more.length < _pageSize &&
+          _nextFeedCloudCursor != null &&
+          _nextFeedCloudCursor!.isNotEmpty;
       state = state.copyWith(
-        items: [...state.items, ...deduped],
-        isLoadingMore: false,
-        hasMore: more.length >= _pageSize,
+        items: merged,
+        isLoadingMore: canPullMoreCloudFeed,
+        hasMore: more.length >= _pageSize || canPullMoreCloudFeed,
       );
+      if (canPullMoreCloudFeed) {
+        await _pullCloudFeedPage(resetCursor: false);
+      }
     } catch (e) {
       if (gen != _queryGeneration) return;
       state = state.copyWith(isLoadingMore: false, error: e.toString());
@@ -913,10 +1016,15 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
     final updatedHls = listRaw
         .map((e) => HighlightItem.fromJson(e as Map<String, dynamic>))
         .toList();
+    final nowIso = DateTime.now().toUtc().toIso8601String();
     state = state.copyWith(
       doc: d.copyWith(
         highlights: updatedHls,
-        meta: d.meta.copyWith(highlightsCount: updatedHls.length),
+        meta: d.meta.copyWith(
+          highlightsCount: updatedHls.length,
+          lastHighlightedAt: nowIso,
+          lastActivityAt: nowIso,
+        ),
       ),
     );
     _ref.read(libraryRefreshTickProvider.notifier).state++;
@@ -942,8 +1050,19 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
     final updatedHls = listRaw
         .map((e) => HighlightItem.fromJson(e as Map<String, dynamic>))
         .toList();
-    state = state.copyWith(doc: d.copyWith(highlights: updatedHls));
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    state = state.copyWith(
+      doc: d.copyWith(
+        highlights: updatedHls,
+        meta: d.meta.copyWith(
+          lastHighlightedAt: nowIso,
+          lastActivityAt: nowIso,
+        ),
+      ),
+    );
+    _ref.read(libraryRefreshTickProvider.notifier).state++;
     unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
+    unawaited(IosWidgetBridgeService.instance.refreshNow());
   }
 
   Future<void> deleteHighlight(String highlightId) async {

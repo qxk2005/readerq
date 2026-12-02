@@ -635,10 +635,26 @@ class _AdaptiveWorkspaceShellState
 
   void _selectMainWorkspaceTab(String tab) {
     _dismissAnyModalRoutes();
-    final prevTab = ref.read(workspaceFilterProvider).navTab;
-    ref
-        .read(workspaceFilterProvider.notifier)
-        .update((s) => s.copyWith(navTab: tab));
+    final curFilter = ref.read(workspaceFilterProvider);
+    final prevTab = curFilter.navTab;
+    if (tab == 'feed') {
+      ref.read(workspaceFilterProvider.notifier).update(
+            (s) => s.copyWith(navTab: 'library', location: 'feed'),
+          );
+      ref.read(rightInspectorTabProvider.notifier).state = null;
+      if (prevTab != 'library') {
+        ref.read(activeDocumentProvider.notifier).selectDocument(null);
+      }
+      return;
+    }
+    ref.read(workspaceFilterProvider.notifier).update(
+          (s) => s.copyWith(
+            navTab: tab,
+            location: (tab == 'library' && s.location == 'feed')
+                ? 'all'
+                : s.location,
+          ),
+        );
     ref.read(rightInspectorTabProvider.notifier).state = null;
     if (tab == 'home' ||
         tab == 'zen' ||
@@ -1970,14 +1986,28 @@ class _SideNavigationRail extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final glassScope = MasterpieceGlassScope.of(context);
+    final activeLoc =
+        ref.watch(workspaceFilterProvider.select((f) => f.location));
     final items = const [
       ('home', '首页', LucideIcons.compass),
       ('library', '文库', LucideIcons.inbox),
+      ('feed', '订阅', LucideIcons.rss),
       ('zen', '禅读', LucideIcons.sparkles),
       ('review', '回顾', LucideIcons.flame),
       ('highlights', '笔记', LucideIcons.bookOpenCheck),
       ('settings', '设置', LucideIcons.settings),
     ];
+
+    bool isItemSelected(String id) {
+      if (id == 'feed') {
+        return currentTab == 'feed' ||
+            (currentTab == 'library' && activeLoc == 'feed');
+      }
+      if (id == 'library') {
+        return currentTab == 'library' && activeLoc != 'feed';
+      }
+      return currentTab == id;
+    }
 
     final railBody = Container(
       width: 68,
@@ -2030,49 +2060,54 @@ class _SideNavigationRail extends ConsumerWidget {
               padding: const EdgeInsets.symmetric(horizontal: 8),
               children: [
                 for (final (id, label, icon) in items)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 3),
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(10),
-                      onTap: () => onSelectTab(id),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(vertical: 8),
-                        decoration: BoxDecoration(
-                          color: currentTab == id
-                              ? (glassScope.enabled
-                                  ? palette
-                                      .glassSelectedFill(glassScope.glassOpacity)
-                                  : palette.accentSoft)
-                              : Colors.transparent,
+                  Builder(
+                    builder: (context) {
+                      final selected = isItemSelected(id);
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 3),
+                        child: InkWell(
                           borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              icon,
-                              size: 19,
-                              color: currentTab == id
-                                  ? palette.accent
-                                  : palette.textSecondary,
+                          onTap: () => onSelectTab(id),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            decoration: BoxDecoration(
+                              color: selected
+                                  ? (glassScope.enabled
+                                      ? palette.glassSelectedFill(
+                                          glassScope.glassOpacity)
+                                      : palette.accentSoft)
+                                  : Colors.transparent,
+                              borderRadius: BorderRadius.circular(10),
                             ),
-                            const SizedBox(height: 3),
-                            Text(
-                              label,
-                              style: TextStyle(
-                                fontSize: 10.5,
-                                fontWeight: currentTab == id
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                                color: currentTab == id
-                                    ? palette.accent
-                                    : palette.textMuted,
-                              ),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  icon,
+                                  size: 19,
+                                  color: selected
+                                      ? palette.accent
+                                      : palette.textSecondary,
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  label,
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: selected
+                                        ? FontWeight.w700
+                                        : FontWeight.w500,
+                                    color: selected
+                                        ? palette.accent
+                                        : palette.textMuted,
+                                  ),
+                                ),
+                              ],
                             ),
-                          ],
+                          ),
                         ),
-                      ),
-                    ),
+                      );
+                    },
                   ),
               ],
             ),
@@ -2392,6 +2427,17 @@ class _CommandPaletteDialogState extends ConsumerState<_CommandPaletteDialog> {
         () {
           Navigator.pop(context);
           widget.onAddUrl();
+        }
+      ),
+      (
+        '浏览 RSS 订阅源最新动态',
+        'RSS',
+        LucideIcons.rss,
+        () {
+          Navigator.pop(context);
+          ref.read(workspaceFilterProvider.notifier).update(
+                (s) => s.copyWith(navTab: 'library', location: 'feed'),
+              );
         }
       ),
       (

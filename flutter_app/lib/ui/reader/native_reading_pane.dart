@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -498,7 +499,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     final clean = rawSelectedText.trim();
     if (clean.isEmpty) return;
 
-    final resolved = _resolveSelectionAcrossBlocks(doc, clean);
+    final liveDoc = ref.read(activeDocumentProvider).doc ?? doc;
+    final resolved = _resolveSelectionAcrossBlocks(liveDoc, clean);
     String finalQuote = clean;
 
     if (resolved.interleavedImages.isNotEmpty &&
@@ -518,7 +520,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         );
       }
       finalQuote = await _assembleMixedTextAndImageMarkdown(
-        doc: doc,
+        doc: liveDoc,
         firstBlockIdx: resolved.firstBlockIdx!,
         lastBlockIdx: resolved.lastBlockIdx!,
         startOffset: resolved.start!,
@@ -527,9 +529,10 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     }
 
     if (!mounted) return;
+    final currentDoc = ref.read(activeDocumentProvider).doc ?? liveDoc;
     if (openAnnotationDialog) {
       await _showCreateHighlightDialog(
-        doc: doc,
+        doc: currentDoc,
         quoteText: finalQuote,
         startOffset: resolved.start,
         endOffset: resolved.end,
@@ -537,7 +540,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       );
     } else {
       await _saveQuickHighlight(
-        doc: doc,
+        doc: currentDoc,
         text: finalQuote,
         color: color,
         startOffset: resolved.start,
@@ -557,13 +560,14 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   }) async {
     final clean = text.trim();
     if (clean.isEmpty) return;
+    final liveDoc = ref.read(activeDocumentProvider).doc ?? doc;
     final resolved = (startOffset != null && endOffset != null)
         ? (
             start: startOffset,
             end: math.max(endOffset, startOffset + 1),
           )
         : () {
-            final r = _resolveSelectionAcrossBlocks(doc, clean);
+            final r = _resolveSelectionAcrossBlocks(liveDoc, clean);
             return (start: r.start, end: r.end);
           }();
 
@@ -576,6 +580,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             locationEnd: resolved.end,
             tags: tags,
           );
+      if (mounted) {
+        setState(() {});
+      }
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -853,8 +860,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     HapticFeedback.lightImpact();
     setState(() => _uploadingImageSrcs.add(imageBlock.src));
 
+    final liveDoc = ref.read(activeDocumentProvider).doc ?? doc;
     final up = await _uploadSingleImageToOssIfConfigured(
-      doc: doc,
+      doc: liveDoc,
       imageUrl: imageBlock.src,
     );
 
@@ -871,11 +879,12 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             ? '⚠️ OSS 图床转存未成功（${up.errorMessage}），已使用原图地址生成摘录'
             : '尚未配置阿里云 OSS 图床，已使用原图地址生成摘录');
 
+    final latestDoc = ref.read(activeDocumentProvider).doc ?? liveDoc;
     await _showCreateHighlightDialog(
-      doc: doc,
+      doc: latestDoc,
       quoteText: mdText,
       startOffset: imageBlock.charStart,
-      endOffset: imageBlock.charStart,
+      endOffset: imageBlock.charStart + 1,
       initialColor: 'blue',
       initialNote: altClean,
       subtitleHint: hint,
@@ -1330,7 +1339,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                               : LucideIcons.bookOpen,
                           isSelected: _viewMode == 'reader',
                           palette: palette,
-                          onTap: () => setState(() => _viewMode = 'reader'),
+                          onTap: () => _setViewMode('reader'),
                         ),
                         _ModeSegmentChip(
                           label: 'AI 深度博客',
@@ -1338,14 +1347,14 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                           isSelected: _viewMode == 'blog',
                           badgeDot: doc.meta.hasBlog,
                           palette: palette,
-                          onTap: () => setState(() => _viewMode = 'blog'),
+                          onTap: () => _setViewMode('blog'),
                         ),
                         _ModeSegmentChip(
                           label: '原网页视图',
                           icon: LucideIcons.globe,
                           isSelected: _viewMode == 'web',
                           palette: palette,
-                          onTap: () => setState(() => _viewMode = 'web'),
+                          onTap: () => _setViewMode('web'),
                         ),
                       ],
                     ),
@@ -1933,6 +1942,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                           child: IgnorePointer(
                             ignoring: _isPickerMode,
                             child: _AstBlockRenderer(
+                              key: ValueKey(
+                                'ast_${doc.meta.id}_${blockIdx}_${anchorMap.signatureForBlock(blockIdx, block, doc.highlights, _uploadingImageSrcs)}',
+                              ),
                               block: block,
                               blockIndex: blockIdx,
                               anchorMap: anchorMap,
@@ -2351,12 +2363,18 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(24, 0, 24, 14),
                     child: _AstBlockRenderer(
+                      key: ValueKey(
+                        'blog_ast_${doc.meta.id}_${idx}_${DocumentHighlightAnchorMap.standaloneBlockSignature(block, doc.highlights, _uploadingImageSrcs)}',
+                      ),
                       block: block,
-                      highlights: const [],
+                      highlights: doc.highlights,
+                      uploadingImageSrcs: _uploadingImageSrcs,
                       sourceUrl: doc.meta.sourceUrl ?? doc.meta.url,
                       palette: palette,
                       settings: settings,
-                      onTapExistingHighlight: (_) {},
+                      onTapExistingHighlight: (_) {
+                        _openOrToggleInspector(context, tab: 'notebook');
+                      },
                       onZoomImage: (imgBlock, headers) {
                         _showImageZoomDialog(
                           doc: doc,
@@ -2431,6 +2449,44 @@ class DocumentHighlightAnchorMap {
         .toList();
   }
 
+  static String fnv1a32Hex(String s) {
+    var h = 0x811c9dc5;
+    for (final b in utf8.encode(s.trim())) {
+      h ^= b;
+      h = (h * 0x01000193) & 0xFFFFFFFF;
+    }
+    return h.toRadixString(16).padLeft(8, '0');
+  }
+
+  static bool _highlightMatchesImageBlock(
+    ArticleBlockModel block,
+    HighlightItem hl,
+  ) {
+    final src = block.src.trim();
+    if (src.isNotEmpty) {
+      if (hl.text.contains(src)) return true;
+      final fpTag = '-src${fnv1a32Hex(src)}-';
+      if (hl.text.contains(fpTag)) return true;
+    }
+    final alt = block.alt.trim();
+    if (alt.isNotEmpty && hl.text.contains('![$alt](')) {
+      return true;
+    }
+    return false;
+  }
+
+  static HighlightItem? matchStandaloneImageBlock(
+    ArticleBlockModel block,
+    List<HighlightItem> rawHighlights,
+  ) {
+    for (final hl in rawHighlights) {
+      if (_highlightMatchesImageBlock(block, hl)) {
+        return hl;
+      }
+    }
+    return null;
+  }
+
   HighlightItem? highlightForImageBlock(
     int? blockIndex,
     ArticleBlockModel block,
@@ -2440,12 +2496,50 @@ class DocumentHighlightAnchorMap {
       final byIdx = imageBlockHighlights[blockIndex];
       if (byIdx != null) return byIdx;
     }
-    for (final hl in rawHighlights) {
-      if (block.src.isNotEmpty && hl.text.contains(block.src)) {
-        return hl;
-      }
+    return matchStandaloneImageBlock(block, rawHighlights);
+  }
+
+  String signatureForBlock(
+    int blockIndex,
+    ArticleBlockModel block,
+    List<HighlightItem> rawHighlights,
+    Set<String> uploadingSrcs,
+  ) {
+    if (block.kind == 'image') {
+      final imgHl = highlightForImageBlock(blockIndex, block, rawHighlights);
+      final up = uploadingSrcs.contains(block.src) ? '1' : '0';
+      if (imgHl == null) return 'img:$up';
+      return 'img:$up:${imgHl.id}:${imgHl.color}:${imgHl.note.length}:${imgHl.tags.join(",")}';
     }
-    return null;
+    final overlaps = rangesOverlappingBlock(block);
+    if (overlaps.isEmpty) return 'txt:0';
+    final buf = StringBuffer('txt:');
+    for (final o in overlaps) {
+      buf
+        ..write(o.hl.id)
+        ..write(':')
+        ..write(o.hl.color)
+        ..write(':')
+        ..write(o.start)
+        ..write('-')
+        ..write(o.end)
+        ..write('|');
+    }
+    return buf.toString();
+  }
+
+  static String standaloneBlockSignature(
+    ArticleBlockModel block,
+    List<HighlightItem> rawHighlights,
+    Set<String> uploadingSrcs,
+  ) {
+    if (block.kind == 'image') {
+      final imgHl = matchStandaloneImageBlock(block, rawHighlights);
+      final up = uploadingSrcs.contains(block.src) ? '1' : '0';
+      if (imgHl == null) return 'img:$up';
+      return 'img:$up:${imgHl.id}:${imgHl.color}:${imgHl.note.length}:${imgHl.tags.join(",")}';
+    }
+    return 'txt:0';
   }
 
   static DocumentHighlightAnchorMap resolve(DocumentFull doc) {
@@ -2648,11 +2742,14 @@ class DocumentHighlightAnchorMap {
         int? matchedIdx;
         int? bestDist;
 
-        // Pass 1: Direct URL match
+        // Pass 1: Direct URL or deterministic OSS source-hash (`-src<fnv1a32>-`) match
         for (var bIdx = 0; bIdx < doc.blocks.length; bIdx++) {
           final b = doc.blocks[bIdx];
           if (b.kind != 'image' || b.src.isEmpty) continue;
-          if (mdImages.any((m) => m.url == b.src) || hl.text.contains(b.src)) {
+          final fpToken = '-src${fnv1a32Hex(b.src)}-';
+          if (mdImages.any((m) => m.url == b.src || m.url.contains(fpToken)) ||
+              hl.text.contains(b.src) ||
+              hl.text.contains(fpToken)) {
             final dist =
                 hintStart != null ? (b.charStart - hintStart).abs() : bIdx;
             if (bestDist == null || dist < bestDist) {
@@ -2724,6 +2821,7 @@ class _AstBlockRenderer extends StatelessWidget {
   final void Function(double seconds)? onSeekVideoTimestamp;
 
   const _AstBlockRenderer({
+    super.key,
     required this.block,
     this.blockIndex,
     this.anchorMap,
@@ -3155,9 +3253,10 @@ class _AstBlockRenderer extends StatelessWidget {
         final headers = buildRefererHeaders(block.src, sourceUrl);
         final matchedImageHl = anchorMap != null
             ? anchorMap!.highlightForImageBlock(blockIndex, block, highlights)
-            : highlights
-                .where((hl) => block.src.isNotEmpty && hl.text.contains(block.src))
-                .firstOrNull;
+            : DocumentHighlightAnchorMap.matchStandaloneImageBlock(
+                block,
+                highlights,
+              );
         return _AstImageCard(
           block: block,
           headers: headers,

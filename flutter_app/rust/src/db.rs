@@ -111,6 +111,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
             parent_id TEXT,
             reading_progress REAL NOT NULL DEFAULT 0.0,
             last_activity_at TEXT NOT NULL DEFAULT '',
+            last_highlighted_at TEXT NOT NULL DEFAULT '',
             highlights_count INTEGER NOT NULL DEFAULT 0,
             has_body INTEGER NOT NULL DEFAULT 0,
             has_blog INTEGER NOT NULL DEFAULT 0,
@@ -281,7 +282,55 @@ fn init_schema(conn: &Connection) -> Result<()> {
         );
         ",
     )?;
+
+    // Seamless idempotent migration for existing databases (never clears user data!)
+    let has_last_hl_col: bool = {
+        let mut s = conn.prepare("PRAGMA table_info(documents_meta)")?;
+        let cols: Vec<String> = s
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        cols.iter().any(|c| c == "last_highlighted_at")
+    };
+    if !has_last_hl_col {
+        conn.execute_batch(
+            "ALTER TABLE documents_meta ADD COLUMN last_highlighted_at TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    conn.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_docs_last_hl
+            ON documents_meta(last_highlighted_at DESC, last_activity_at DESC)
+            WHERE highlights_count > 0;
+        UPDATE documents_meta
+        SET last_highlighted_at = COALESCE(
+            (SELECT MAX(created_at) FROM highlights h WHERE h.document_id = documents_meta.id),
+            ''
+        )
+        WHERE highlights_count > 0 AND last_highlighted_at = '';
+        ",
+    )?;
+
     Ok(())
+}
+
+/// Normalizes any ISO-8601 / RFC3339 timestamp to fixed UTC `YYYY-MM-DDTHH:MM:SS.sssZ`
+/// so SQLite lexicographical `ORDER BY ... DESC` and `MAX(...)` never mis-order `+00:00` vs `Z`.
+pub fn normalize_iso_utc(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return dt
+            .with_timezone(&Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    }
+    trimmed.to_string()
+}
+
+pub fn now_iso_utc() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 /// Parse all 3 historical tag formats (`{"tag": 1}`, `["tag"]`, `{"tag": {"name": "tag"}}`) cleanly.
@@ -456,12 +505,18 @@ pub fn upsert_documents_batch(
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("new");
-            let activity = doc
+            let raw_activity = doc
                 .saved_at
                 .as_deref()
                 .or(doc.updated_at.as_deref())
                 .or(doc.created_at.as_deref())
                 .unwrap_or(&now);
+            let normalized_act = normalize_iso_utc(raw_activity);
+            let activity = if normalized_act.is_empty() {
+                now_iso_utc()
+            } else {
+                normalized_act
+            };
 
             let has_body = doc
                 .html_content
@@ -722,6 +777,14 @@ pub fn upsert_highlights_batch(
 
             let tags_csv = merged_tags.join("\t");
             let tags_space = merged_tags.join(" ");
+            let normalized_created = {
+                let n = normalize_iso_utc(&hl.created_at);
+                if n.is_empty() {
+                    now_iso_utc()
+                } else {
+                    n
+                }
+            };
 
             del_fts_by_rowid.execute(params![target_id])?;
             upsert_stmt.execute(params![
@@ -737,7 +800,7 @@ pub fn upsert_highlights_batch(
                 },
                 merged_loc_start,
                 merged_loc_end,
-                hl.created_at,
+                normalized_created,
                 now,
                 merged_rw_id,
                 tags_csv,
@@ -756,7 +819,7 @@ pub fn upsert_highlights_batch(
                 let key = t.trim().to_lowercase();
                 if !key.is_empty() {
                     ins_tag.execute(params![key, t.trim()])?;
-                    ins_hl_tag.execute(params![target_id, key, hl.created_at])?;
+                    ins_hl_tag.execute(params![target_id, key, normalized_created])?;
                 }
             }
 
@@ -764,11 +827,15 @@ pub fn upsert_highlights_batch(
             upserted += 1;
         }
 
-        // Maintain precomputed highlights_count & last_activity_at on affected documents!
+        // Maintain precomputed highlights_count, last_highlighted_at & last_activity_at on affected documents!
         let mut sync_doc_stats = tx.prepare_cached(
             "
             UPDATE documents_meta
             SET highlights_count = (SELECT COUNT(*) FROM highlights WHERE document_id = ?1),
+                last_highlighted_at = MAX(
+                    documents_meta.last_highlighted_at,
+                    COALESCE((SELECT MAX(created_at) FROM highlights WHERE document_id = ?1), '')
+                ),
                 last_activity_at = MAX(
                     documents_meta.last_activity_at,
                     COALESCE((SELECT MAX(created_at) FROM highlights WHERE document_id = ?1), '')
@@ -795,7 +862,7 @@ pub fn query_documents(conn: &Connection, q: &DocumentQuery) -> Result<Vec<Docum
                 d.site_name, d.word_count, d.reading_time, d.created_at, d.updated_at,
                 d.published_date, d.summary, d.notes, d.image_url, d.parent_id,
                 d.reading_progress, d.last_activity_at, d.highlights_count,
-                d.has_body, d.has_blog, d.has_subtitles, d.tags_csv
+                d.has_body, d.has_blog, d.has_subtitles, d.tags_csv, d.last_highlighted_at
          FROM documents_meta d ",
     );
 
@@ -829,16 +896,22 @@ pub fn query_documents(conn: &Connection, q: &DocumentQuery) -> Result<Vec<Docum
         }
     }
 
-    if let Some(ref loc) = q
+    let explicit_loc = q
         .location
-        .as_ref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && *s != "all" && *s != "home")
-    {
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all" && *s != "home");
+
+    if let Some(loc) = explicit_loc {
         bind_values.push(rusqlite::types::Value::Text(loc.to_string()));
         where_clauses.push(format!("d.location = ?{}", bind_values.len()));
     } else {
+        // Pure Curated Stream (`all` / `home`): excludes trash, archive, and unhighlighted RSS noise,
+        // while automatically surfacing ANY RSS article that the user has highlighted/annotated!
         where_clauses.push("d.location NOT IN ('trash', 'archive')".to_string());
+        if q.search.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            where_clauses.push("(d.location != 'feed' OR d.highlights_count > 0)".to_string());
+        }
     }
 
     if let Some(ref cat) = q
@@ -858,12 +931,37 @@ pub fn query_documents(conn: &Connection, q: &DocumentQuery) -> Result<Vec<Docum
     sql.push_str("WHERE ");
     sql.push_str(&where_clauses.join(" AND "));
 
-    if q.prioritize_inbox == Some(true) {
-        sql.push_str(
-            " ORDER BY (CASE WHEN d.location = 'new' THEN 0 ELSE 1 END) ASC, d.last_activity_at DESC",
-        );
-    } else {
-        sql.push_str(" ORDER BY d.last_activity_at DESC");
+    match explicit_loc {
+        Some("archive") | Some("trash") => {
+            sql.push_str(" ORDER BY d.last_activity_at DESC");
+        }
+        Some("feed") => {
+            sql.push_str(
+                " ORDER BY
+                    (CASE WHEN d.highlights_count > 0 AND d.last_highlighted_at != '' THEN 0 ELSE 1 END) ASC,
+                    (CASE WHEN d.highlights_count > 0 AND d.last_highlighted_at != '' THEN d.last_highlighted_at ELSE '' END) DESC,
+                    COALESCE(NULLIF(d.published_date, ''), NULLIF(d.created_at, ''), d.last_activity_at) DESC,
+                    d.last_activity_at DESC",
+            );
+        }
+        _ => {
+            if q.prioritize_inbox == Some(true) {
+                sql.push_str(
+                    " ORDER BY
+                        (CASE WHEN d.highlights_count > 0 AND d.last_highlighted_at != '' THEN 0 ELSE 1 END) ASC,
+                        (CASE WHEN d.highlights_count > 0 AND d.last_highlighted_at != '' THEN d.last_highlighted_at ELSE '' END) DESC,
+                        (CASE WHEN d.location = 'new' THEN 0 ELSE 1 END) ASC,
+                        d.last_activity_at DESC",
+                );
+            } else {
+                sql.push_str(
+                    " ORDER BY
+                        (CASE WHEN d.highlights_count > 0 AND d.last_highlighted_at != '' THEN 0 ELSE 1 END) ASC,
+                        (CASE WHEN d.highlights_count > 0 AND d.last_highlighted_at != '' THEN d.last_highlighted_at ELSE '' END) DESC,
+                        d.last_activity_at DESC",
+                );
+            }
+        }
     }
 
     bind_values.push(rusqlite::types::Value::Integer(limit));
@@ -888,6 +986,7 @@ pub fn row_to_doc_meta(row: &rusqlite::Row) -> rusqlite::Result<DocumentMeta> {
     } else {
         tags_csv.split('\t').map(|s| s.to_string()).collect()
     };
+    let last_highlighted_at: String = row.get(25).unwrap_or_default();
     Ok(DocumentMeta {
         id: row.get(0)?,
         url: row.get(1)?,
@@ -909,6 +1008,7 @@ pub fn row_to_doc_meta(row: &rusqlite::Row) -> rusqlite::Result<DocumentMeta> {
         parent_id: row.get(17)?,
         reading_progress: row.get(18)?,
         last_activity_at: row.get(19)?,
+        last_highlighted_at,
         highlights_count: row.get(20)?,
         has_body: row.get::<_, i64>(21)? != 0,
         has_blog: row.get::<_, i64>(22)? != 0,
@@ -925,7 +1025,7 @@ pub fn get_document_full(conn: &Connection, doc_id: &str) -> Result<Option<Docum
                     site_name, word_count, reading_time, created_at, updated_at,
                     published_date, summary, notes, image_url, parent_id,
                     reading_progress, last_activity_at, highlights_count,
-                    has_body, has_blog, has_subtitles, tags_csv
+                    has_body, has_blog, has_subtitles, tags_csv, last_highlighted_at
              FROM documents_meta WHERE id = ?1",
             params![doc_id],
             row_to_doc_meta,
@@ -1409,7 +1509,7 @@ pub fn update_reading_progress(conn: &Connection, doc_id: &str, progress: f64) -
         return Ok(false);
     }
 
-    let now = Utc::now().to_rfc3339();
+    let now = now_iso_utc();
     conn.execute(
         "UPDATE documents_meta SET reading_progress = MAX(reading_progress, ?2), last_activity_at = ?3 WHERE id = ?1",
         params![doc_id, clamped, now],
@@ -1453,7 +1553,7 @@ pub fn update_document_metadata(
                     site_name, word_count, reading_time, created_at, updated_at,
                     published_date, summary, notes, image_url, parent_id,
                     reading_progress, last_activity_at, highlights_count,
-                    has_body, has_blog, has_subtitles, tags_csv
+                    has_body, has_blog, has_subtitles, tags_csv, last_highlighted_at
              FROM documents_meta WHERE id = ?1",
             params![id],
             row_to_doc_meta,
@@ -1610,7 +1710,7 @@ pub fn update_document_metadata(
                 site_name, word_count, reading_time, created_at, updated_at,
                 published_date, summary, notes, image_url, parent_id,
                 reading_progress, last_activity_at, highlights_count,
-                has_body, has_blog, has_subtitles, tags_csv
+                has_body, has_blog, has_subtitles, tags_csv, last_highlighted_at
          FROM documents_meta WHERE id = ?1",
         params![id],
         row_to_doc_meta,
@@ -1620,7 +1720,7 @@ pub fn update_document_metadata(
 
 pub fn move_documents(conn: &mut Connection, ids: &[String], location: &str) -> Result<usize> {
     let tx = conn.transaction()?;
-    let now = Utc::now().to_rfc3339();
+    let now = now_iso_utc();
     for id in ids {
         tx.execute(
             "UPDATE documents_meta SET location = ?2, updated_at = ?3, last_activity_at = ?3 WHERE id = ?1",
@@ -2159,7 +2259,7 @@ pub fn get_widget_briefing(conn: &Connection) -> Result<serde_json::Value> {
             "SELECT COUNT(*) FROM documents_meta
              WHERE parent_id IS NULL AND title != ''
                AND location NOT IN ('trash', 'archive')
-               AND reading_progress >= 0.02 AND reading_progress < 0.96",
+               AND (highlights_count > 0 OR (reading_progress >= 0.02 AND reading_progress < 0.96))",
             [],
             |r| r.get(0),
         )
@@ -2169,7 +2269,7 @@ pub fn get_widget_briefing(conn: &Connection) -> Result<serde_json::Value> {
         .query_row(
             "SELECT COUNT(*) FROM documents_meta
              WHERE parent_id IS NULL AND title != ''
-               AND location IN ('new', 'later', 'feed')",
+               AND location IN ('new', 'later', 'shortlist')",
             [],
             |r| r.get(0),
         )
@@ -2179,15 +2279,18 @@ pub fn get_widget_briefing(conn: &Connection) -> Result<serde_json::Value> {
                               site_name, word_count, reading_time, created_at, updated_at,
                               published_date, summary, notes, image_url, parent_id,
                               reading_progress, last_activity_at, highlights_count,
-                              has_body, has_blog, has_subtitles, tags_csv
+                              has_body, has_blog, has_subtitles, tags_csv, last_highlighted_at
                        FROM documents_meta";
 
     let mut reading_stmt = conn.prepare(&format!(
         "{select_cols}
          WHERE parent_id IS NULL AND title != ''
            AND location NOT IN ('trash', 'archive')
-           AND reading_progress >= 0.02 AND reading_progress < 0.96
-         ORDER BY last_activity_at DESC
+           AND (highlights_count > 0 OR (reading_progress >= 0.02 AND reading_progress < 0.96))
+         ORDER BY
+           (CASE WHEN highlights_count > 0 AND last_highlighted_at != '' THEN 0 ELSE 1 END) ASC,
+           (CASE WHEN highlights_count > 0 AND last_highlighted_at != '' THEN last_highlighted_at ELSE '' END) DESC,
+           last_activity_at DESC
          LIMIT 6"
     ))?;
     let reading_docs: Vec<DocumentMeta> = reading_stmt

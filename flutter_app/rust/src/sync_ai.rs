@@ -911,6 +911,224 @@ where
     Ok((docs_synced, hl_synced))
 }
 
+/// Lightweight on-demand single-page RSS Feed stream puller (100 items per page, `withHtmlContent=false` by default).
+/// Enables instant browsing & infinite pagination of 20,000+ cloud RSS articles even when full offline download is OFF!
+pub async fn fetch_feed_stream_page(
+    db_path: &Path,
+    page_cursor: Option<&str>,
+    cancel: Arc<AtomicBool>,
+) -> Result<Value> {
+    let settings = {
+        let conn = open_db(db_path)?;
+        get_settings(&conn)?
+    };
+    let Some(token) = settings
+        .readwise_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    else {
+        return Ok(json!({
+            "synced": 0,
+            "next_cursor": Value::Null,
+            "total": 0
+        }));
+    };
+
+    let client = build_http_client()?;
+    let with_html = settings.offline_feed;
+    let mut url = url::Url::parse("https://readwise.io/api/v3/list/")?;
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("location", "feed");
+        qp.append_pair("withHtmlContent", if with_html { "true" } else { "false" });
+        if let Some(cur) = page_cursor.map(str::trim).filter(|c| !c.is_empty()) {
+            qp.append_pair("pageCursor", cur);
+        }
+    }
+
+    let data = readwise_get_json(&client, token, url.as_str(), &cancel).await?;
+    let reported_total = data.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
+    let next_cursor = data
+        .get("nextPageCursor")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let results = data
+        .get("results")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let now_str = crate::db::now_iso_utc();
+    let mut doc_batch: Vec<DocumentInput> = Vec::with_capacity(results.len());
+    let mut hl_batch: Vec<HighlightInput> = Vec::new();
+
+    for item in &results {
+        let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let cat = item
+            .get("category")
+            .and_then(|v| v.as_str())
+            .unwrap_or("article");
+        let parent_id = item
+            .get("parent_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        if cat == "note" {
+            continue;
+        }
+        if cat == "highlight" {
+            if let Some(pid) = parent_id {
+                let txt = item
+                    .get("content")
+                    .or_else(|| item.get("summary"))
+                    .or_else(|| item.get("title"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let tags = item
+                    .get("tags")
+                    .map(crate::db::extract_tags_from_value)
+                    .unwrap_or_default();
+                hl_batch.push(HighlightInput {
+                    id: id.to_string(),
+                    document_id: pid,
+                    text: txt,
+                    note: item
+                        .get("notes")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    color: "yellow".to_string(),
+                    location_start: None,
+                    location_end: None,
+                    created_at: item
+                        .get("created_at")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&now_str)
+                        .to_string(),
+                    readwise_highlight_id: None,
+                    tags,
+                });
+            }
+            continue;
+        }
+
+        let tags = item
+            .get("tags")
+            .map(crate::db::extract_tags_from_value)
+            .unwrap_or_default();
+        let html_body = if with_html {
+            item.get("html_content")
+                .or_else(|| item.get("content"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+        } else {
+            None
+        };
+
+        doc_batch.push(DocumentInput {
+            id: id.to_string(),
+            url: item.get("url").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            source_url: item
+                .get("source_url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            title: item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            author: item
+                .get("author")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            source: item
+                .get("source")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            category: Some(cat.to_string()),
+            location: Some("feed".to_string()),
+            site_name: item
+                .get("site_name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            word_count: item.get("word_count").and_then(|v| v.as_i64()),
+            reading_time: item
+                .get("reading_time")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            created_at: item
+                .get("created_at")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            updated_at: item
+                .get("updated_at")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            published_date: item.get("published_date").and_then(|v| {
+                v.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            }),
+            saved_at: item
+                .get("saved_at")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            summary: item
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            notes: item
+                .get("notes")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            image_url: item
+                .get("image_url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            parent_id,
+            reading_progress: item.get("reading_progress").and_then(|v| v.as_f64()),
+            html_content: html_body,
+            blog_markdown: None,
+            tags,
+        });
+    }
+
+    let mut synced = 0usize;
+    {
+        let mut conn = open_db(db_path)?;
+        if !doc_batch.is_empty() {
+            synced += upsert_documents_batch(&mut conn, &doc_batch)?;
+        }
+        if !hl_batch.is_empty() {
+            let valid_hl: Vec<HighlightInput> = hl_batch
+                .into_iter()
+                .filter(|h| {
+                    conn.query_row(
+                        "SELECT 1 FROM documents_meta WHERE id = ?1",
+                        params![h.document_id],
+                        |_| Ok(true),
+                    )
+                    .unwrap_or(false)
+                })
+                .collect();
+            let _ = upsert_highlights_batch(&mut conn, &valid_hl)?;
+        }
+    }
+
+    Ok(json!({
+        "synced": synced,
+        "next_cursor": next_cursor,
+        "total": reported_total
+    }))
+}
+
 /// Dedicated single-bucket metadata backfill + bulk `withHtmlContent=true` offline downloader!
 /// Used when toggling ON an Offline Documents switch (`inbox | later | archive | feed`) or tapping「补齐差异」.
 pub async fn sync_bucket_offline<F>(

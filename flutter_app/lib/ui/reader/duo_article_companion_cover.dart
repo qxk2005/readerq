@@ -166,11 +166,13 @@ Future<void> showDocumentMetadataEditorDialog({
   final nextNotes = notesCtrl.text.trim();
   final nextTags = tagCapsuleCtrl.finalizeTags();
 
-  titleCtrl.dispose();
-  authorCtrl.dispose();
-  summaryCtrl.dispose();
-  notesCtrl.dispose();
-  tagCapsuleCtrl.dispose();
+  Future<void>.delayed(const Duration(milliseconds: 350), () {
+    titleCtrl.dispose();
+    authorCtrl.dispose();
+    summaryCtrl.dispose();
+    notesCtrl.dispose();
+    tagCapsuleCtrl.dispose();
+  });
 
   if (saved != true || !context.mounted) return;
 
