@@ -44,15 +44,14 @@ Pod::Spec.new do |s|
       cargo build --release --manifest-path "$RUST_MANIFEST" --target "$TARGET"
       SRC_LIB="$RUST_DIR/target/${TARGET}/release/libreaderq_core.a"
       DST_LIB="$OUT_DIR/libreaderq_core.a"
-      FRAMEWORK_BIN="${TARGET_BUILD_DIR}/${EXECUTABLE_PATH}"
+      LIB_HASH="$(shasum -a 256 "$SRC_LIB" | awk '{print $1}')"
+      ANCHOR_C="$REAL_POD_DIR/Classes/readerq_ffi.c"
+      WANTED_LINE="void readerq_ffi_ios_rust_${LIB_HASH}(void) {}"
       if [ ! -f "$DST_LIB" ] || ! cmp -s "$SRC_LIB" "$DST_LIB"; then
         cp "$SRC_LIB" "$DST_LIB"
-        touch "$REAL_POD_DIR/Classes/readerq_ffi.c"
-        if [ -n "${TARGET_BUILD_DIR}" ] && [ -n "${EXECUTABLE_PATH}" ]; then
-          rm -f "$FRAMEWORK_BIN"
-        fi
-      elif [ -n "${TARGET_BUILD_DIR}" ] && [ -n "${EXECUTABLE_PATH}" ] && [ -f "$FRAMEWORK_BIN" ] && [ "$DST_LIB" -nt "$FRAMEWORK_BIN" ]; then
-        rm -f "$FRAMEWORK_BIN"
+      fi
+      if ! grep -q "$WANTED_LINE" "$ANCHOR_C" 2>/dev/null; then
+        echo "$WANTED_LINE" > "$ANCHOR_C"
       fi
     SCRIPT
   }

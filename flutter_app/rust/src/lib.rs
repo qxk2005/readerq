@@ -781,6 +781,24 @@ async fn dispatch_async(
             })
             .await
         }
+        "ensure_enabled_offline_buckets" => {
+            let is_desktop = payload
+                .get("is_desktop")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            sync_ai::ensure_enabled_offline_buckets(&db_path, is_desktop, cancel, |prog| {
+                let evt = json!({ "event": "progress", "data": prog }).to_string();
+                callback(request_id, 0, to_c_char(evt));
+            })
+            .await
+        }
+        "sync_highlights_backfill" => {
+            sync_ai::sync_highlights_backfill(&db_path, cancel, |prog| {
+                let evt = json!({ "event": "progress", "data": prog }).to_string();
+                callback(request_id, 0, to_c_char(evt));
+            })
+            .await
+        }
         "fetch_document_body" => {
             let doc_id = payload
                 .get("id")

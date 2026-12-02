@@ -143,6 +143,11 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && ReaderQCoreBridge.instance.isInitialized) {
         unawaited(_probeCloudDiffNow());
+        unawaited(
+          ref
+              .read(syncControllerProvider.notifier)
+              .ensureEnabledOfflineBucketsIfNeeded(),
+        );
       }
     });
   }
@@ -927,8 +932,24 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     final bArchive = readBucket('archive');
     final bFeed = readBucket('feed');
 
+    int? effectiveBucketCloud(
+        ({int localMeta, int downloaded, int? cloudCount, bool cloudCapped}) b) {
+      if (b.cloudCount == null) return null;
+      return b.cloudCapped ? math.max(b.cloudCount!, b.localMeta) : b.cloudCount;
+    }
+
+    final int? effectiveCloudTotalDocs = cloudTotalDocs != null
+        ? ((effectiveBucketCloud(bInbox) ?? 0) +
+            (effectiveBucketCloud(bLater) ?? 0) +
+            (effectiveBucketCloud(bArchive) ?? 0) +
+            (effectiveBucketCloud(bFeed) ?? 0))
+        : null;
+
+    final bool v2FullAligned = data['v2_full_aligned'] == true;
     final hlDiff =
         cloudHighlights != null ? (cloudHighlights - localHighlights) : null;
+    final bool hasUnalignedHlGap =
+        hlDiff != null && hlDiff > 0 && !v2FullAligned;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1034,13 +1055,17 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                               label: '文章元数据',
                               localText:
                                   '本地 ${_formatCountWithComma(localTotalDocs)}',
-                              cloudText: cloudTotalDocs != null
-                                  ? '云端 ${_formatCountWithComma(cloudTotalDocs, capped: cloudTotalCapped)}'
+                              cloudText: effectiveCloudTotalDocs != null
+                                  ? '云端 ${_formatCountWithComma(effectiveCloudTotalDocs, capped: cloudTotalCapped)}'
                                   : (_isProbingCloudDiff ? '云端校验中...' : '云端待校验'),
                               badgeText: outboxPending > 0
                                   ? '待回写 $outboxPending'
-                                  : null,
-                              badgeIsAccent: true,
+                                  : (effectiveCloudTotalDocs != null &&
+                                          localTotalDocs >=
+                                              effectiveCloudTotalDocs
+                                      ? '✓ 已对齐'
+                                      : null),
+                              badgeIsAccent: outboxPending > 0,
                             ),
                           ),
                           const SizedBox(width: 10),
@@ -1055,11 +1080,26 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                                   ? '云端 ${_formatCountWithComma(cloudHighlights)}'
                                   : (_isProbingCloudDiff ? '云端校验中...' : '云端待校验'),
                               badgeText: hlDiff != null
-                                  ? (hlDiff > 0
+                                  ? (hasUnalignedHlGap
                                       ? '差 +${_formatCountWithComma(hlDiff)}'
-                                      : '✓ 已对齐')
+                                      : (hlDiff > 0 && v2FullAligned
+                                          ? '✓ 已对齐（合并重复）'
+                                          : '✓ 已对齐'))
                                   : null,
-                              badgeIsAccent: (hlDiff ?? 0) > 0,
+                              badgeIsAccent: hasUnalignedHlGap,
+                              trailingActionLabel:
+                                  hasUnalignedHlGap && !syncState.isSyncing
+                                      ? '补齐 ›'
+                                      : null,
+                              onTrailingAction:
+                                  hasUnalignedHlGap && !syncState.isSyncing
+                                      ? () => unawaited(
+                                            ref
+                                                .read(syncControllerProvider
+                                                    .notifier)
+                                                .startHighlightsBackfill(),
+                                          )
+                                      : null,
                             ),
                           ),
                         ],
@@ -1157,9 +1197,18 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                                   .read(syncControllerProvider.notifier)
                                   .cancelSync(),
                               child: Text(
-                                syncState.total > 0
-                                    ? '停止同步 (${syncState.fetched}/${syncState.total})'
-                                    : '停止同步',
+                                switch (syncState.phase) {
+                                  'offline_bucket' || 'prefetch' =>
+                                    syncState.total > 0
+                                        ? '停止离线下载 (${syncState.fetched}/${syncState.total})'
+                                        : '停止离线下载',
+                                  'highlights' => syncState.total > 0
+                                      ? '停止同步划线 (${syncState.fetched}/${syncState.total} 批)'
+                                      : '停止同步划线',
+                                  _ => syncState.total > 0
+                                      ? '停止增量同步 (${syncState.fetched}/${syncState.total})'
+                                      : '停止同步',
+                                },
                               ),
                             )
                           else
@@ -1349,6 +1398,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     required String cloudText,
     String? badgeText,
     bool badgeIsAccent = false,
+    String? trailingActionLabel,
+    VoidCallback? onTrailingAction,
   }) {
     return Container(
       padding: const EdgeInsets.all(12),
@@ -1376,6 +1427,29 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                   ),
                 ),
               ),
+              if (trailingActionLabel != null && onTrailingAction != null)
+                InkWell(
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: onTrailingAction,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: palette.accentSoft,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      trailingActionLabel,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                        color: palette.accent,
+                      ),
+                    ),
+                  ),
+                ),
             ],
           ),
           const SizedBox(height: 6),
@@ -1543,12 +1617,18 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     required bool cloudCapped,
     required SyncProgressState syncState,
   }) {
-    final targetTotal =
-        cloudCount != null ? math.max(localMeta, cloudCount) : localMeta;
-    final shownDownloaded = enabled ? downloadedBodies : 0;
     final isActivelyDownloadingThisBucket = syncState.isSyncing &&
         syncState.activeBucket == bucketKey &&
         enabled;
+    final targetTotal = math.max(
+      cloudCount != null ? math.max(localMeta, cloudCount) : localMeta,
+      isActivelyDownloadingThisBucket ? syncState.total : 0,
+    );
+    final shownDownloaded = enabled
+        ? (isActivelyDownloadingThisBucket
+            ? math.max(downloadedBodies, syncState.fetched)
+            : downloadedBodies)
+        : 0;
 
     final double progressRatio;
     if (!enabled) {

@@ -100,9 +100,17 @@ class _AdaptiveWorkspaceShellState
     final updated = await RealtimeSyncCoordinator.instance.syncRealtimeDelta();
     if (!mounted) return;
     if (updated > 0) {
+      ref.read(syncStatusRefreshTickProvider.notifier).state++;
       ref.read(libraryRefreshTickProvider.notifier).state++;
       unawaited(
         ref.read(activeDocumentProvider.notifier).reloadActiveMetaSilently(),
+      );
+    }
+    if (mounted && !ref.read(syncControllerProvider).isSyncing) {
+      unawaited(
+        ref
+            .read(syncControllerProvider.notifier)
+            .ensureEnabledOfflineBucketsIfNeeded(),
       );
     }
   }
@@ -2270,8 +2278,10 @@ class _SyncFloatingPill extends StatelessWidget {
       'documents' => syncState.activeBucket != null
           ? '同步$bucketName$countSuffix'
           : '增量同步文章$countSuffix',
-      'highlights' => '增量同步划线$countSuffix',
-      'prefetch' => '离线缓存$bucketName$countSuffix',
+      'highlights' => syncState.total > 0
+          ? '同步划线与批注 (第 ${syncState.fetched}/${syncState.total} 批)'
+          : '同步划线与批注$countSuffix',
+      'prefetch' => '离线下载$bucketName$countSuffix',
       'offline_bucket' => '离线下载$bucketName$countSuffix',
       _ => '正在极速增量同步...',
     };

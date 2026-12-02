@@ -2455,6 +2455,7 @@ pub fn get_offline_and_sync_status(conn: &Connection) -> Result<serde_json::Valu
     let last_v3_sync = read_sync_key("last_v3_sync");
     let last_v2_sync = read_sync_key("last_v2_sync");
     let last_cloud_probe_at = read_sync_key("last_cloud_probe_at");
+    let v2_full_aligned = read_sync_key("v2_full_aligned").as_deref() == Some("1");
     let cached_cloud: Option<serde_json::Value> = read_sync_key("cached_cloud_counts")
         .and_then(|raw| serde_json::from_str(&raw).ok());
 
@@ -2544,6 +2545,7 @@ pub fn get_offline_and_sync_status(conn: &Connection) -> Result<serde_json::Valu
         "last_v3_sync": last_v3_sync,
         "last_v2_sync": last_v2_sync,
         "last_cloud_probe_at": last_cloud_probe_at,
+        "v2_full_aligned": v2_full_aligned,
         "local_total_docs": local_total_docs,
         "local_virtual_books": local_virtual_books,
         "local_highlights": local_highlights,

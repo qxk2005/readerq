@@ -48,19 +48,17 @@ Pod::Spec.new do |s|
       done
       TMP_LIB="$OUT_DIR/libreaderq_core_univ.a.tmp"
       DST_LIB="$OUT_DIR/libreaderq_core_univ.a"
-      FRAMEWORK_BIN="${TARGET_BUILD_DIR}/${EXECUTABLE_PATH}"
       lipo -create $LIBS -output "$TMP_LIB"
+      LIB_HASH="$(shasum -a 256 "$TMP_LIB" | awk '{print $1}')"
+      ANCHOR_C="$REAL_POD_DIR/Classes/readerq_ffi.c"
+      WANTED_LINE="void readerq_ffi_macos_rust_${LIB_HASH}(void) {}"
       if [ ! -f "$DST_LIB" ] || ! cmp -s "$TMP_LIB" "$DST_LIB"; then
         mv "$TMP_LIB" "$DST_LIB"
-        touch "$REAL_POD_DIR/Classes/readerq_ffi.c"
-        if [ -n "${TARGET_BUILD_DIR}" ] && [ -n "${EXECUTABLE_PATH}" ]; then
-          rm -f "$FRAMEWORK_BIN"
-        fi
       else
         rm -f "$TMP_LIB"
-        if [ -n "${TARGET_BUILD_DIR}" ] && [ -n "${EXECUTABLE_PATH}" ] && [ -f "$FRAMEWORK_BIN" ] && [ "$DST_LIB" -nt "$FRAMEWORK_BIN" ]; then
-          rm -f "$FRAMEWORK_BIN"
-        fi
+      fi
+      if ! grep -q "$WANTED_LINE" "$ANCHOR_C" 2>/dev/null; then
+        echo "$WANTED_LINE" > "$ANCHOR_C"
       fi
     SCRIPT
   }

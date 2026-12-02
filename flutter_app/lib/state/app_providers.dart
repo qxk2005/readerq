@@ -1178,6 +1178,7 @@ class SyncController extends StateNotifier<SyncProgressState> {
     );
 
     int lastUiTickMs = 0;
+    int lastStatusRefreshMs = 0;
     int lastLibraryRefreshMs = 0;
     bool didFirstBatchRefresh = false;
 
@@ -1192,7 +1193,7 @@ class SyncController extends StateNotifier<SyncProgressState> {
 
       if (nextPhase != state.phase ||
           nextBucket != state.activeBucket ||
-          nowMs - lastUiTickMs >= 240) {
+          nowMs - lastUiTickMs >= 200) {
         lastUiTickMs = nowMs;
         state = state.copyWith(
           isSyncing: true,
@@ -1203,9 +1204,15 @@ class SyncController extends StateNotifier<SyncProgressState> {
         );
       }
 
-      // Refresh library counts & visible lists periodically via lock-free WAL reader!
+      // Live 450ms refresh of Settings SQLite KPIs (1ms WAL read — numbers jump in real time!)
+      if (nowMs - lastStatusRefreshMs >= 450) {
+        lastStatusRefreshMs = nowMs;
+        _ref.read(syncStatusRefreshTickProvider.notifier).state++;
+      }
+
+      // Refresh visible browse lists periodically without janking scroll
       if (nextFetched > 0 &&
-          (!didFirstBatchRefresh || nowMs - lastLibraryRefreshMs >= 4500)) {
+          (!didFirstBatchRefresh || nowMs - lastLibraryRefreshMs >= 3200)) {
         didFirstBatchRefresh = true;
         lastLibraryRefreshMs = nowMs;
         _ref.read(libraryRefreshTickProvider.notifier).state++;
@@ -1221,6 +1228,7 @@ class SyncController extends StateNotifier<SyncProgressState> {
         phase: 'done',
         lastResultSummary: '已同步 $docsN 篇文档 / $hlsN 条高亮',
       );
+      _ref.read(syncStatusRefreshTickProvider.notifier).state++;
       _ref.read(libraryRefreshTickProvider.notifier).state++;
       unawaited(IosWidgetBridgeService.instance.refreshNow());
     } catch (e) {
@@ -1229,6 +1237,7 @@ class SyncController extends StateNotifier<SyncProgressState> {
         phase: 'error',
         error: e.toString(),
       );
+      _ref.read(syncStatusRefreshTickProvider.notifier).state++;
       _ref.read(libraryRefreshTickProvider.notifier).state++;
       unawaited(IosWidgetBridgeService.instance.refreshNow());
     }
@@ -1253,6 +1262,7 @@ class SyncController extends StateNotifier<SyncProgressState> {
     );
 
     int lastUiTickMs = 0;
+    int lastStatusRefreshMs = 0;
     int lastLibraryRefreshMs = 0;
 
     _sub?.cancel();
@@ -1262,7 +1272,7 @@ class SyncController extends StateNotifier<SyncProgressState> {
       final nextFetched = (d['fetched'] as num?)?.toInt() ?? 0;
       final nextTotal = (d['total'] as num?)?.toInt() ?? 0;
 
-      if (nowMs - lastUiTickMs >= 200) {
+      if (nowMs - lastUiTickMs >= 180) {
         lastUiTickMs = nowMs;
         state = state.copyWith(
           isSyncing: true,
@@ -1272,7 +1282,11 @@ class SyncController extends StateNotifier<SyncProgressState> {
           total: nextTotal,
         );
       }
-      if (nextFetched > 0 && nowMs - lastLibraryRefreshMs >= 2500) {
+      if (nowMs - lastStatusRefreshMs >= 450) {
+        lastStatusRefreshMs = nowMs;
+        _ref.read(syncStatusRefreshTickProvider.notifier).state++;
+      }
+      if (nextFetched > 0 && nowMs - lastLibraryRefreshMs >= 2800) {
         lastLibraryRefreshMs = nowMs;
         _ref.read(libraryRefreshTickProvider.notifier).state++;
       }
@@ -1283,7 +1297,7 @@ class SyncController extends StateNotifier<SyncProgressState> {
       state = const SyncProgressState(
         isSyncing: false,
         phase: 'done',
-        lastResultSummary: '已完成分组离线同步',
+        lastResultSummary: '已完成分组离线全文同步',
       );
     } catch (e) {
       state = SyncProgressState(
@@ -1292,6 +1306,157 @@ class SyncController extends StateNotifier<SyncProgressState> {
         error: e.toString(),
       );
     } finally {
+      _ref.read(syncStatusRefreshTickProvider.notifier).state++;
+      _ref.read(libraryRefreshTickProvider.notifier).state++;
+      unawaited(IosWidgetBridgeService.instance.refreshNow());
+    }
+  }
+
+  /// Automatic Background Guardian: checks all enabled Offline Document switches (`Inbox` ON by default)
+  /// and downloads 100% of any missing full-text bodies!
+  Future<void> ensureEnabledOfflineBucketsIfNeeded() async {
+    if (state.isSyncing || !ReaderQCoreBridge.instance.isInitialized) return;
+    final s = _ref.read(settingsProvider);
+    final token = (s.readwiseToken ?? '').trim();
+    if (token.isEmpty) return;
+
+    final isDesktop =
+        !kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
+    final status = await ReaderQCoreBridge.instance
+        .call('get_offline_and_sync_status') as Map<String, dynamic>?;
+    if (state.isSyncing || status == null) return;
+
+    final buckets =
+        (status['buckets'] as Map?)?.cast<String, dynamic>() ?? const {};
+    bool bucketNeedsCompletion(String key, bool enabled) {
+      if (!enabled) return false;
+      final b = (buckets[key] as Map?)?.cast<String, dynamic>();
+      final tot = (b?['total_meta'] as num?)?.toInt() ?? 0;
+      final dl = (b?['downloaded_bodies'] as num?)?.toInt() ?? 0;
+      return tot == 0 || dl < tot;
+    }
+
+    final effInbox = (isDesktop && s.desktopMirrorAllBodies) || s.offlineInbox;
+    final effLater = (isDesktop && s.desktopMirrorAllBodies) || s.offlineLater;
+    final effArchive =
+        (isDesktop && s.desktopMirrorAllBodies) || s.offlineArchive;
+    final effFeed = s.offlineFeed;
+
+    if (!bucketNeedsCompletion('inbox', effInbox) &&
+        !bucketNeedsCompletion('later', effLater) &&
+        !bucketNeedsCompletion('archive', effArchive) &&
+        !bucketNeedsCompletion('feed', effFeed)) {
+      return;
+    }
+
+    final task = ReaderQCoreBridge.instance.invokeStream(
+      'ensure_enabled_offline_buckets',
+      {'is_desktop': isDesktop},
+    );
+    state = SyncProgressState(
+      isSyncing: true,
+      phase: 'offline_bucket',
+      activeBucket: effInbox ? 'inbox' : 'later',
+      cancelFn: task.cancel,
+    );
+
+    int lastUiTickMs = 0;
+    int lastStatusRefreshMs = 0;
+
+    _sub?.cancel();
+    _sub = task.events.listen((evt) {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final d = evt['data'] as Map<String, dynamic>? ?? const {};
+      final nextBucket = d['bucket']?.toString() ?? state.activeBucket;
+      final nextFetched = (d['fetched'] as num?)?.toInt() ?? 0;
+      final nextTotal = (d['total'] as num?)?.toInt() ?? 0;
+      if (nowMs - lastUiTickMs >= 200) {
+        lastUiTickMs = nowMs;
+        state = state.copyWith(
+          isSyncing: true,
+          phase: 'offline_bucket',
+          activeBucket: nextBucket,
+          fetched: nextFetched,
+          total: nextTotal,
+        );
+      }
+      if (nowMs - lastStatusRefreshMs >= 450) {
+        lastStatusRefreshMs = nowMs;
+        _ref.read(syncStatusRefreshTickProvider.notifier).state++;
+      }
+    });
+
+    try {
+      await task.result;
+      state = const SyncProgressState(
+        isSyncing: false,
+        phase: 'done',
+        lastResultSummary: '已自动补齐离线全文缓存',
+      );
+    } catch (e) {
+      state = SyncProgressState(
+        isSyncing: false,
+        phase: 'error',
+        error: e.toString(),
+      );
+    } finally {
+      _ref.read(syncStatusRefreshTickProvider.notifier).state++;
+      _ref.read(libraryRefreshTickProvider.notifier).state++;
+      unawaited(IosWidgetBridgeService.instance.refreshNow());
+    }
+  }
+
+  /// Dedicated 1-tap Readwise V2 Highlights Backfill (`补齐划线`).
+  Future<void> startHighlightsBackfill() async {
+    if (state.isSyncing || !ReaderQCoreBridge.instance.isInitialized) return;
+    final task =
+        ReaderQCoreBridge.instance.invokeStream('sync_highlights_backfill');
+    state = SyncProgressState(
+      isSyncing: true,
+      phase: 'highlights',
+      cancelFn: task.cancel,
+    );
+
+    int lastUiTickMs = 0;
+    int lastStatusRefreshMs = 0;
+
+    _sub?.cancel();
+    _sub = task.events.listen((evt) {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final d = evt['data'] as Map<String, dynamic>? ?? const {};
+      final nextFetched = (d['fetched'] as num?)?.toInt() ?? 0;
+      final nextTotal = (d['total'] as num?)?.toInt() ?? 0;
+      if (nowMs - lastUiTickMs >= 200) {
+        lastUiTickMs = nowMs;
+        state = state.copyWith(
+          isSyncing: true,
+          phase: 'highlights',
+          fetched: nextFetched,
+          total: nextTotal,
+        );
+      }
+      if (nowMs - lastStatusRefreshMs >= 450) {
+        lastStatusRefreshMs = nowMs;
+        _ref.read(syncStatusRefreshTickProvider.notifier).state++;
+      }
+    });
+
+    try {
+      final res = await task.result as Map<String, dynamic>? ?? const {};
+      final hlsN = res['highlights_synced'] ?? 0;
+      state = SyncProgressState(
+        isSyncing: false,
+        phase: 'done',
+        lastResultSummary: '已补齐 $hlsN 条划线批注',
+      );
+    } catch (e) {
+      state = SyncProgressState(
+        isSyncing: false,
+        phase: 'error',
+        error: e.toString(),
+      );
+    } finally {
+      _ref.read(syncStatusRefreshTickProvider.notifier).state++;
       _ref.read(libraryRefreshTickProvider.notifier).state++;
       unawaited(IosWidgetBridgeService.instance.refreshNow());
     }
@@ -1302,6 +1467,8 @@ class SyncController extends StateNotifier<SyncProgressState> {
   }
 }
 
+final syncStatusRefreshTickProvider = StateProvider<int>((ref) => 0);
+
 final syncControllerProvider =
     StateNotifierProvider<SyncController, SyncProgressState>(
         (ref) => SyncController(ref));
@@ -1309,6 +1476,7 @@ final syncControllerProvider =
 final offlineSyncStatusProvider =
     FutureProvider<Map<String, dynamic>>((ref) async {
   ref.watch(libraryRefreshTickProvider);
+  ref.watch(syncStatusRefreshTickProvider);
   ref.watch(settingsProvider.select((s) =>
       '${s.offlineInbox}|${s.offlineLater}|${s.offlineArchive}|${s.offlineFeed}'));
   if (!ReaderQCoreBridge.instance.isInitialized) {

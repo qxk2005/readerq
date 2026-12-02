@@ -1,2 +1,1 @@
-// Anchor translation unit for CocoaPods static archive linking.
-void readerq_ffi_keep_alive_anchor(void) {}
+void readerq_ffi_macos_rust_bootstrap(void) {}
