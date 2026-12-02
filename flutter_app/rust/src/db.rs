@@ -1966,6 +1966,10 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
             .get("offline_feed")
             .map(|s| s == "true")
             .unwrap_or(false),
+        haptics_enabled: map
+            .get("haptics_enabled")
+            .map(|s| s != "false")
+            .unwrap_or(true),
     })
 }
 

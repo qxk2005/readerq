@@ -33,6 +33,7 @@ class ReaderQApp extends ConsumerWidget {
       theme: palette.toShadTheme(),
       darkTheme: palette.toShadTheme(),
       materialThemeBuilder: (context, _) => palette.toMaterialTheme(),
+      navigatorObservers: [workspaceRouteObserver],
       scrollBehavior: const AdaptivePlatformScrollBehavior(),
       localizationsDelegates: const [
         GlobalMaterialLocalizations.delegate,

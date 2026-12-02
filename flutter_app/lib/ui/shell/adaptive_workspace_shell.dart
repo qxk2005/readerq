@@ -11,6 +11,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../models/reader_models.dart';
 import '../../services/ios_duo_shell_service.dart';
 import '../../services/ios_widget_bridge_service.dart';
+import '../../services/reader_haptics.dart';
 import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
@@ -21,9 +22,24 @@ import '../library/document_list_pane.dart';
 import '../reader/duo_article_companion_cover.dart';
 import '../reader/inspector_panels.dart';
 import '../reader/native_reading_pane.dart';
+import '../reader/reading_more_grid_sheet.dart';
 import '../settings/settings_view.dart';
 import '../video/video_studio_pane.dart';
 import '../zen/zen_read_view.dart';
+
+class _WorkspaceBackSnapshot {
+  final String navTab;
+  final String? docId;
+  final String viewMode;
+  final bool leftPageCollapsed;
+
+  const _WorkspaceBackSnapshot({
+    required this.navTab,
+    required this.docId,
+    required this.viewMode,
+    required this.leftPageCollapsed,
+  });
+}
 
 int _colorToArgb32(Color c) {
   final a = (c.a * 255.0).round() & 0xff;
@@ -57,6 +73,8 @@ class _AdaptiveWorkspaceShellState
   AppLifecycleListener? _lifecycleListener;
   bool _didInitialDeltaSync = false;
   bool _didBootWidgetAndDeepLink = false;
+  final List<_WorkspaceBackSnapshot> _backHistoryStack =
+      <_WorkspaceBackSnapshot>[];
 
   bool get _isMacOS => !kIsWeb && Platform.isMacOS;
 
@@ -126,6 +144,153 @@ class _AdaptiveWorkspaceShellState
     }
   }
 
+  void _recordBackSnapshotBeforeTabSwitch({
+    required String prevTab,
+    required String nextTab,
+    required String? prevDocId,
+  }) {
+    if (prevTab == nextTab && prevDocId == null) return;
+    // Save return snapshot whenever stepping away from an open article OR jumping into Settings!
+    if (prevDocId == null && nextTab != 'settings') return;
+
+    final snap = _WorkspaceBackSnapshot(
+      navTab: prevTab,
+      docId: prevDocId,
+      viewMode: ref.read(duoReaderViewModeProvider),
+      leftPageCollapsed: ref.read(duoLeftPageCollapsedProvider),
+    );
+    if (_backHistoryStack.isNotEmpty) {
+      final top = _backHistoryStack.last;
+      if (top.navTab == snap.navTab && top.docId == snap.docId) {
+        return;
+      }
+    }
+    setState(() {
+      _backHistoryStack.add(snap);
+      if (_backHistoryStack.length > 10) {
+        _backHistoryStack.removeAt(0);
+      }
+    });
+  }
+
+  void _pruneBackSnapshotsForDoc(String docId) {
+    if (_backHistoryStack.any((e) => e.docId == docId)) {
+      setState(() {
+        _backHistoryStack.removeWhere((e) => e.docId == docId);
+      });
+    }
+  }
+
+  bool _computeCanStepBack({
+    required ActiveDocumentState activeDoc,
+    required WorkspaceFilter filter,
+    required String? rightTab,
+    required String duoViewMode,
+    required bool duoPickerMode,
+    required bool isVideoFullscreen,
+    required bool isMoreSheetOpen,
+    required int modalDepth,
+    required String rssCompactMode,
+    required bool isSplitDualScreen,
+  }) {
+    if (modalDepth > 0 || isMoreSheetOpen) return true;
+    if (activeDoc.selectedId != null) {
+      if (isVideoFullscreen ||
+          duoPickerMode ||
+          rightTab != null ||
+          duoViewMode != 'reader') {
+        return true;
+      }
+      return !isSplitDualScreen;
+    }
+    if (!isSplitDualScreen &&
+        filter.navTab == 'feeds' &&
+        rssCompactMode == 'stream') {
+      return true;
+    }
+    return _backHistoryStack.isNotEmpty;
+  }
+
+  /// Global 1-step-at-a-time LIFO back unwind across `iPhone duo` Right Vertical Bar `<`,
+  /// mobile top-left `←`, and system back gesture (`PopScope`).
+  /// NEVER clears open reading or settings state when closing a transient modal/sub-view!
+  Future<bool> _handleStepBack() async {
+    if (!mounted) return false;
+
+    // 1. Pop ONLY the single topmost dialog / popover / sheet (e.g. More panel, Highlight dialog, Tag dialog)
+    final rootNav = Navigator.maybeOf(context, rootNavigator: true);
+    if (rootNav != null && rootNav.canPop()) {
+      await rootNav.maybePop();
+      return true;
+    }
+    final localNav = Navigator.maybeOf(context);
+    if (localNav != null && localNav != rootNav && localNav.canPop()) {
+      await localNav.maybePop();
+      return true;
+    }
+
+    final activeDoc = ref.read(activeDocumentProvider);
+    if (activeDoc.selectedId != null) {
+      // 2. Exit Fullscreen Video Cinema back to inline video + transcript
+      if (ref.read(duoVideoFullscreenProvider)) {
+        ref.read(duoVideoFullscreenProvider.notifier).state = false;
+        return true;
+      }
+      // 3. Exit Point-to-Point Highlight Picker mode
+      if (ref.read(duoReaderPickerModeProvider)) {
+        ref.read(duoReaderPickerModeProvider.notifier).state = false;
+        return true;
+      }
+      // 4. Close AI Tutor / Notebook / Article Info panel back to article body
+      if (ref.read(rightInspectorTabProvider) != null) {
+        ref.read(rightInspectorTabProvider.notifier).state = null;
+        return true;
+      }
+      // 5. Step back from Web / AI Blog view to pure Native Reader (`原文精读`)
+      if (ref.read(duoReaderViewModeProvider) != 'reader') {
+        ref.read(duoReaderViewModeProvider.notifier).state = 'reader';
+        return true;
+      }
+      // 6. Base `原文精读`: exit article (or restore prior snapshot if any)
+      await ref.read(activeDocumentProvider.notifier).selectDocument(null);
+      return true;
+    }
+
+    // 7. On folded/compact RSS Feeds view, step back from `'stream'` to `'tree'` (Directory Tree)
+    final duoState = ref.read(duoShellStateProvider);
+    final isSplit =
+        duoState.isUnfolded || MediaQuery.sizeOf(context).width >= 600.0;
+    final curFilter = ref.read(workspaceFilterProvider);
+    if (!isSplit &&
+        curFilter.navTab == 'feeds' &&
+        ref.read(rssCompactPaneModeProvider) == 'stream') {
+      ref.read(rssCompactPaneModeProvider.notifier).state = 'tree';
+      return true;
+    }
+
+    // 8. Restore previous workspace / open article snapshot (e.g. stepping back from `设置` to the open article!)
+    if (_backHistoryStack.isNotEmpty) {
+      late final _WorkspaceBackSnapshot snap;
+      setState(() {
+        snap = _backHistoryStack.removeLast();
+      });
+      ref
+          .read(workspaceFilterProvider.notifier)
+          .update((s) => s.copyWith(navTab: snap.navTab));
+      ref.read(duoLeftPageCollapsedProvider.notifier).state =
+          snap.leftPageCollapsed;
+      ref.read(duoReaderViewModeProvider.notifier).state = snap.viewMode;
+      if (snap.docId != null) {
+        await ref
+            .read(activeDocumentProvider.notifier)
+            .selectDocument(snap.docId);
+      }
+      return true;
+    }
+
+    return false;
+  }
+
   void _handleDuoNativeCommand(DuoNativeCommand cmd) {
     if (!mounted) return;
     final duoState = ref.read(duoShellStateProvider);
@@ -172,6 +337,12 @@ class _AdaptiveWorkspaceShellState
         final rawTab = (cmd.payload['tab'] ?? 'home').toString();
         final tab = rawTab == 'feed' ? 'feeds' : rawTab;
         final prevTab = ref.read(workspaceFilterProvider).navTab;
+        final prevDocId = ref.read(activeDocumentProvider).selectedId;
+        _recordBackSnapshotBeforeTabSwitch(
+          prevTab: prevTab,
+          nextTab: tab,
+          prevDocId: prevDocId,
+        );
         ref.read(workspaceFilterProvider.notifier).update(
               (s) => s.copyWith(
                 navTab: tab,
@@ -200,17 +371,29 @@ class _AdaptiveWorkspaceShellState
         break;
 
       case 'back':
-        _dismissAnyModalRoutes();
-        if (ref.read(rightInspectorTabProvider) != null) {
-          ref.read(rightInspectorTabProvider.notifier).state = null;
-        } else {
-          ref.read(activeDocumentProvider.notifier).selectDocument(null);
-        }
+        unawaited(_handleStepBack());
+        break;
+
+      case 'toggle_more_sheet':
+        unawaited(
+          toggleReadingMoreGridSheet(
+            context: context,
+            ref: ref,
+            onOpenSaveUrlDialog: _showSaveUrlDialog,
+          ),
+        );
         break;
 
       case 'close_article':
         _dismissAnyModalRoutes();
+        final closingId = ref.read(activeDocumentProvider).selectedId;
+        if (closingId != null) {
+          _pruneBackSnapshotsForDoc(closingId);
+        }
         ref.read(rightInspectorTabProvider.notifier).state = null;
+        ref.read(duoReaderViewModeProvider.notifier).state = 'reader';
+        ref.read(duoReaderPickerModeProvider.notifier).state = false;
+        ref.read(duoVideoFullscreenProvider.notifier).state = false;
         ref.read(activeDocumentProvider.notifier).selectDocument(null);
         break;
 
@@ -299,6 +482,9 @@ class _AdaptiveWorkspaceShellState
           }
         }
         if (targetMeta != null) {
+          if (loc == 'archive' || loc == 'trash') {
+            _pruneBackSnapshotsForDoc(targetMeta.id);
+          }
           final isSplit =
               duoState.isUnfolded || MediaQuery.sizeOf(context).width >= 620;
           unawaited(
@@ -647,10 +833,17 @@ class _AdaptiveWorkspaceShellState
   }
 
   void _selectMainWorkspaceTab(String rawTab) {
+    ReaderHaptics.lightTap();
     _dismissAnyModalRoutes();
     final tab = rawTab == 'feed' ? 'feeds' : rawTab;
     final curFilter = ref.read(workspaceFilterProvider);
     final prevTab = curFilter.navTab;
+    final prevDocId = ref.read(activeDocumentProvider).selectedId;
+    _recordBackSnapshotBeforeTabSwitch(
+      prevTab: prevTab,
+      nextTab: tab,
+      prevDocId: prevDocId,
+    );
     ref.read(workspaceFilterProvider.notifier).update(
           (s) => s.copyWith(
             navTab: tab,
@@ -717,6 +910,24 @@ class _AdaptiveWorkspaceShellState
     final isDuoUnfolded =
         isIosDuoMode && (duoState.isUnfolded || size.width >= 620);
     final isAndroidFoldableBook = !isIosDuoMode && verticalHinge != null;
+    final isVideoFullscreen = ref.watch(duoVideoFullscreenProvider) &&
+        (activeDoc.doc?.meta.isVideo == true);
+    final isMoreSheetOpen = ref.watch(isReadingMoreSheetOpenProvider);
+    final modalDepth = ref.watch(modalRouteDepthProvider);
+    final rssCompactMode = ref.watch(rssCompactPaneModeProvider);
+
+    final canStepBack = _computeCanStepBack(
+      activeDoc: activeDoc,
+      filter: filter,
+      rightTab: rightTab,
+      duoViewMode: duoViewMode,
+      duoPickerMode: duoPickerMode,
+      isVideoFullscreen: isVideoFullscreen,
+      isMoreSheetOpen: isMoreSheetOpen,
+      modalDepth: modalDepth,
+      rssCompactMode: rssCompactMode,
+      isSplitDualScreen: isDuoUnfolded || isAndroidFoldableBook || size.width >= 620,
+    );
 
     if (isIosDuoMode) {
       final isInReadingContext = activeDoc.selectedId != null;
@@ -734,6 +945,10 @@ class _AdaptiveWorkspaceShellState
           isTtsPlaying: ttsCtrl.value.isPlaying,
           isSyncing: syncState.isSyncing,
           isPickerMode: duoPickerMode,
+          isVideoFullscreen: isVideoFullscreen,
+          isMoreSheetOpen: isMoreSheetOpen,
+          canStepBack: canStepBack,
+          hapticsEnabled: settings.hapticsEnabled,
           themeId: settings.theme,
           isDark: palette.isDark,
           accentColorValue: _colorToArgb32(palette.accent),
@@ -768,14 +983,10 @@ class _AdaptiveWorkspaceShellState
         showMasterpieceCanvas && !isSplitBookWithIsolatedLeftCanvas;
 
     return PopScope(
-      canPop: activeDoc.selectedId == null && rightTab == null,
+      canPop: !canStepBack,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
-        if (rightTab != null) {
-          ref.read(rightInspectorTabProvider.notifier).state = null;
-        } else if (activeDoc.selectedId != null) {
-          ref.read(activeDocumentProvider.notifier).selectDocument(null);
-        }
+        unawaited(_handleStepBack());
       },
       child: MasterpieceGlassScope(
         enabled: showMasterpieceCanvas,
@@ -947,9 +1158,7 @@ class _AdaptiveWorkspaceShellState
                     key: ValueKey('duo_outer_reader_${activeDoc.selectedId}'),
                     hideTopToolbar: true,
                     isFoldableTabletop: isTabletop,
-                    onBack: () => ref
-                        .read(activeDocumentProvider.notifier)
-                        .selectDocument(null),
+                    onBack: () => unawaited(_handleStepBack()),
                   ),
                 )
               : switch (filter.navTab) {
@@ -1318,8 +1527,7 @@ class _AdaptiveWorkspaceShellState
           readerPage: NativeReadingPane(
             key: _sharedDuoReaderKey,
             isFoldableTabletop: isTabletop,
-            onBack: () =>
-                ref.read(activeDocumentProvider.notifier).selectDocument(null),
+            onBack: () => unawaited(_handleStepBack()),
           ),
         ),
       );

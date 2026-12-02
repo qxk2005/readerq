@@ -65,6 +65,11 @@ class IcloudConfigSyncService {
     'wallpaper_glass_opacity',
     'home_folded_columns',
     'home_unfolded_columns',
+    'offline_inbox',
+    'offline_later',
+    'offline_archive',
+    'offline_feed',
+    'haptics_enabled',
   };
 
   bool _initialized = false;
@@ -174,6 +179,7 @@ class IcloudConfigSyncService {
       'offline_later': s.offlineLater.toString(),
       'offline_archive': s.offlineArchive.toString(),
       'offline_feed': s.offlineFeed.toString(),
+      'haptics_enabled': s.hapticsEnabled.toString(),
     };
     void putIfNonEmpty(String k, String? v) {
       if (v != null && v.trim().isNotEmpty && !v.contains('•')) {

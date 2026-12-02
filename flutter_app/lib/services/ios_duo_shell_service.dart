@@ -95,6 +95,17 @@ class IosDuoShellService {
 
   bool get isSupportedPlatform => !kIsWeb && Platform.isIOS;
 
+  @visibleForTesting
+  void debugEmitCommand(
+    String action, [
+    Map<String, dynamic> extra = const {},
+  ]) {
+    _dispatchIncomingCommandMap(<String, dynamic>{
+      'action': action,
+      ...extra,
+    });
+  }
+
   void _dispatchIncomingCommandMap(Map<String, dynamic> map) {
     final action = (map['action'] ?? '').toString();
     if (action.isEmpty) return;
@@ -160,6 +171,10 @@ class IosDuoShellService {
     required bool isTtsPlaying,
     required bool isSyncing,
     required bool isPickerMode,
+    required bool isVideoFullscreen,
+    required bool isMoreSheetOpen,
+    required bool canStepBack,
+    required bool hapticsEnabled,
     required String themeId,
     required bool isDark,
     required int accentColorValue,
@@ -180,6 +195,10 @@ class IosDuoShellService {
       'isTtsPlaying': isTtsPlaying,
       'isSyncing': isSyncing,
       'isPickerMode': isPickerMode,
+      'isVideoFullscreen': isVideoFullscreen,
+      'isMoreSheetOpen': isMoreSheetOpen,
+      'canStepBack': canStepBack,
+      'hapticsEnabled': hapticsEnabled,
       'themeId': themeId,
       'isDark': isDark,
       'accentColor': accentColorValue,
@@ -196,6 +215,20 @@ class IosDuoShellService {
     try {
       await _channel.invokeMethod<void>('syncWorkspaceState', payload);
     } catch (_) {}
+  }
+
+  /// Triggers native Apple Taptic Engine (`UINotificationFeedbackGenerator` / `UIImpactFeedbackGenerator`)
+  /// on iOS (`iPhone duo`, iPhone, iPad), falling back gracefully to Flutter `HapticFeedback`.
+  Future<void> triggerNativeHaptic(String kind) async {
+    if (!isSupportedPlatform) {
+      await HapticFeedback.mediumImpact();
+      return;
+    }
+    try {
+      await _channel.invokeMethod<void>('triggerHaptic', {'kind': kind});
+    } catch (_) {
+      await HapticFeedback.mediumImpact();
+    }
   }
 
   /// Trigger iOS 27 native Liquid Glass vertical tab bar minimize/restore on outer-screen scroll.

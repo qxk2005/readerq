@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -8,6 +9,7 @@ import 'package:readerq_ffi/readerq_ffi.dart';
 import '../models/reader_models.dart';
 import '../services/icloud_config_sync_service.dart';
 import '../services/ios_widget_bridge_service.dart';
+import '../services/reader_haptics.dart';
 import '../services/tts_audiobook_service.dart';
 import '../theme/reader_theme.dart';
 import '../ui/video/video_studio_pane.dart';
@@ -174,9 +176,11 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
       final res = await task.result;
       if (!mounted) return;
       if (res is Map<String, dynamic> && res['settings'] is Map) {
-        state = AppSettings.fromJson(
+        final next = AppSettings.fromJson(
           Map<String, dynamic>.from(res['settings'] as Map),
         );
+        ReaderHaptics.enabled = next.hapticsEnabled;
+        state = next;
       }
     } catch (_) {
       // Non-blocking silent cross-platform sync
@@ -205,7 +209,9 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
           await ReaderQCoreBridge.instance.call('save_settings', updates)
               as Map<String, dynamic>;
       if (mounted) {
-        state = AppSettings.fromJson(raw);
+        final next = AppSettings.fromJson(raw);
+        ReaderHaptics.enabled = next.hapticsEnabled;
+        state = next;
       }
     }
   }
@@ -214,7 +220,9 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
     if (!ReaderQCoreBridge.instance.isInitialized) return;
     final raw = await ReaderQCoreBridge.instance.call('get_settings')
         as Map<String, dynamic>;
-    state = AppSettings.fromJson(raw);
+    final loaded = AppSettings.fromJson(raw);
+    ReaderHaptics.enabled = loaded.hapticsEnabled;
+    state = loaded;
 
     if (!_initialCloudChecked) {
       _initialCloudChecked = true;
@@ -243,7 +251,9 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
             await ReaderQCoreBridge.instance.call('save_settings', updates)
                 as Map<String, dynamic>;
         if (mounted) {
-          state = AppSettings.fromJson(raw);
+          final next = AppSettings.fromJson(raw);
+          ReaderHaptics.enabled = next.hapticsEnabled;
+          state = next;
         }
       }
     } else if (icloud.hasAnyLocalSecrets(state)) {
@@ -263,7 +273,9 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
     }
     final raw = await ReaderQCoreBridge.instance.call('save_settings', payload)
         as Map<String, dynamic>;
-    state = AppSettings.fromJson(raw);
+    final next = AppSettings.fromJson(raw);
+    ReaderHaptics.enabled = next.hapticsEnabled;
+    state = next;
     if (updates.containsKey('theme') || updates.containsKey('readwise_token')) {
       unawaited(IosWidgetBridgeService.instance.refreshNow());
     }
@@ -402,6 +414,60 @@ final duoCompanionModeProvider = StateProvider<String>((ref) => 'cover');
 final duoReaderViewModeProvider = StateProvider<String>((ref) => 'reader');
 final duoReaderPickerModeProvider = StateProvider<bool>((ref) => false);
 final duoSearchFocusTickProvider = StateProvider<int>((ref) => 0);
+final isReadingMoreSheetOpenProvider = StateProvider<bool>((ref) => false);
+final rssCompactPaneModeProvider = StateProvider<String>((ref) => 'tree');
+
+/// Tracks live modal route depth (`Dialog`, `ModalBottomSheet`, `ReadingMoreGridSheet`, etc.)
+/// so the native iOS 27 Right Vertical Bar `<` button knows when a dialog/popover can be popped!
+class WorkspaceRouteDepthObserver extends NavigatorObserver {
+  final ValueNotifier<int> depthNotifier = ValueNotifier<int>(0);
+  int _activeModalCount = 0;
+
+  void _syncDelta(int delta) {
+    _activeModalCount = (_activeModalCount + delta).clamp(0, 99);
+    final next = _activeModalCount;
+    if (depthNotifier.value == next) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      depthNotifier.value = next;
+    });
+  }
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    super.didPush(route, previousRoute);
+    if (!route.isFirst) {
+      _syncDelta(1);
+    }
+  }
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    super.didPop(route, previousRoute);
+    if (!route.isFirst) {
+      _syncDelta(-1);
+    }
+  }
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    super.didRemove(route, previousRoute);
+    if (!route.isFirst) {
+      _syncDelta(-1);
+    }
+  }
+}
+
+final WorkspaceRouteDepthObserver workspaceRouteObserver =
+    WorkspaceRouteDepthObserver();
+
+final modalRouteDepthProvider = Provider<int>((ref) {
+  void listener() => ref.invalidateSelf();
+  workspaceRouteObserver.depthNotifier.addListener(listener);
+  ref.onDispose(
+    () => workspaceRouteObserver.depthNotifier.removeListener(listener),
+  );
+  return workspaceRouteObserver.depthNotifier.value;
+});
 
 /// Snapshot of the most recently archived document for 1-tap `↩ 撤销归档` in the frosted-glass empty reader stage.
 class ArchivedUndoSnapshot {
@@ -1502,13 +1568,17 @@ Future<void> triageOpenDocument(
       targetLocation == 'archive' || targetLocation == 'trash';
 
   if (targetLocation == 'archive') {
+    ReaderHaptics.confirmSuccess();
     ref.read(lastArchivedDocProvider.notifier).state = ArchivedUndoSnapshot(
       id: doc.id,
       title: doc.title,
       previousLocation: doc.location == 'archive' ? 'new' : doc.location,
     );
   } else if (targetLocation == 'trash') {
+    ReaderHaptics.mediumConfirm();
     ref.read(lastArchivedDocProvider.notifier).state = null;
+  } else {
+    ReaderHaptics.mediumConfirm();
   }
 
   if (!isExitAction) {
@@ -1550,6 +1620,7 @@ Future<void> triageOpenDocument(
 Future<void> undoLastArchivedDocument(WidgetRef ref) async {
   final snap = ref.read(lastArchivedDocProvider);
   if (snap == null) return;
+  ReaderHaptics.confirmSuccess();
   ref.read(lastArchivedDocProvider.notifier).state = null;
   await ref
       .read(documentListProvider.notifier)

@@ -7,6 +7,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../models/reader_models.dart';
 import '../../services/ios_duo_shell_service.dart';
+import '../../services/reader_haptics.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
@@ -82,8 +83,6 @@ class RssFeedsWorkspaceView extends ConsumerStatefulWidget {
 }
 
 class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
-  /// Compact single-screen mode: `'tree'` (Directory Tree) | `'stream'` (Article Stream)
-  String _compactPaneMode = 'tree';
   String _treeFilterQuery = '';
   bool _streamSearchExpanded = false;
   final TextEditingController _treeFilterCtrl = TextEditingController();
@@ -119,6 +118,7 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
     String? domain,
     required bool isCompact,
   }) {
+    ReaderHaptics.lightTap();
     ref.read(rssWorkspaceProvider.notifier).selectNode(
           filterKey: filterKey,
           label: label,
@@ -128,7 +128,7 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
       _streamScrollCtrl.jumpTo(0);
     }
     if (isCompact) {
-      setState(() => _compactPaneMode = 'stream');
+      ref.read(rssCompactPaneModeProvider.notifier).state = 'stream';
     }
   }
 
@@ -242,8 +242,9 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
     required String? selectedDocId,
     required MasterpieceGlassScope glassScope,
   }) {
+    final compactMode = ref.watch(rssCompactPaneModeProvider);
     final effectiveMode =
-        widget.forceCompactListOnly ? 'stream' : _compactPaneMode;
+        widget.forceCompactListOnly ? 'stream' : compactMode;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -283,7 +284,11 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
                             : '目录树',
                         selected: effectiveMode == 'tree',
                         palette: palette,
-                        onTap: () => setState(() => _compactPaneMode = 'tree'),
+                        onTap: () {
+                          ReaderHaptics.lightTap();
+                          ref.read(rssCompactPaneModeProvider.notifier).state =
+                              'tree';
+                        },
                       ),
                       const SizedBox(width: 2),
                       _SegmentPillButton(
@@ -291,7 +296,11 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
                         label: '订阅流',
                         selected: effectiveMode == 'stream',
                         palette: palette,
-                        onTap: () => setState(() => _compactPaneMode = 'stream'),
+                        onTap: () {
+                          ReaderHaptics.lightTap();
+                          ref.read(rssCompactPaneModeProvider.notifier).state =
+                              'stream';
+                        },
                       ),
                     ],
                   ),
@@ -988,7 +997,11 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
               child: Row(
                 children: [
                   GestureDetector(
-                    onTap: () => setState(() => _compactPaneMode = 'tree'),
+                    onTap: () {
+                      ReaderHaptics.lightTap();
+                      ref.read(rssCompactPaneModeProvider.notifier).state =
+                          'tree';
+                    },
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [

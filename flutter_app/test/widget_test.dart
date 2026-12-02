@@ -1,11 +1,13 @@
 import 'dart:io';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:readerq/main.dart';
 import 'package:readerq/models/reader_models.dart';
 import 'package:readerq/services/ios_duo_shell_service.dart';
+import 'package:readerq/services/reader_haptics.dart';
 import 'package:readerq/state/app_providers.dart';
 import 'package:readerq/theme/reader_theme.dart';
 import 'package:readerq/ui/common/masterpiece_glass.dart';
@@ -1069,6 +1071,213 @@ void main() {
     expect(find.text('Andrej Karpathy'), findsOneWidget);
     expect(find.text('AI 芯片新架构深度剖析'), findsOneWidget);
     expect(capturedRef.read(workspaceFilterProvider).navTab, equals('feeds'));
+  });
+
+  testWidgets(
+      '2-Column ReadingMoreGridSheet, 3-tier ReaderHaptics & 1-step-at-a-time < Back stack preserve open reading & settings state',
+      (WidgetTester tester) async {
+    final recordedHaptics = <String>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'HapticFeedback.vibrate') {
+        recordedHaptics.add((call.arguments ?? '').toString());
+      }
+      return null;
+    });
+    ReaderHaptics.debugForceMobileInTests = true;
+    ReaderHaptics.enabled = true;
+    addTearDown(() {
+      ReaderHaptics.debugForceMobileInTests = false;
+      ReaderHaptics.enabled = true;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, null);
+    });
+
+    const docMeta = DocumentMeta(
+      id: 'duo_step_doc_1',
+      title: '折叠屏人机工学与触觉交互设计深读',
+      author: 'Design Lab',
+      siteName: 'design.example',
+      category: 'article',
+      location: 'new',
+      wordCount: 520,
+      readingProgress: 0.25,
+      lastActivityAt: '2026-12-02T06:00:00.000Z',
+      highlightsCount: 2,
+      hasBody: true,
+      hasBlog: true,
+      hasSubtitles: false,
+      tags: ['交互设计'],
+    );
+    const fullDoc = DocumentFull(
+      meta: docMeta,
+      plainText: '线性马达的微刻度震动能够为精细选区提供物理棘轮般的反馈。',
+      blocks: [
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: '线性马达的微刻度震动能够为精细选区提供物理棘轮般的反馈。',
+          charStart: 0,
+          charEnd: 28,
+        ),
+      ],
+      blogMarkdown: '# 深度博客\n\n双列图标面板让高频文章状态触手可及。',
+      blogBlocks: [
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: '双列图标面板让高频文章状态触手可及。',
+          charStart: 0,
+          charEnd: 18,
+        ),
+      ],
+      highlights: [],
+    );
+
+    tester.view.physicalSize = const Size(466 * 3, 678 * 3);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    late WidgetRef capturedRef;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith((ref) async => const LibraryStats(
+                totalDocuments: 10,
+                totalHighlights: 2,
+                totalTags: 1,
+              )),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          duoShellStateProvider.overrideWith(
+            (ref) => const DuoShellState(
+              isVerticalBarActive: true,
+              verticalBarEdge: 'trailing',
+              isUnfolded: false,
+              sceneWidth: 466,
+              sceneHeight: 678,
+            ),
+          ),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, const [docMeta]),
+          ),
+          activeDocumentProvider.overrideWith(
+            (ref) => _SeededActiveDocumentNotifier(
+              ref,
+              {'duo_step_doc_1': fullDoc},
+            ),
+          ),
+        ],
+        child: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(466, 678),
+            padding: EdgeInsets.only(right: 74, bottom: 12),
+          ),
+          child: Consumer(
+            builder: (context, ref, _) {
+              capturedRef = ref;
+              return const ReaderQApp();
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Open the article on folded iPhone duo outer screen
+    await capturedRef
+        .read(activeDocumentProvider.notifier)
+        .selectDocument('duo_step_doc_1');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(capturedRef.read(activeDocumentProvider).selectedId, 'duo_step_doc_1');
+
+    // 1) Emit `toggle_more_sheet` -> opens 2-column Liquid Glass More Panel with `归档本文` & `移至稍后读` side-by-side at top!
+    IosDuoShellService.instance.debugEmitCommand('toggle_more_sheet');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 220));
+    expect(capturedRef.read(isReadingMoreSheetOpenProvider), isTrue);
+
+    final archiveTileRect =
+        tester.getRect(find.byKey(const ValueKey('more_grid_archive')));
+    final laterTileRect =
+        tester.getRect(find.byKey(const ValueKey('more_grid_later')));
+    expect((archiveTileRect.top - laterTileRect.top).abs(), lessThan(1.0));
+    expect(archiveTileRect.left, lessThan(laterTileRect.left));
+    expect(find.text('归档本文'), findsOneWidget);
+    expect(find.text('移至稍后读'), findsOneWidget);
+    expect(find.text('文章标签'), findsOneWidget);
+    expect(find.text('点选划线'), findsOneWidget);
+
+    // Tapping theme swatch inside More sheet triggers selection haptic WITHOUT closing the sheet!
+    recordedHaptics.clear();
+    await tester.tap(find.byKey(const ValueKey('more_grid_theme_sepia')));
+    await tester.pump();
+    expect(recordedHaptics, contains('HapticFeedbackType.selectionClick'));
+    expect(capturedRef.read(isReadingMoreSheetOpenProvider), isTrue);
+
+    // 2) Pressing `<` (`back`) while More sheet is open closes ONLY the More sheet and keeps the article open!
+    IosDuoShellService.instance.debugEmitCommand('back');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 220));
+    expect(capturedRef.read(isReadingMoreSheetOpenProvider), isFalse);
+    expect(capturedRef.read(activeDocumentProvider).selectedId, 'duo_step_doc_1');
+
+    // 3) Multi-layer step-back unwind: `blog` -> `ai` inspector -> `picker` -> step back 1 by 1!
+    capturedRef.read(duoReaderViewModeProvider.notifier).state = 'blog';
+    capturedRef.read(rightInspectorTabProvider.notifier).state = 'ai';
+    capturedRef.read(duoReaderPickerModeProvider.notifier).state = true;
+    await tester.pump();
+
+    // 1st `<`: exits picker mode only
+    IosDuoShellService.instance.debugEmitCommand('back');
+    await tester.pump();
+    expect(capturedRef.read(duoReaderPickerModeProvider), isFalse);
+    expect(capturedRef.read(rightInspectorTabProvider), 'ai');
+    expect(capturedRef.read(duoReaderViewModeProvider), 'blog');
+    expect(capturedRef.read(activeDocumentProvider).selectedId, 'duo_step_doc_1');
+
+    // 2nd `<`: closes AI inspector only
+    IosDuoShellService.instance.debugEmitCommand('back');
+    await tester.pump();
+    expect(capturedRef.read(rightInspectorTabProvider), isNull);
+    expect(capturedRef.read(duoReaderViewModeProvider), 'blog');
+    expect(capturedRef.read(activeDocumentProvider).selectedId, 'duo_step_doc_1');
+
+    // 3rd `<`: steps back from `blog` to `reader` (`原文精读`), still keeping article open!
+    IosDuoShellService.instance.debugEmitCommand('back');
+    await tester.pump();
+    expect(capturedRef.read(duoReaderViewModeProvider), 'reader');
+    expect(capturedRef.read(activeDocumentProvider).selectedId, 'duo_step_doc_1');
+
+    // 4) Switch to `settings` while reading -> `<` in Settings restores the open article!
+    IosDuoShellService.instance
+        .debugEmitCommand('select_tab', {'tab': 'settings'});
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(capturedRef.read(workspaceFilterProvider).navTab, 'settings');
+    expect(capturedRef.read(activeDocumentProvider).selectedId, isNull);
+
+    IosDuoShellService.instance.debugEmitCommand('back');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(capturedRef.read(activeDocumentProvider).selectedId, 'duo_step_doc_1');
+
+    // 5) Muting `ReaderHaptics.enabled = false` suppresses vibrations cleanly; enabling fires medium/success confirm on archive!
+    recordedHaptics.clear();
+    ReaderHaptics.enabled = false;
+    ReaderHaptics.lightTap();
+    expect(recordedHaptics, isEmpty);
+
+    ReaderHaptics.enabled = true;
+    IosDuoShellService.instance
+        .debugEmitCommand('move_doc', {'location': 'archive'});
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(recordedHaptics, contains('HapticFeedbackType.mediumImpact'));
+    expect(capturedRef.read(activeDocumentProvider).selectedId, isNull);
   });
 }
 

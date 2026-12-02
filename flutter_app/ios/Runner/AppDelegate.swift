@@ -177,6 +177,19 @@ final class DuoShellBridge {
           self.pendingDeepLinkPayload = nil
         }
         result(nil)
+      case "triggerHaptic":
+        let kind = (call.arguments as? [String: Any])?["kind"] as? String ?? "light"
+        switch kind {
+        case "success":
+          UINotificationFeedbackGenerator().notificationOccurred(.success)
+        case "medium":
+          UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        case "selection":
+          UISelectionFeedbackGenerator().selectionChanged()
+        default:
+          UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+        result(nil)
       default:
         result(FlutterMethodNotImplemented)
       }
@@ -511,6 +524,10 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
   private var isTtsPlaying: Bool = false
   private var isSyncing: Bool = false
   private var isPickerMode: Bool = false
+  private var isVideoFullscreen: Bool = false
+  private var isMoreSheetOpen: Bool = false
+  private var canStepBack: Bool = false
+  private var hapticsEnabled: Bool = true
   private var themeId: String = "light"
 
   var activeSlotViewController: DuoPassThroughSlotViewController? {
@@ -636,7 +653,9 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     if isTabBarHidden {
       setTabBarHidden(false, animated: true)
     }
-    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    if hapticsEnabled {
+      UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
     DuoShellBridge.shared.sendCommand("select_tab", extra: ["tab": tabId])
     rebuildVerticalBarItems()
     syncTabBarVisibility(animated: false)
@@ -704,6 +723,10 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     isTtsPlaying = (state["isTtsPlaying"] as? Bool) ?? false
     isSyncing = (state["isSyncing"] as? Bool) ?? false
     isPickerMode = (state["isPickerMode"] as? Bool) ?? false
+    isVideoFullscreen = (state["isVideoFullscreen"] as? Bool) ?? false
+    isMoreSheetOpen = (state["isMoreSheetOpen"] as? Bool) ?? false
+    canStepBack = (state["canStepBack"] as? Bool) ?? false
+    hapticsEnabled = (state["hapticsEnabled"] as? Bool) ?? true
     themeId = (state["themeId"] as? String) ?? "light"
 
     let isDark = (state["isDark"] as? Bool) ?? false
@@ -786,8 +809,10 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     let item = UIBarButtonItem(
       title: title,
       image: img,
-      primaryAction: UIAction(title: title, image: img) { _ in
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+      primaryAction: UIAction(title: title, image: img) { [weak self] _ in
+        if self?.hapticsEnabled ?? true {
+          UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
         DuoShellBridge.shared.sendCommand(actionName)
       }
     )
@@ -800,158 +825,10 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     return item
   }
 
-  private func buildReadingOverflowMenu() -> UIMenu {
-    // 1. Audio & Annotation Quick Group (pure Chinese labels — zero English or +/- suffixes!)
-    var quickTools: [UIMenuElement] = [
-      UIAction(
-        title: isTtsPlaying ? "暂停语音朗读" : "开启语音听书",
-        image: UIImage(systemName: isTtsPlaying ? "pause.circle.fill" : "headphones"),
-        state: isTtsPlaying ? .on : .off
-      ) { _ in
-        DuoShellBridge.shared.sendCommand("toggle_tts")
-      },
-      UIAction(
-        title: inspectorTab == "notebook" ? "收起划线笔记" : "查看划线笔记",
-        image: UIImage(systemName: "highlighter"),
-        state: inspectorTab == "notebook" ? .on : .off
-      ) { _ in
-        DuoShellBridge.shared.sendCommand("toggle_notebook")
-      },
-    ]
-    if viewMode == "reader" {
-      quickTools.append(
-        UIAction(
-          title: isPickerMode ? "退出点选划线" : "开启点选划线",
-          image: UIImage(systemName: "pencil.and.outline"),
-          state: isPickerMode ? .on : .off
-        ) { _ in
-          DuoShellBridge.shared.sendCommand("toggle_picker_mode")
-        }
-      )
-    }
-    if isVideo {
-      quickTools.append(
-        UIAction(
-          title: "大屏全屏观影",
-          image: UIImage(systemName: "arrow.up.left.and.arrow.down.right")
-        ) { _ in
-          DuoShellBridge.shared.sendCommand("toggle_video_fullscreen")
-        }
-      )
-      quickTools.append(
-        UIAction(
-          title: "YouTube 会员免广告登录",
-          image: UIImage(systemName: "person.badge.key")
-        ) { _ in
-          DuoShellBridge.shared.sendCommand("video_login")
-        }
-      )
-    }
-    let toolsGroup = UIMenu(title: "听书与批注", options: .displayInline, children: quickTools)
-
-    // 2. View Mode Group
-    let viewModeGroup = UIMenu(
-      title: "阅读视图",
-      options: .displayInline,
-      children: [
-        UIAction(
-          title: isVideo ? "视频与正文精读" : "原文精读",
-          image: UIImage(systemName: isVideo ? "video" : "book"),
-          state: viewMode == "reader" ? .on : .off
-        ) { _ in
-          DuoShellBridge.shared.sendCommand("set_view_mode", extra: ["mode": "reader"])
-        },
-        UIAction(
-          title: hasBlog ? "深度解读博客（已就绪）" : "深度解读博客",
-          image: UIImage(systemName: "sparkles"),
-          state: viewMode == "blog" ? .on : .off
-        ) { _ in
-          DuoShellBridge.shared.sendCommand("set_view_mode", extra: ["mode": "blog"])
-        },
-        UIAction(
-          title: "原网页视图",
-          image: UIImage(systemName: "globe"),
-          state: viewMode == "web" ? .on : .off
-        ) { _ in
-          DuoShellBridge.shared.sendCommand("set_view_mode", extra: ["mode": "web"])
-        },
-      ]
-    )
-
-    // 3. Reading Theme Submenu
-    let themeSpecs: [(String, String, String)] = [
-      ("light", "明亮纯白", "sun.max"),
-      ("dark", "深邃暗黑", "moon.stars"),
-      ("sepia", "经典羊皮纸", "book.pages"),
-      ("zen", "禅意翡翠", "leaf"),
-    ]
-    let themeGroup = UIMenu(
-      title: "切换阅读主题",
-      image: UIImage(systemName: "paintpalette"),
-      children: themeSpecs.map { id, label, icon in
-        UIAction(
-          title: label,
-          image: UIImage(systemName: icon),
-          state: themeId == id ? .on : .off
-        ) { _ in
-          DuoShellBridge.shared.sendCommand("set_theme", extra: ["theme": id])
-        }
-      }
-    )
-
-    // 4. Font Size Group (no A+ / A- suffixes)
-    let fontGroup = UIMenu(
-      title: "字号调节",
-      options: .displayInline,
-      children: [
-        UIAction(title: "增大正文字号", image: UIImage(systemName: "textformat.size.larger")) { _ in
-          DuoShellBridge.shared.sendCommand("adjust_font", extra: ["delta": 1.0])
-        },
-        UIAction(title: "减小正文字号", image: UIImage(systemName: "textformat.size.smaller")) { _ in
-          DuoShellBridge.shared.sendCommand("adjust_font", extra: ["delta": -1.0])
-        },
-      ]
-    )
-
-    // 5. Document Triage & Global Sync Group (pure Chinese, zero English or (+) suffixes)
-    let triageGroup = UIMenu(
-      title: "流转与同步",
-      options: .displayInline,
-      children: [
-        UIAction(title: "文章信息与标签", image: UIImage(systemName: "tag")) { _ in
-          DuoShellBridge.shared.sendCommand("toggle_info")
-        },
-        UIAction(title: "移至稍后读", image: UIImage(systemName: "clock")) { _ in
-          DuoShellBridge.shared.sendCommand("move_doc", extra: ["location": "later"])
-        },
-        UIAction(title: "归档本文", image: UIImage(systemName: "archivebox")) { _ in
-          DuoShellBridge.shared.sendCommand("move_doc", extra: ["location": "archive"])
-        },
-        UIAction(title: "收录新网页或视频", image: UIImage(systemName: "plus.circle")) { _ in
-          DuoShellBridge.shared.sendCommand("add_url")
-        },
-        UIAction(
-          title: isSyncing ? "取消正在同步" : "立即同步文库",
-          image: UIImage(systemName: isSyncing ? "stop.circle" : "arrow.trianglehead.2.clockwise")
-        ) { _ in
-          DuoShellBridge.shared.sendCommand("sync")
-        },
-        UIAction(
-          title: "关闭当前文章",
-          image: UIImage(systemName: "xmark.circle")
-        ) { _ in
-          DuoShellBridge.shared.sendCommand("close_article")
-        },
-      ]
-    )
-
-    return UIMenu(title: "", children: [toolsGroup, viewModeGroup, themeGroup, fontGroup, triageGroup])
-  }
-
   private func rebuildVerticalBarItems(force: Bool = false) {
     let verticalActive = traitCollection.verticalBarEdge != .unspecified
     let hideTabs = shouldHideBottomFiveTabs
-    let sig = "\(verticalActive)|\(isReading)|\(isUnfoldedState)|\(hideTabs)|\(leftPageCollapsed)|\(inspectorTab)|\(isTtsPlaying)|\(isSyncing)|\(viewMode)|\(hasBlog)|\(isVideo)|\(isPickerMode)|\(themeId)"
+    let sig = "\(verticalActive)|\(isReading)|\(isUnfoldedState)|\(hideTabs)|\(leftPageCollapsed)|\(inspectorTab)|\(isTtsPlaying)|\(isSyncing)|\(viewMode)|\(hasBlog)|\(isVideo)|\(isPickerMode)|\(isVideoFullscreen)|\(isMoreSheetOpen)|\(canStepBack)|\(hapticsEnabled)|\(themeId)"
     if !force && sig == lastBarItemsSignature {
       return
     }
@@ -969,12 +846,21 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
         continue
       }
 
+      let backBtn = makeVerticalButton(
+        symbol: "chevron.backward",
+        title: "返回上一步",
+        actionName: "back"
+      )
+      backBtn.visibilityPriority = .high
+
       if isReading {
         // Only prefer tab bar when the 5-tab bar is actually meant to be visible (unfolded inner screen);
         // on folded outer screen `hideTabs == true`, keep `.automatic` so UIKit never forces the 5-tab bar back out!
         navItem.verticalBarCompressionBehavior = hideTabs ? .automatic : .prefersTabBar
 
-        if isUnfoldedState {
+        if !isUnfoldedState || canStepBack {
+          navItem.leftBarButtonItems = [backBtn]
+        } else {
           let toggleLeft = makeVerticalButton(
             symbol: leftPageCollapsed ? "sidebar.leading" : "rectangle.split.2x1.fill",
             title: leftPageCollapsed ? "展开左页列表" : "收起左页全屏阅读",
@@ -982,14 +868,6 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
             actionName: "toggle_left_page"
           )
           navItem.leftBarButtonItems = [toggleLeft]
-        } else {
-          let backBtn = makeVerticalButton(
-            symbol: "chevron.backward",
-            title: "返回列表",
-            actionName: "back"
-          )
-          backBtn.visibilityPriority = .high
-          navItem.leftBarButtonItems = [backBtn]
         }
 
         let isInspectorOpen = !inspectorTab.isEmpty
@@ -1000,38 +878,26 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
           actionName: "toggle_ai"
         )
 
-        let moreSymbol = isTtsPlaying ? "waveform.circle.fill" : "ellipsis.circle"
-        let moreImg = UIImage(
-          systemName: moreSymbol,
-          withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: isTtsPlaying ? .semibold : .regular)
+        let moreSymbol = isMoreSheetOpen
+          ? "ellipsis.circle.fill"
+          : (isTtsPlaying ? "waveform.circle.fill" : "ellipsis.circle")
+        let moreBtn = makeVerticalButton(
+          symbol: moreSymbol,
+          title: "更多阅读与流转菜单",
+          isActive: isMoreSheetOpen || isTtsPlaying,
+          actionName: "toggle_more_sheet"
         )
-        let moreBtn = UIBarButtonItem(
-          title: "更多阅读与听书菜单",
-          image: moreImg,
-          primaryAction: nil,
-          menu: buildReadingOverflowMenu()
-        )
-        moreBtn.axisBehavior = .verticalPreferred
         moreBtn.visibilityPriority = .high
-        if isTtsPlaying {
-          moreBtn.style = .prominent
-        }
 
         navItem.rightBarButtonItems = [moreBtn, aiPanelBtn]
       } else {
-        // Browse state: 3 clean buttons (`搜索`, `收录`, `同步`), proven 0-overflow on 669pt & 678pt!
+        // Browse / Settings state: strictly <= 3 buttons (`1 + 2 = 3` when step-back active, `0 + 3 = 3` otherwise) -> 0 overflow!
         navItem.verticalBarCompressionBehavior = .prefersTabBar
-        navItem.leftBarButtonItems = []
 
         let searchBtn = makeVerticalButton(
           symbol: "magnifyingglass",
           title: "搜索与命令面板",
           actionName: "search"
-        )
-        let addBtn = makeVerticalButton(
-          symbol: "plus.circle",
-          title: "收录新网页或视频链接",
-          actionName: "add_url"
         )
         let syncBtn = makeVerticalButton(
           symbol: isSyncing ? "stop.circle.fill" : "arrow.trianglehead.2.clockwise",
@@ -1039,7 +905,19 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
           isActive: isSyncing,
           actionName: "sync"
         )
-        navItem.rightBarButtonItems = [syncBtn, addBtn, searchBtn]
+
+        if canStepBack {
+          navItem.leftBarButtonItems = [backBtn]
+          navItem.rightBarButtonItems = [syncBtn, searchBtn]
+        } else {
+          navItem.leftBarButtonItems = []
+          let addBtn = makeVerticalButton(
+            symbol: "plus.circle",
+            title: "收录新网页或视频链接",
+            actionName: "add_url"
+          )
+          navItem.rightBarButtonItems = [syncBtn, addBtn, searchBtn]
+        }
       }
     }
     setNeedsUpdateOfVerticalBarConfiguration()

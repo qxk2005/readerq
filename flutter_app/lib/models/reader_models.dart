@@ -679,6 +679,7 @@ class AppSettings {
   final bool offlineLater;
   final bool offlineArchive;
   final bool offlineFeed;
+  final bool hapticsEnabled;
 
   const AppSettings({
     this.readwiseToken,
@@ -719,6 +720,7 @@ class AppSettings {
     this.offlineLater = false,
     this.offlineArchive = false,
     this.offlineFeed = false,
+    this.hapticsEnabled = true,
   });
 
   bool get isWallpaperEnabled => wallpaperMode != 'off';
@@ -768,6 +770,7 @@ class AppSettings {
       offlineLater: j['offline_later'] == true,
       offlineArchive: j['offline_archive'] == true,
       offlineFeed: j['offline_feed'] == true,
+      hapticsEnabled: j['haptics_enabled'] != false,
     );
   }
 }

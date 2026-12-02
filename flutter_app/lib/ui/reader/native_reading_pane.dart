@@ -20,12 +20,14 @@ import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../models/reader_models.dart';
 import '../../services/ios_duo_shell_service.dart';
+import '../../services/reader_haptics.dart';
 import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
 import '../video/video_studio_pane.dart';
 import 'inspector_panels.dart';
+import 'reading_more_grid_sheet.dart';
 
 /// 120Hz Native Smart Reading Engine for ReaderQ 2.0 across all 6 terminals:
 /// - `原文精读` (`reader`): `SuperSliverList` AST + `Math.tex` + Highlight spans + Dual Selection/Picker Highlighting
@@ -72,6 +74,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
 
   // Drag Selection & Point-to-Point Highlight Picker State
   String _activeSelectionText = '';
+  int _lastSelectionHapticLen = 0;
   bool _isPickerMode = false;
   int? _pickerStartBlockIdx;
   final Set<String> _uploadingImageSrcs = <String>{};
@@ -153,6 +156,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
 
   void _setViewMode(String mode) {
     if (_viewMode != mode) {
+      ReaderHaptics.lightTap();
       setState(() => _viewMode = mode);
     }
     if (ref.read(duoReaderViewModeProvider) != mode) {
@@ -161,6 +165,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   }
 
   void _setPickerMode(bool enabled) {
+    ReaderHaptics.lightTap();
     setState(() {
       _isPickerMode = enabled;
       _pickerStartBlockIdx = null;
@@ -580,6 +585,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             locationEnd: resolved.end,
             tags: tags,
           );
+      ReaderHaptics.confirmSuccess();
       if (mounted) {
         setState(() {});
       }
@@ -706,7 +712,10 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                         children: _highlightColors.map((c) {
                           final selected = chosenColor == c.id;
                           return GestureDetector(
-                            onTap: () => setModalState(() => chosenColor = c.id),
+                            onTap: () {
+                              ReaderHaptics.selectionTick(bypassThrottle: true);
+                              setModalState(() => chosenColor = c.id);
+                            },
                             child: Container(
                               width: 28,
                               height: 28,
@@ -805,9 +814,11 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     if (tappedBlockIndex < 0 || tappedBlockIndex >= doc.blocks.length) return;
 
     if (_pickerStartBlockIdx == null) {
+      ReaderHaptics.selectionTick(bypassThrottle: true);
       setState(() => _pickerStartBlockIdx = tappedBlockIndex);
       return;
     }
+    ReaderHaptics.lightTap();
 
     final firstIdx = math.min(_pickerStartBlockIdx!, tappedBlockIndex);
     final lastIdx = math.max(_pickerStartBlockIdx!, tappedBlockIndex);
@@ -857,7 +868,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         _uploadingImageSrcs.contains(imageBlock.src)) {
       return;
     }
-    HapticFeedback.lightImpact();
+    ReaderHaptics.lightTap();
     setState(() => _uploadingImageSrcs.add(imageBlock.src));
 
     final liveDoc = ref.read(activeDocumentProvider).doc ?? doc;
@@ -1153,11 +1164,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                         style: TextStyle(fontSize: 12, color: palette.accent),
                       ),
                     ),
-                  InkWell(
-                    onTap: () => setState(() {
-                      _isPickerMode = false;
-                      _pickerStartBlockIdx = null;
-                    }),
+                    InkWell(
+                    onTap: () => _setPickerMode(false),
                     child: Padding(
                       padding: const EdgeInsets.all(4),
                       child: Icon(
@@ -1305,7 +1313,10 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
               width: 34,
               height: 34,
               padding: EdgeInsets.zero,
-              onPressed: widget.onBack,
+              onPressed: () {
+                ReaderHaptics.lightTap();
+                widget.onBack?.call();
+              },
               child: Icon(
                 LucideIcons.arrowLeft,
                 size: 17,
@@ -1383,16 +1394,11 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                   children: [
                     // Point-to-Point Highlight Picker Toggle (`点选划线` with active badge!)
                     if (_viewMode == 'reader') ...[
-                      Tooltip(
-                        message: '首尾点选划线（告别手机拖拽滑脱）',
-                        child: InkWell(
-                          onTap: () {
-                            setState(() {
-                              _isPickerMode = !_isPickerMode;
-                              _pickerStartBlockIdx = null;
-                            });
-                          },
-                          borderRadius: BorderRadius.circular(8),
+                        Tooltip(
+                          message: '首尾点选划线（告别手机拖拽滑脱）',
+                          child: InkWell(
+                            onTap: () => _setPickerMode(!_isPickerMode),
+                            borderRadius: BorderRadius.circular(8),
                           child: Container(
                             height: 32,
                             padding: const EdgeInsets.symmetric(horizontal: 9),
@@ -1627,6 +1633,32 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
               ),
             ),
           ),
+          if (MediaQuery.sizeOf(context).width < 720) ...[
+            const SizedBox(width: 4),
+            Tooltip(
+              message: '更多阅读与流转菜单',
+              child: ShadButton.outline(
+                key: const ValueKey('mobile_reader_more_btn'),
+                width: 32,
+                height: 32,
+                padding: EdgeInsets.zero,
+                onPressed: () {
+                  ReaderHaptics.lightTap();
+                  unawaited(
+                    toggleReadingMoreGridSheet(
+                      context: context,
+                      ref: ref,
+                    ),
+                  );
+                },
+                child: Icon(
+                  LucideIcons.ellipsis,
+                  size: 16,
+                  color: palette.textPrimary,
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -1998,7 +2030,15 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
 
     return SelectionArea(
       onSelectionChanged: (selectedContent) {
-        _activeSelectionText = selectedContent?.plainText ?? '';
+        final next = selectedContent?.plainText ?? '';
+        _activeSelectionText = next;
+        final nextLen = next.trim().length;
+        if (nextLen == 0) {
+          _lastSelectionHapticLen = 0;
+        } else if ((nextLen - _lastSelectionHapticLen).abs() >= 2) {
+          _lastSelectionHapticLen = nextLen;
+          ReaderHaptics.selectionTick();
+        }
       },
       contextMenuBuilder: (menuCtx, selectableRegionState) {
         return _ReaderSelectionToolbar(

@@ -13,6 +13,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../models/reader_models.dart';
 import '../../services/icloud_config_sync_service.dart';
+import '../../services/reader_haptics.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
@@ -768,7 +769,34 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       color: glassScope.enabled ? Colors.transparent : palette.background,
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final isCompactTabs = constraints.maxWidth < 760;
+          const settingsTabs = <({String id, String label, IconData icon})>[
+            (id: 'sync', label: '同步与离线', icon: LucideIcons.refreshCw),
+            (id: 'api', label: 'API 与 AI 引擎', icon: LucideIcons.cpu),
+            (
+              id: 'vault',
+              label: '阿里云 OSS 与加密保险箱',
+              icon: LucideIcons.shieldCheck,
+            ),
+            (
+              id: 'storage',
+              label: '10万级存储与旧库迁移',
+              icon: LucideIcons.database,
+            ),
+            (
+              id: 'appearance',
+              label: '外观排版与语音朗读',
+              icon: LucideIcons.palette,
+            ),
+          ];
+
+          final Widget activeTabContent = switch (_selectedTab) {
+            'api' => _buildApiAndAiTab(palette, settings),
+            'vault' => _buildOssAndVaultTab(palette),
+            'storage' =>
+              _buildStorageAndMigrationTab(palette, settings, statsAsync),
+            'appearance' => _buildAppearanceAndTtsTab(palette, settings),
+            _ => _buildSyncAndOfflineTab(palette, settings),
+          };
 
           return SingleChildScrollView(
             padding: EdgeInsets.fromLTRB(
@@ -816,47 +844,86 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                         ],
                       ),
                     ),
+                    const SizedBox(height: 14),
+
+                    FrostedGlassSurface(
+                      palette: palette,
+                      borderRadius: BorderRadius.circular(14),
+                      blurSigma: 22,
+                      opacityBoost: 0.05,
+                      padding: const EdgeInsets.all(5),
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            for (final t in settingsTabs)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 4),
+                                child: InkWell(
+                                  borderRadius: BorderRadius.circular(10),
+                                  onTap: () {
+                                    if (_selectedTab != t.id) {
+                                      ReaderHaptics.selectionTick(
+                                        bypassThrottle: true,
+                                      );
+                                      setState(() => _selectedTab = t.id);
+                                    }
+                                  },
+                                  child: AnimatedContainer(
+                                    duration:
+                                        const Duration(milliseconds: 160),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 13,
+                                      vertical: 8,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: _selectedTab == t.id
+                                          ? palette.accentSoft
+                                          : Colors.transparent,
+                                      borderRadius: BorderRadius.circular(10),
+                                      border: Border.all(
+                                        color: _selectedTab == t.id
+                                            ? palette.accent
+                                                .withValues(alpha: 0.55)
+                                            : Colors.transparent,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          t.icon,
+                                          size: 14.5,
+                                          color: _selectedTab == t.id
+                                              ? palette.accent
+                                              : palette.textSecondary,
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Text(
+                                          t.label,
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: _selectedTab == t.id
+                                                ? FontWeight.w800
+                                                : FontWeight.w600,
+                                            color: _selectedTab == t.id
+                                                ? palette.accent
+                                                : palette.textSecondary,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
                     const SizedBox(height: 16),
 
-                    ShadTabs<String>(
-                      value: _selectedTab,
-                      scrollable: isCompactTabs,
-                      gap: 18,
-                      onChanged: (v) => setState(() => _selectedTab = v),
-                      tabs: [
-                        ShadTab<String>(
-                          value: 'sync',
-                          icon: const Icon(LucideIcons.refreshCw, size: 15),
-                          content: _buildSyncAndOfflineTab(palette, settings),
-                          child: const Text('同步与离线'),
-                        ),
-                        ShadTab<String>(
-                          value: 'api',
-                          icon: const Icon(LucideIcons.cpu, size: 15),
-                          content: _buildApiAndAiTab(palette, settings),
-                          child: const Text('API 与 AI 引擎'),
-                        ),
-                        ShadTab<String>(
-                          value: 'vault',
-                          icon: const Icon(LucideIcons.shieldCheck, size: 15),
-                          content: _buildOssAndVaultTab(palette),
-                          child: const Text('阿里云 OSS 与加密保险箱'),
-                        ),
-                        ShadTab<String>(
-                          value: 'storage',
-                          icon: const Icon(LucideIcons.database, size: 15),
-                          content: _buildStorageAndMigrationTab(
-                              palette, settings, statsAsync),
-                          child: const Text('10万级存储与旧库迁移'),
-                        ),
-                        ShadTab<String>(
-                          value: 'appearance',
-                          icon: const Icon(LucideIcons.palette, size: 15),
-                          content: _buildAppearanceAndTtsTab(palette, settings),
-                          child: const Text('外观排版与语音朗读'),
-                        ),
-                      ],
-                    ),
+                    activeTabContent,
                   ],
                 ),
               ),
@@ -1037,7 +1104,13 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                         ShadButton.outline(
                           size: ShadButtonSize.sm,
                           onPressed: () => setState(() => _selectedTab = 'api'),
-                          child: const Text('前往配置 Readwise Token'),
+                          child: const Flexible(
+                            child: Text(
+                              '前往配置 Token',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
                         ),
                       ],
                     ),
@@ -2905,8 +2978,10 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                       width: cardW,
                       child: InkWell(
                         borderRadius: BorderRadius.circular(14),
-                        onTap: () =>
-                            ref.read(settingsProvider.notifier).setTheme(t.id),
+                        onTap: () {
+                          ReaderHaptics.selectionTick(bypassThrottle: true);
+                          ref.read(settingsProvider.notifier).setTheme(t.id);
+                        },
                         child: AnimatedContainer(
                           duration: const Duration(milliseconds: 180),
                           padding: const EdgeInsets.all(14),
@@ -2983,12 +3058,12 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
 
         const SizedBox(height: 16),
 
-        // Typography & TTS Speed Sliders
+        // Typography & TTS Speed Sliders + Mobile Taptic Feedback Toggle
         FrostedShadCard(
           palette: palette,
           padding: const EdgeInsets.all(22),
           title: Text(
-            '字体排版与后台听书语速',
+            '字体排版、触觉反馈与后台听书语速',
             style: TextStyle(
               fontSize: 16,
               fontWeight: FontWeight.w700,
@@ -3000,6 +3075,68 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                // Mobile Taptic / Haptic Feedback Switch
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 11,
+                  ),
+                  decoration: BoxDecoration(
+                    color: palette.surfaceElevated.withValues(alpha: 0.6),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: palette.border),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        LucideIcons.smartphone,
+                        size: 18,
+                        color: settings.hapticsEnabled
+                            ? palette.accent
+                            : palette.textMuted,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '移动端线性马达触觉反馈 (Taptic Haptics)',
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w700,
+                                color: palette.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '拖动高亮选区、点击右侧液态玻璃栏、归档文章与保存划线时提供细腻震动回馈',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: palette.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Switch.adaptive(
+                        value: settings.hapticsEnabled,
+                        activeTrackColor: palette.accent,
+                        onChanged: (val) async {
+                          ReaderHaptics.enabled = val;
+                          if (val) {
+                            ReaderHaptics.confirmSuccess();
+                          }
+                          await ref
+                              .read(settingsProvider.notifier)
+                              .updateMap({'haptics_enabled': val.toString()});
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 18),
+
                 // Serif vs Sans toggle
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,

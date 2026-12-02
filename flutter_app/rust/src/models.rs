@@ -340,6 +340,8 @@ pub struct AppSettings {
     pub offline_archive: bool,
     #[serde(default)]
     pub offline_feed: bool,
+    #[serde(default = "default_true_bool")]
+    pub haptics_enabled: bool,
 }
 
 fn default_true_bool() -> bool {
