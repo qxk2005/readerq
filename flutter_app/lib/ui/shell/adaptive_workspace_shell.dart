@@ -15,12 +15,12 @@ import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
+import '../feeds/rss_feeds_view.dart';
 import '../home/home_feed_view.dart';
 import '../library/document_list_pane.dart';
 import '../reader/duo_article_companion_cover.dart';
 import '../reader/inspector_panels.dart';
 import '../reader/native_reading_pane.dart';
-import '../review/daily_review_view.dart';
 import '../settings/settings_view.dart';
 import '../video/video_studio_pane.dart';
 import '../zen/zen_read_view.dart';
@@ -47,12 +47,12 @@ class _AdaptiveWorkspaceShellState
   double _rightPaneWidth = 350.0;
   double _duoSplitDelta = 0.0;
 
-  /// Preserves live scroll position, AST state, Zen deck & Review session across iPhone duo fold/unfold & 2-page transitions!
+  /// Preserves live scroll position, AST state, Zen deck & RSS Feeds workspace across iPhone duo fold/unfold & 2-page transitions!
   final GlobalKey _sharedDuoReaderKey = GlobalKey();
   final GlobalKey _sharedDuoHomeKey = GlobalKey();
   final GlobalKey _sharedDuoLibraryKey = GlobalKey();
   final GlobalKey _sharedDuoZenKey = GlobalKey();
-  final GlobalKey _sharedDuoReviewKey = GlobalKey();
+  final GlobalKey _sharedDuoFeedsKey = GlobalKey();
   StreamSubscription<DuoNativeCommand>? _duoCommandSub;
   AppLifecycleListener? _lifecycleListener;
   bool _didInitialDeltaSync = false;
@@ -161,11 +161,16 @@ class _AdaptiveWorkspaceShellState
       case 'select_tab':
         // Always dismiss any floating dialog/sheet/overlay first so the 5 main tabs ALWAYS respond immediately!
         _dismissAnyModalRoutes();
-        final tab = (cmd.payload['tab'] ?? 'home').toString();
+        final rawTab = (cmd.payload['tab'] ?? 'home').toString();
+        final tab = rawTab == 'feed' ? 'feeds' : rawTab;
         final prevTab = ref.read(workspaceFilterProvider).navTab;
-        ref
-            .read(workspaceFilterProvider.notifier)
-            .update((s) => s.copyWith(navTab: tab));
+        ref.read(workspaceFilterProvider.notifier).update(
+              (s) => s.copyWith(
+                navTab: tab,
+                location:
+                    (tab == 'home' && s.location == 'feed') ? 'all' : s.location,
+              ),
+            );
         ref.read(rightInspectorTabProvider.notifier).state = null;
         ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
 
@@ -174,7 +179,7 @@ class _AdaptiveWorkspaceShellState
           ref.read(activeDocumentProvider.notifier).selectDocument(null);
         } else if (tab == 'home' ||
             tab == 'zen' ||
-            tab == 'review' ||
+            tab == 'feeds' ||
             tab == 'settings') {
           // Tapping any main tab leaves current article and switches the entire inner screen to that tab.
           ref.read(activeDocumentProvider.notifier).selectDocument(null);
@@ -633,24 +638,15 @@ class _AdaptiveWorkspaceShellState
     );
   }
 
-  void _selectMainWorkspaceTab(String tab) {
+  void _selectMainWorkspaceTab(String rawTab) {
     _dismissAnyModalRoutes();
+    final tab = rawTab == 'feed' ? 'feeds' : rawTab;
     final curFilter = ref.read(workspaceFilterProvider);
     final prevTab = curFilter.navTab;
-    if (tab == 'feed') {
-      ref.read(workspaceFilterProvider.notifier).update(
-            (s) => s.copyWith(navTab: 'library', location: 'feed'),
-          );
-      ref.read(rightInspectorTabProvider.notifier).state = null;
-      if (prevTab != 'library') {
-        ref.read(activeDocumentProvider.notifier).selectDocument(null);
-      }
-      return;
-    }
     ref.read(workspaceFilterProvider.notifier).update(
           (s) => s.copyWith(
             navTab: tab,
-            location: (tab == 'library' && s.location == 'feed')
+            location: ((tab == 'library' || tab == 'home') && s.location == 'feed')
                 ? 'all'
                 : s.location,
           ),
@@ -658,7 +654,7 @@ class _AdaptiveWorkspaceShellState
     ref.read(rightInspectorTabProvider.notifier).state = null;
     if (tab == 'home' ||
         tab == 'zen' ||
-        tab == 'review' ||
+        tab == 'feeds' ||
         tab == 'settings' ||
         tab == 'highlights') {
       ref.read(activeDocumentProvider.notifier).selectDocument(null);
@@ -975,12 +971,12 @@ class _AdaptiveWorkspaceShellState
                             .selectDocument(d.id);
                       },
                     ),
-                  'review' => DailyReviewView(
-                      key: _sharedDuoReviewKey,
-                      onJumpToDocument: (docId, offset) {
+                  'feeds' => RssFeedsWorkspaceView(
+                      key: _sharedDuoFeedsKey,
+                      onOpenDocument: (d) {
                         ref
                             .read(activeDocumentProvider.notifier)
-                            .selectDocument(docId, jumpToOffset: offset);
+                            .selectDocument(d.id);
                       },
                     ),
                   'highlights' => const InspectorPanels(initialTab: 'notebook'),
@@ -1020,7 +1016,7 @@ class _AdaptiveWorkspaceShellState
   }) {
     final isFullStageOnly = (filter.navTab == 'home' ||
             filter.navTab == 'zen' ||
-            filter.navTab == 'review' ||
+            filter.navTab == 'feeds' ||
             filter.navTab == 'settings') &&
         activeDoc.selectedId == null;
 
@@ -1042,12 +1038,10 @@ class _AdaptiveWorkspaceShellState
                 ref.read(activeDocumentProvider.notifier).selectDocument(d.id);
               },
             ),
-          'review' => DailyReviewView(
-              key: _sharedDuoReviewKey,
-              onJumpToDocument: (docId, offset) {
-                ref
-                    .read(activeDocumentProvider.notifier)
-                    .selectDocument(docId, jumpToOffset: offset);
+          'feeds' => RssFeedsWorkspaceView(
+              key: _sharedDuoFeedsKey,
+              onOpenDocument: (d) {
+                ref.read(activeDocumentProvider.notifier).selectDocument(d.id);
               },
             ),
           _ => const SettingsView(),
@@ -1348,12 +1342,10 @@ class _AdaptiveWorkspaceShellState
               ref.read(activeDocumentProvider.notifier).selectDocument(d.id);
             },
           ),
-        'review' => DailyReviewView(
-            key: _sharedDuoReviewKey,
-            onJumpToDocument: (docId, offset) {
-              ref
-                  .read(activeDocumentProvider.notifier)
-                  .selectDocument(docId, jumpToOffset: offset);
+        'feeds' => RssFeedsWorkspaceView(
+            key: _sharedDuoFeedsKey,
+            onOpenDocument: (d) {
+              ref.read(activeDocumentProvider.notifier).selectDocument(d.id);
             },
           ),
         'highlights' => const InspectorPanels(initialTab: 'notebook'),
@@ -1385,7 +1377,7 @@ class _AdaptiveWorkspaceShellState
   }) {
     final isFullStageOnly = (filter.navTab == 'home' ||
             filter.navTab == 'zen' ||
-            filter.navTab == 'review' ||
+            filter.navTab == 'feeds' ||
             filter.navTab == 'settings' ||
             filter.navTab == 'highlights') &&
         activeDoc.selectedId == null;
@@ -1424,12 +1416,12 @@ class _AdaptiveWorkspaceShellState
                           .selectDocument(d.id);
                     },
                   ),
-                'review' => DailyReviewView(
-                    key: _sharedDuoReviewKey,
-                    onJumpToDocument: (docId, offset) {
+                'feeds' => RssFeedsWorkspaceView(
+                    key: _sharedDuoFeedsKey,
+                    onOpenDocument: (d) {
                       ref
                           .read(activeDocumentProvider.notifier)
-                          .selectDocument(docId, jumpToOffset: offset);
+                          .selectDocument(d.id);
                     },
                   ),
                 'highlights' => const InspectorPanels(initialTab: 'notebook'),
@@ -1643,9 +1635,9 @@ class _AdaptiveWorkspaceShellState
     required double screenWidth,
   }) {
     final isFullStageTab = filter.navTab == 'zen' ||
-        filter.navTab == 'review' ||
         filter.navTab == 'settings' ||
         filter.navTab == 'highlights' ||
+        (filter.navTab == 'feeds' && activeDoc.selectedId == null) ||
         (filter.navTab == 'home' && activeDoc.selectedId == null);
     final glassScope = MasterpieceGlassScope.of(context);
 
@@ -1665,20 +1657,27 @@ class _AdaptiveWorkspaceShellState
           if (!sidebarCollapsed && !isFullStageTab && screenWidth >= 760) ...[
             SizedBox(
               width: _docListWidth.clamp(250.0, screenWidth * 0.42),
-              child: filter.navTab == 'home'
-                  ? HomeFeedView(
-                      key: _sharedDuoHomeKey,
-                      compactTopPadding: true,
-                      onOpenDocument: (d) => ref
-                          .read(activeDocumentProvider.notifier)
-                          .selectDocument(d.id),
-                    )
-                  : DocumentListPane(
-                      key: _sharedDuoLibraryKey,
-                      onDocumentSelected: (d) => ref
-                          .read(activeDocumentProvider.notifier)
-                          .selectDocument(d.id),
-                    ),
+              child: switch (filter.navTab) {
+                'home' => HomeFeedView(
+                    key: _sharedDuoHomeKey,
+                    compactTopPadding: true,
+                    onOpenDocument: (d) => ref
+                        .read(activeDocumentProvider.notifier)
+                        .selectDocument(d.id),
+                  ),
+                'feeds' => RssFeedsWorkspaceView(
+                    key: _sharedDuoFeedsKey,
+                    onOpenDocument: (d) => ref
+                        .read(activeDocumentProvider.notifier)
+                        .selectDocument(d.id),
+                  ),
+                _ => DocumentListPane(
+                    key: _sharedDuoLibraryKey,
+                    onDocumentSelected: (d) => ref
+                        .read(activeDocumentProvider.notifier)
+                        .selectDocument(d.id),
+                  ),
+              },
             ),
             _PaneDragDivider(
               palette: palette,
@@ -1763,7 +1762,7 @@ class _AdaptiveWorkspaceShellState
                                 .read(activeDocumentProvider.notifier)
                                 .selectDocument(d.id),
                           ),
-                    'review' => activeDoc.selectedId != null
+                    'feeds' => activeDoc.selectedId != null
                         ? _buildDesktopReadingStage(
                             context: context,
                             palette: palette,
@@ -1775,11 +1774,11 @@ class _AdaptiveWorkspaceShellState
                                 .read(activeDocumentProvider.notifier)
                                 .selectDocument(null),
                           )
-                        : DailyReviewView(
-                            key: _sharedDuoReviewKey,
-                            onJumpToDocument: (docId, offset) => ref
+                        : RssFeedsWorkspaceView(
+                            key: _sharedDuoFeedsKey,
+                            onOpenDocument: (d) => ref
                                 .read(activeDocumentProvider.notifier)
-                                .selectDocument(docId, jumpToOffset: offset),
+                                .selectDocument(d.id),
                           ),
                     'settings' => const SettingsView(),
                     'highlights' =>
@@ -1991,16 +1990,16 @@ class _SideNavigationRail extends ConsumerWidget {
     final items = const [
       ('home', '首页', LucideIcons.compass),
       ('library', '文库', LucideIcons.inbox),
-      ('feed', '订阅', LucideIcons.rss),
+      ('feeds', '订阅', LucideIcons.rss),
       ('zen', '禅读', LucideIcons.sparkles),
-      ('review', '回顾', LucideIcons.flame),
       ('highlights', '笔记', LucideIcons.bookOpenCheck),
       ('settings', '设置', LucideIcons.settings),
     ];
 
     bool isItemSelected(String id) {
-      if (id == 'feed') {
-        return currentTab == 'feed' ||
+      if (id == 'feeds') {
+        return currentTab == 'feeds' ||
+            currentTab == 'feed' ||
             (currentTab == 'library' && activeLoc == 'feed');
       }
       if (id == 'library') {
@@ -2170,7 +2169,7 @@ class _CompactCapsuleBottomBar extends StatelessWidget {
       ('home', '首页', LucideIcons.compass),
       ('library', '文库', LucideIcons.inbox),
       ('zen', '禅读', LucideIcons.sparkles),
-      ('review', '回顾', LucideIcons.flame),
+      ('feeds', '订阅', LucideIcons.rss),
       ('settings', '设置', LucideIcons.settings),
     ];
 
@@ -2430,14 +2429,14 @@ class _CommandPaletteDialogState extends ConsumerState<_CommandPaletteDialog> {
         }
       ),
       (
-        '浏览 RSS 订阅源最新动态',
+        '打开 RSS 订阅源目录树与最新动态',
         'RSS',
         LucideIcons.rss,
         () {
           Navigator.pop(context);
-          ref.read(workspaceFilterProvider.notifier).update(
-                (s) => s.copyWith(navTab: 'library', location: 'feed'),
-              );
+          ref
+              .read(workspaceFilterProvider.notifier)
+              .update((s) => s.copyWith(navTab: 'feeds'));
         }
       ),
       (
@@ -2458,17 +2457,6 @@ class _CommandPaletteDialogState extends ConsumerState<_CommandPaletteDialog> {
           ref
               .read(workspaceFilterProvider.notifier)
               .update((s) => s.copyWith(navTab: 'zen'));
-        }
-      ),
-      (
-        '进入 FSRS 每日记忆回顾',
-        'Review',
-        LucideIcons.flame,
-        () {
-          Navigator.pop(context);
-          ref
-              .read(workspaceFilterProvider.notifier)
-              .update((s) => s.copyWith(navTab: 'review'));
         }
       ),
       (

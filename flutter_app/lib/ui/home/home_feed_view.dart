@@ -405,6 +405,15 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
     final palette = ref.watch(paletteProvider);
     final settings = ref.watch(settingsProvider);
     final filter = ref.watch(workspaceFilterProvider);
+    if (filter.location == 'feed') {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && ref.read(workspaceFilterProvider).location == 'feed') {
+          ref
+              .read(workspaceFilterProvider.notifier)
+              .update((s) => s.copyWith(location: 'all'));
+        }
+      });
+    }
     final listState = ref.watch(documentListProvider);
     final selectedId =
         ref.watch(activeDocumentProvider.select((s) => s.selectedId));
@@ -551,125 +560,6 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                                 ],
                               ),
                             ),
-
-                        // First-screen Dual Stream Switcher (`馆藏精选` | `RSS 订阅`) across all 6 platforms
-                        Padding(
-                          padding: EdgeInsets.fromLTRB(
-                            horizontalPad,
-                            glassScope.enabled ? 2 : 10,
-                            horizontalPad,
-                            2,
-                          ),
-                          child: Row(
-                            children: [
-                              FrostedGlassSurface(
-                                palette: palette,
-                                borderRadius: BorderRadius.circular(999),
-                                blurSigma: 22,
-                                opacityBoost: 0.08,
-                                showShadow: false,
-                                padding: const EdgeInsets.all(3),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    _HomeStreamSegmentChip(
-                                      icon: LucideIcons.compass,
-                                      label: '馆藏精选',
-                                      selected: filter.location != 'feed',
-                                      palette: palette,
-                                      onTap: () {
-                                        if (filter.location == 'feed') {
-                                          ref
-                                              .read(workspaceFilterProvider
-                                                  .notifier)
-                                              .update((s) =>
-                                                  s.copyWith(location: 'all'));
-                                          if (_scrollController.hasClients) {
-                                            _scrollController.jumpTo(0);
-                                          }
-                                        }
-                                      },
-                                    ),
-                                    const SizedBox(width: 2),
-                                    _HomeStreamSegmentChip(
-                                      icon: LucideIcons.rss,
-                                      label: 'RSS 订阅',
-                                      selected: filter.location == 'feed',
-                                      palette: palette,
-                                      onTap: () {
-                                        if (filter.location != 'feed') {
-                                          ref
-                                              .read(workspaceFilterProvider
-                                                  .notifier)
-                                              .update((s) =>
-                                                  s.copyWith(location: 'feed'));
-                                          if (_scrollController.hasClients) {
-                                            _scrollController.jumpTo(0);
-                                          }
-                                        }
-                                      },
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              if (filter.location == 'feed') ...[
-                                const SizedBox(width: 8),
-                                FrostedGlassSurface(
-                                  palette: palette,
-                                  borderRadius: BorderRadius.circular(999),
-                                  blurSigma: 20,
-                                  opacityBoost: 0.06,
-                                  showShadow: false,
-                                  child: InkWell(
-                                    borderRadius: BorderRadius.circular(999),
-                                    onTap: listState.isFetchingCloudFeed
-                                        ? null
-                                        : () => ref
-                                            .read(documentListProvider.notifier)
-                                            .refresh(forceCloudFeed: true),
-                                    child: Padding(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 11,
-                                        vertical: 6.5,
-                                      ),
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          if (listState.isFetchingCloudFeed)
-                                            SizedBox(
-                                              width: 12,
-                                              height: 12,
-                                              child: CircularProgressIndicator(
-                                                strokeWidth: 1.8,
-                                                color: palette.accent,
-                                              ),
-                                            )
-                                          else
-                                            Icon(
-                                              LucideIcons.refreshCw,
-                                              size: 12.5,
-                                              color: palette.accent,
-                                            ),
-                                          const SizedBox(width: 5),
-                                          Text(
-                                            listState.isFetchingCloudFeed
-                                                ? '正在同步最新订阅...'
-                                                : '刷新订阅',
-                                            style: TextStyle(
-                                              fontSize: 11.5,
-                                              fontWeight: FontWeight.w600,
-                                              color: palette.textPrimary,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
 
                         // Conditional slim active filter pill
                         if (hasFilters) ...[
@@ -1026,57 +916,6 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
 }
 
 /// Apple Store-style crimson-coral section header (`今日精选` / `探索馆藏`) + optional quick column pill.
-class _HomeStreamSegmentChip extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final bool selected;
-  final ReaderPalette palette;
-  final VoidCallback onTap;
-
-  const _HomeStreamSegmentChip({
-    required this.icon,
-    required this.label,
-    required this.selected,
-    required this.palette,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 160),
-        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 6),
-        decoration: BoxDecoration(
-          color: selected ? palette.accent : Colors.transparent,
-          borderRadius: BorderRadius.circular(999),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              icon,
-              size: 13.5,
-              color: selected ? palette.onAccent : palette.textSecondary,
-            ),
-            const SizedBox(width: 5),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 12.2,
-                fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
-                color: selected ? palette.onAccent : palette.textSecondary,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
 class _AppleSectionHeader extends StatelessWidget {
   final String title;
   final String? subtitle;
@@ -2064,14 +1903,21 @@ class _HomeFilterControlSheetState
                               _MetricPillCard(
                                 icon: LucideIcons.rss,
                                 label: 'RSS 订阅',
-                                value: feedCount > 0 ? '$feedCount' : '在线流',
+                                value: feedCount > 0 ? '$feedCount' : '目录树',
                                 palette: palette,
                                 compact: true,
-                                highlightAccent: filter.location == 'feed',
-                                onTap: () => ref
-                                    .read(workspaceFilterProvider.notifier)
-                                    .update(
-                                        (s) => s.copyWith(location: 'feed')),
+                                highlightAccent: false,
+                                onTap: () {
+                                  Navigator.of(context).pop();
+                                  ref
+                                      .read(workspaceFilterProvider.notifier)
+                                      .update(
+                                        (s) => s.copyWith(
+                                          navTab: 'feeds',
+                                          location: 'all',
+                                        ),
+                                      );
+                                },
                               ),
                               _MetricPillCard(
                                 icon: LucideIcons.archive,

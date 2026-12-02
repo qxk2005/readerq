@@ -2,7 +2,8 @@ use crate::compression::{compress_text, decompress_text, text_fingerprint};
 use crate::html_ast::{align_highlights_to_plain_text, parse_html_to_blocks, parse_markdown_to_blocks};
 use crate::models::{
     AppSettings, DocumentFull, DocumentMeta, DocumentQuery, Highlight, LibraryStats,
-    MigrationReport, SubtitleSegment, TagStat,
+    MigrationReport, RssDirectoryTree, RssFeedGroupNode, RssFeedSourceNode, SubtitleSegment,
+    TagStat,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -928,6 +929,10 @@ pub fn query_documents(conn: &Connection, q: &DocumentQuery) -> Result<Vec<Docum
         where_clauses.push("d.highlights_count > 0".to_string());
     }
 
+    if q.unread_only == Some(true) {
+        where_clauses.push("d.reading_progress < 0.85".to_string());
+    }
+
     sql.push_str("WHERE ");
     sql.push_str(&where_clauses.join(" AND "));
 
@@ -962,6 +967,35 @@ pub fn query_documents(conn: &Connection, q: &DocumentQuery) -> Result<Vec<Docum
                 );
             }
         }
+    }
+
+    let active_feed_filter = q
+        .feed_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+
+    if let Some(ff) = active_feed_filter {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_values), row_to_doc_meta)?;
+        let mut out = Vec::new();
+        let mut skipped = 0usize;
+        let skip_target = offset.max(0) as usize;
+        let take_target = limit.max(1) as usize;
+        for r in rows {
+            let doc = r?;
+            if matches_rss_feed_filter(&doc, ff) {
+                if skipped < skip_target {
+                    skipped += 1;
+                    continue;
+                }
+                out.push(doc);
+                if out.len() >= take_target {
+                    break;
+                }
+            }
+        }
+        return Ok(out);
     }
 
     bind_values.push(rusqlite::types::Value::Integer(limit));
@@ -2557,4 +2591,431 @@ pub fn clear_bucket_offline_bodies(conn: &mut Connection, bucket: &str) -> Resul
     )?;
     tx.commit()?;
     Ok(cleared)
+}
+
+fn extract_clean_domain(source_url: Option<&str>, url: Option<&str>) -> String {
+    for candidate in [source_url, url].into_iter().flatten() {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            if let Some(host) = parsed.host_str() {
+                let mut h = host.to_lowercase();
+                for prefix in ["www.", "m.", "mobile."] {
+                    if let Some(stripped) = h.strip_prefix(prefix) {
+                        h = stripped.to_string();
+                    }
+                }
+                if !h.is_empty() && h != "readwise.io" {
+                    return h;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn is_generic_aggregator_platform(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "youtube"
+            | "youtube.com"
+            | "youtu.be"
+            | "x"
+            | "x.com"
+            | "twitter"
+            | "twitter.com"
+            | "substack"
+            | "substack.com"
+            | "medium"
+            | "medium.com"
+            | "bilibili"
+            | "bilibili.com"
+            | "哔哩哔哩"
+            | "微信公众号"
+            | "weixin"
+            | "mp.weixin.qq.com"
+            | "reddit"
+            | "reddit.com"
+            | "zhihu"
+            | "zhihu.com"
+            | "知乎"
+            | "github"
+            | "github.com"
+            | "xiaohongshu"
+            | "小红书"
+            | "weibo"
+            | "weibo.com"
+            | "微博"
+    )
+}
+
+fn is_generic_source_label(src: &str) -> bool {
+    let lower = src.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "reader" | "rss" | "feed" | "readwise" | "reader rss" | "reader feed" | "web"
+    )
+}
+
+/// Deterministic 2-level RSS subscription classifier shared by both `get_rss_directory_tree`
+/// and `query_documents(feed_filter = ...)` so badge counts & filtered streams match 100%!
+pub fn classify_rss_feed_source(
+    category: &str,
+    site_name: Option<&str>,
+    author: Option<&str>,
+    source: Option<&str>,
+    url: Option<&str>,
+    source_url: Option<&str>,
+) -> (String, String, String, String) {
+    let domain = extract_clean_domain(source_url, url);
+    let cat_lower = category.trim().to_lowercase();
+
+    let group_key = if cat_lower == "video"
+        || domain.contains("youtube.com")
+        || domain.contains("youtu.be")
+        || domain.contains("bilibili.com")
+        || domain.contains("vimeo.com")
+    {
+        "video"
+    } else if cat_lower == "email"
+        || domain.contains("substack.com")
+        || domain.contains("beehiiv.com")
+        || domain.contains("buttondown.email")
+        || domain.contains("convertkit")
+        || domain.contains("ghost.io")
+    {
+        "newsletter"
+    } else if cat_lower == "tweet"
+        || domain.contains("x.com")
+        || domain.contains("twitter.com")
+        || domain.contains("bsky.app")
+        || domain.contains("weibo.com")
+        || domain.contains("reddit.com")
+        || domain.contains("threads.net")
+    {
+        "social"
+    } else {
+        "blog"
+    };
+
+    let site = site_name.unwrap_or("").trim();
+    let auth = author.unwrap_or("").trim();
+    let src = source.unwrap_or("").trim();
+
+    let display_title = if !site.is_empty() && !is_generic_aggregator_platform(site) {
+        site.to_string()
+    } else if !auth.is_empty() {
+        auth.to_string()
+    } else if !site.is_empty() {
+        site.to_string()
+    } else if !src.is_empty() && !is_generic_source_label(src) {
+        src.to_string()
+    } else if !domain.is_empty() {
+        domain.clone()
+    } else {
+        "未命名订阅源".to_string()
+    };
+
+    let norm_key = display_title.trim().to_lowercase();
+    let feed_key = format!("feed::{group_key}::{norm_key}");
+    (group_key.to_string(), feed_key, display_title, domain)
+}
+
+pub fn matches_rss_feed_filter(doc: &DocumentMeta, filter_key: &str) -> bool {
+    let f = filter_key.trim();
+    if f.is_empty() || f == "all" {
+        return true;
+    }
+    let (group_key, feed_key, _, _) = classify_rss_feed_source(
+        &doc.category,
+        doc.site_name.as_deref(),
+        doc.author.as_deref(),
+        doc.source.as_deref(),
+        doc.url.as_deref(),
+        doc.source_url.as_deref(),
+    );
+    if let Some(wanted_group) = f.strip_prefix("group::") {
+        return group_key == wanted_group;
+    }
+    feed_key == f
+}
+
+/// Builds the complete 2-level RSS Subscription Directory Tree (`媒体专栏 / 视频频道 / 邮件通讯 / 社交与社区 -> 各订阅源`).
+pub fn get_rss_directory_tree(conn: &Connection) -> Result<RssDirectoryTree> {
+    let exhausted: bool = conn
+        .query_row(
+            "SELECT value FROM sync_state WHERE key = 'rss_tree_exhausted'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .map(|v| v == "1")
+        .unwrap_or(false);
+
+    let mut stmt = conn.prepare(
+        "SELECT category, site_name, author, source, url, source_url,
+                reading_progress,
+                COALESCE(NULLIF(published_date, ''), NULLIF(created_at, ''), last_activity_at),
+                image_url
+         FROM documents_meta
+         WHERE parent_id IS NULL AND location = 'feed'",
+    )?;
+
+    struct AccNode {
+        feed_key: String,
+        title: String,
+        domain: String,
+        group_key: String,
+        total_count: i64,
+        unread_count: i64,
+        latest_activity_at: String,
+        sample_image_url: Option<String>,
+    }
+
+    let mut nodes: HashMap<String, AccNode> = HashMap::new();
+    let mut total_articles = 0i64;
+    let mut total_unread = 0i64;
+
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, f64>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, Option<String>>(8)?,
+        ))
+    })?;
+
+    for row in rows {
+        let (cat, site_name, author, source, url, source_url, progress, activity_at, image_url) =
+            row?;
+        total_articles += 1;
+        let is_unread = progress < 0.85;
+        if is_unread {
+            total_unread += 1;
+        }
+        let (group_key, feed_key, display_title, domain) = classify_rss_feed_source(
+            &cat,
+            site_name.as_deref(),
+            author.as_deref(),
+            source.as_deref(),
+            url.as_deref(),
+            source_url.as_deref(),
+        );
+
+        let entry = nodes.entry(feed_key.clone()).or_insert_with(|| AccNode {
+            feed_key,
+            title: display_title,
+            domain: domain.clone(),
+            group_key,
+            total_count: 0,
+            unread_count: 0,
+            latest_activity_at: activity_at.clone(),
+            sample_image_url: None,
+        });
+        entry.total_count += 1;
+        if is_unread {
+            entry.unread_count += 1;
+        }
+        if entry.domain.is_empty() && !domain.is_empty() {
+            entry.domain = domain;
+        }
+        if activity_at > entry.latest_activity_at {
+            entry.latest_activity_at = activity_at;
+        }
+        if entry.sample_image_url.is_none() {
+            if let Some(img) = image_url.filter(|s| s.trim().starts_with("http")) {
+                entry.sample_image_url = Some(img);
+            }
+        }
+    }
+
+    let total_sources = nodes.len();
+    let group_defs = [
+        ("blog", "媒体专栏与博客"),
+        ("video", "视频频道订阅"),
+        ("newsletter", "邮件通讯 Newsletters"),
+        ("social", "社交与社区动态"),
+    ];
+
+    let mut grouped: HashMap<String, Vec<RssFeedSourceNode>> = HashMap::new();
+    for (_, acc) in nodes {
+        grouped
+            .entry(acc.group_key.clone())
+            .or_default()
+            .push(RssFeedSourceNode {
+                feed_key: acc.feed_key,
+                title: acc.title,
+                domain: acc.domain,
+                group_key: acc.group_key,
+                total_count: acc.total_count,
+                unread_count: acc.unread_count,
+                latest_activity_at: acc.latest_activity_at,
+                sample_image_url: acc.sample_image_url,
+            });
+    }
+
+    let mut groups = Vec::new();
+    for (g_key, g_label) in group_defs {
+        let mut list = grouped.remove(g_key).unwrap_or_default();
+        if list.is_empty() {
+            continue;
+        }
+        list.sort_by(|a, b| {
+            b.latest_activity_at
+                .cmp(&a.latest_activity_at)
+                .then_with(|| b.unread_count.cmp(&a.unread_count))
+                .then_with(|| b.total_count.cmp(&a.total_count))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        let g_total: i64 = list.iter().map(|n| n.total_count).sum();
+        let g_unread: i64 = list.iter().map(|n| n.unread_count).sum();
+        groups.push(RssFeedGroupNode {
+            group_key: g_key.to_string(),
+            label: g_label.to_string(),
+            total_count: g_total,
+            unread_count: g_unread,
+            source_count: list.len(),
+            feeds: list,
+        });
+    }
+
+    Ok(RssDirectoryTree {
+        total_articles,
+        total_unread,
+        total_sources,
+        has_more_cloud_history: !exhausted,
+        groups,
+    })
+}
+
+#[cfg(test)]
+mod rss_tree_tests {
+    use super::*;
+
+    #[test]
+    fn test_rss_directory_tree_and_filtering() {
+        let db_path = std::env::temp_dir().join(format!(
+            "readerq_rss_tree_test_{}.db",
+            rand::random::<u64>()
+        ));
+        let mut conn = open_db(&db_path).unwrap();
+
+        let docs = vec![
+            DocumentInput {
+                id: "yt_1".into(),
+                url: Some("https://readwise.io/reader/view/yt_1".into()),
+                source_url: Some("https://www.youtube.com/watch?v=abc".into()),
+                title: Some("Deep Learning Lecture".into()),
+                author: Some("Andrej Karpathy".into()),
+                source: Some("Reader RSS".into()),
+                category: Some("video".into()),
+                location: Some("feed".into()),
+                site_name: Some("YouTube".into()),
+                word_count: Some(1200),
+                reading_time: Some("10 mins".into()),
+                created_at: Some("2026-12-02T09:00:00Z".into()),
+                updated_at: Some("2026-12-02T09:00:00Z".into()),
+                published_date: Some("2026-12-02T08:00:00Z".into()),
+                saved_at: None,
+                summary: None,
+                notes: None,
+                image_url: None,
+                parent_id: None,
+                reading_progress: Some(0.1),
+                html_content: None,
+                blog_markdown: None,
+                tags: vec![],
+            },
+            DocumentInput {
+                id: "yt_2".into(),
+                url: Some("https://readwise.io/reader/view/yt_2".into()),
+                source_url: Some("https://www.youtube.com/watch?v=def".into()),
+                title: Some("Notion 3.0 Review".into()),
+                author: Some("The Organized Notebook".into()),
+                source: Some("Reader RSS".into()),
+                category: Some("video".into()),
+                location: Some("feed".into()),
+                site_name: Some("YouTube".into()),
+                word_count: Some(800),
+                reading_time: Some("6 mins".into()),
+                created_at: Some("2026-12-02T10:00:00Z".into()),
+                updated_at: Some("2026-12-02T10:00:00Z".into()),
+                published_date: Some("2026-12-02T10:00:00Z".into()),
+                saved_at: None,
+                summary: None,
+                notes: None,
+                image_url: None,
+                parent_id: None,
+                reading_progress: Some(0.95),
+                html_content: None,
+                blog_markdown: None,
+                tags: vec![],
+            },
+            DocumentInput {
+                id: "blog_1".into(),
+                url: Some("https://www.leiphone.com/news/1".into()),
+                source_url: Some("https://www.leiphone.com/news/1".into()),
+                title: Some("AI 芯片新架构深度剖析".into()),
+                author: Some("张伟".into()),
+                source: Some("Reader RSS".into()),
+                category: Some("rss".into()),
+                location: Some("feed".into()),
+                site_name: Some("雷峰网".into()),
+                word_count: Some(3200),
+                reading_time: Some("12 mins".into()),
+                created_at: Some("2026-12-02T11:00:00Z".into()),
+                updated_at: Some("2026-12-02T11:00:00Z".into()),
+                published_date: Some("2026-12-02T11:00:00Z".into()),
+                saved_at: None,
+                summary: None,
+                notes: None,
+                image_url: None,
+                parent_id: None,
+                reading_progress: Some(0.0),
+                html_content: None,
+                blog_markdown: None,
+                tags: vec![],
+            },
+        ];
+
+        upsert_documents_batch(&mut conn, &docs).unwrap();
+        let tree = get_rss_directory_tree(&conn).unwrap();
+        assert_eq!(tree.total_articles, 3);
+        assert_eq!(tree.total_unread, 2);
+        assert_eq!(tree.total_sources, 3);
+        assert_eq!(tree.groups.len(), 2);
+
+        let video_group = tree.groups.iter().find(|g| g.group_key == "video").unwrap();
+        assert_eq!(video_group.source_count, 2);
+        assert_eq!(video_group.total_count, 2);
+        assert_eq!(video_group.unread_count, 1);
+
+        let karpathy_docs = query_documents(
+            &conn,
+            &DocumentQuery {
+                location: Some("feed".into()),
+                category: None,
+                tag: None,
+                search: None,
+                prioritize_inbox: None,
+                only_with_highlights: None,
+                feed_filter: Some("feed::video::andrej karpathy".into()),
+                unread_only: None,
+                limit: Some(50),
+                offset: Some(0),
+            },
+        )
+        .unwrap();
+        assert_eq!(karpathy_docs.len(), 1);
+        assert_eq!(karpathy_docs[0].id, "yt_1");
+        let _ = std::fs::remove_file(&db_path);
+    }
 }

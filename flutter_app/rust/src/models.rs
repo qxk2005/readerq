@@ -159,7 +159,7 @@ pub struct LibraryStats {
     pub by_category: HashMap<String, i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DocumentQuery {
     pub location: Option<String>,
     pub category: Option<String>,
@@ -167,8 +167,43 @@ pub struct DocumentQuery {
     pub search: Option<String>,
     pub prioritize_inbox: Option<bool>,
     pub only_with_highlights: Option<bool>,
+    #[serde(default)]
+    pub feed_filter: Option<String>,
+    #[serde(default)]
+    pub unread_only: Option<bool>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RssFeedSourceNode {
+    pub feed_key: String,
+    pub title: String,
+    pub domain: String,
+    pub group_key: String,
+    pub total_count: i64,
+    pub unread_count: i64,
+    pub latest_activity_at: String,
+    pub sample_image_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RssFeedGroupNode {
+    pub group_key: String,
+    pub label: String,
+    pub total_count: i64,
+    pub unread_count: i64,
+    pub source_count: usize,
+    pub feeds: Vec<RssFeedSourceNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RssDirectoryTree {
+    pub total_articles: i64,
+    pub total_unread: i64,
+    pub total_sources: usize,
+    pub has_more_cloud_history: bool,
+    pub groups: Vec<RssFeedGroupNode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

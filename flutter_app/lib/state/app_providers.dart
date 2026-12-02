@@ -1360,15 +1360,18 @@ Future<void> triageOpenDocument(
     ref.read(duoCompanionModeProvider.notifier).state = 'list';
     ref.read(workspaceFilterProvider.notifier).update(
           (s) => s.copyWith(
-            navTab: 'library',
-            location:
-                (s.location == 'archive' || s.location == 'trash') ? 'all' : s.location,
+            navTab: s.navTab == 'feeds' ? 'feeds' : 'library',
+            location: (s.location == 'archive' || s.location == 'trash')
+                ? 'all'
+                : s.location,
           ),
         );
   } else {
-    ref
-        .read(workspaceFilterProvider.notifier)
-        .update((s) => s.copyWith(navTab: 'home'));
+    ref.read(workspaceFilterProvider.notifier).update(
+          (s) => s.copyWith(
+            navTab: s.navTab == 'feeds' ? 'feeds' : 'home',
+          ),
+        );
   }
 
   await ref
@@ -1385,3 +1388,287 @@ Future<void> undoLastArchivedDocument(WidgetRef ref) async {
       .moveDocumentsOptimistic([snap.id], snap.previousLocation);
   await ref.read(activeDocumentProvider.notifier).selectDocument(snap.id);
 }
+
+// ============================================================================
+// First-Class RSS Directory Tree & Subscription Stream Workspace State
+// ============================================================================
+
+class RssWorkspaceState {
+  final RssDirectoryTree tree;
+  final String selectedFilterKey; // 'all' | 'group::<g>' | 'feed::<g>::<name>'
+  final String selectedLabel;
+  final String? selectedDomain;
+  final bool unreadOnly;
+  final String searchQuery;
+  final List<DocumentMeta> items;
+  final bool isLoading;
+  final bool isLoadingMore;
+  final bool isScanningCloud;
+  final String? scanStatusText;
+  final bool hasMore;
+  final String? error;
+
+  const RssWorkspaceState({
+    this.tree = const RssDirectoryTree(),
+    this.selectedFilterKey = 'all',
+    this.selectedLabel = '全部最新订阅',
+    this.selectedDomain,
+    this.unreadOnly = false,
+    this.searchQuery = '',
+    this.items = const [],
+    this.isLoading = true,
+    this.isLoadingMore = false,
+    this.isScanningCloud = false,
+    this.scanStatusText,
+    this.hasMore = false,
+    this.error,
+  });
+
+  RssWorkspaceState copyWith({
+    RssDirectoryTree? tree,
+    String? selectedFilterKey,
+    String? selectedLabel,
+    String? selectedDomain,
+    bool clearSelectedDomain = false,
+    bool? unreadOnly,
+    String? searchQuery,
+    List<DocumentMeta>? items,
+    bool? isLoading,
+    bool? isLoadingMore,
+    bool? isScanningCloud,
+    String? scanStatusText,
+    bool clearScanStatus = false,
+    bool? hasMore,
+    String? error,
+  }) {
+    return RssWorkspaceState(
+      tree: tree ?? this.tree,
+      selectedFilterKey: selectedFilterKey ?? this.selectedFilterKey,
+      selectedLabel: selectedLabel ?? this.selectedLabel,
+      selectedDomain:
+          clearSelectedDomain ? null : (selectedDomain ?? this.selectedDomain),
+      unreadOnly: unreadOnly ?? this.unreadOnly,
+      searchQuery: searchQuery ?? this.searchQuery,
+      items: items ?? this.items,
+      isLoading: isLoading ?? this.isLoading,
+      isLoadingMore: isLoadingMore ?? this.isLoadingMore,
+      isScanningCloud: isScanningCloud ?? this.isScanningCloud,
+      scanStatusText:
+          clearScanStatus ? null : (scanStatusText ?? this.scanStatusText),
+      hasMore: hasMore ?? this.hasMore,
+      error: error,
+    );
+  }
+}
+
+class RssWorkspaceNotifier extends StateNotifier<RssWorkspaceState> {
+  final Ref _ref;
+  int _gen = 0;
+  bool _didInitialAutoScan = false;
+  VoidCallback? _cancelScanFn;
+  static const int _pageSize = 80;
+
+  RssWorkspaceNotifier(this._ref) : super(const RssWorkspaceState());
+
+  @override
+  void dispose() {
+    _cancelScanFn?.call();
+    super.dispose();
+  }
+
+  Future<void> reloadLocal({bool silent = false}) async {
+    if (!ReaderQCoreBridge.instance.isInitialized) return;
+    final gen = ++_gen;
+    if (!silent) {
+      state = state.copyWith(isLoading: true, error: null);
+    }
+    try {
+      final treeRaw = await ReaderQCoreBridge.instance
+          .call('get_rss_directory_tree') as Map<String, dynamic>;
+      final docsRaw = await ReaderQCoreBridge.instance.call('query_documents', {
+        'location': 'feed',
+        'feed_filter': state.selectedFilterKey,
+        'unread_only': state.unreadOnly,
+        'search': state.searchQuery,
+        'limit': _pageSize,
+        'offset': 0,
+      }) as List<dynamic>;
+
+      if (!mounted || gen != _gen) return;
+      final tree = RssDirectoryTree.fromJson(treeRaw);
+      final docs = docsRaw
+          .map((e) => DocumentMeta.fromJson(e as Map<String, dynamic>))
+          .toList();
+
+      state = state.copyWith(
+        tree: tree,
+        items: docs,
+        isLoading: false,
+        hasMore: docs.length >= _pageSize,
+        error: null,
+      );
+
+      // Auto-bootstrap lightweight cloud RSS directory on first visit if local feed index is sparse
+      final hasToken =
+          (_ref.read(settingsProvider).readwiseToken ?? '').trim().isNotEmpty;
+      if (!_didInitialAutoScan &&
+          hasToken &&
+          !state.isScanningCloud &&
+          (tree.totalSources < 8 || tree.totalArticles < 150)) {
+        _didInitialAutoScan = true;
+        unawaited(scanCloudDirectory(maxPages: 5, refreshHead: true));
+      }
+    } catch (e) {
+      if (!mounted || gen != _gen) return;
+      state = state.copyWith(isLoading: false, error: e.toString());
+    }
+  }
+
+  Future<void> selectNode({
+    required String filterKey,
+    required String label,
+    String? domain,
+  }) async {
+    state = state.copyWith(
+      selectedFilterKey: filterKey,
+      selectedLabel: label,
+      selectedDomain: domain,
+      clearSelectedDomain: domain == null || domain.isEmpty,
+      isLoading: true,
+    );
+    await reloadLocal(silent: true);
+  }
+
+  Future<void> setUnreadOnly(bool val) async {
+    if (state.unreadOnly == val) return;
+    state = state.copyWith(unreadOnly: val, isLoading: true);
+    await reloadLocal(silent: true);
+  }
+
+  Future<void> setSearchQuery(String query) async {
+    if (state.searchQuery == query) return;
+    state = state.copyWith(searchQuery: query, isLoading: true);
+    await reloadLocal(silent: true);
+  }
+
+  Future<void> loadMore() async {
+    if (state.isLoading || state.isLoadingMore || !state.hasMore) return;
+    final gen = _gen;
+    state = state.copyWith(isLoadingMore: true);
+    try {
+      final raw = await ReaderQCoreBridge.instance.call('query_documents', {
+        'location': 'feed',
+        'feed_filter': state.selectedFilterKey,
+        'unread_only': state.unreadOnly,
+        'search': state.searchQuery,
+        'limit': _pageSize,
+        'offset': state.items.length,
+      }) as List<dynamic>;
+      if (!mounted || gen != _gen) return;
+      final more = raw
+          .map((e) => DocumentMeta.fromJson(e as Map<String, dynamic>))
+          .toList();
+      final existing = state.items.map((d) => d.id).toSet();
+      final merged = [
+        ...state.items,
+        ...more.where((d) => !existing.contains(d.id)),
+      ];
+      state = state.copyWith(
+        items: merged,
+        isLoadingMore: false,
+        hasMore: more.length >= _pageSize,
+      );
+    } catch (e) {
+      if (!mounted || gen != _gen) return;
+      state = state.copyWith(isLoadingMore: false, error: e.toString());
+    }
+  }
+
+  Future<void> refreshLatest() =>
+      scanCloudDirectory(maxPages: 2, refreshHead: true);
+
+  Future<void> scanMoreCloudHistory() =>
+      scanCloudDirectory(maxPages: 8, refreshHead: false);
+
+  Future<void> scanCloudDirectory({
+    int maxPages = 6,
+    bool refreshHead = true,
+  }) async {
+    if (state.isScanningCloud || !ReaderQCoreBridge.instance.isInitialized) {
+      return;
+    }
+    final task = ReaderQCoreBridge.instance.invokeStream(
+      'scan_rss_feed_directory',
+      {
+        'max_pages': maxPages,
+        'refresh_head': refreshHead,
+      },
+    );
+    _cancelScanFn = task.cancel;
+    state = state.copyWith(
+      isScanningCloud: true,
+      scanStatusText: refreshHead ? '正在同步最新 RSS 订阅源...' : '正在扫描补全云端订阅目录...',
+    );
+
+    final sub = task.events.listen((evt) {
+      if (!mounted) return;
+      final d = evt['data'] as Map<String, dynamic>? ?? const {};
+      final page = (d['page'] as num?)?.toInt() ?? 1;
+      final maxP = (d['max_pages'] as num?)?.toInt() ?? maxPages;
+      final fetched = (d['fetched'] as num?)?.toInt() ?? 0;
+      state = state.copyWith(
+        isScanningCloud: true,
+        scanStatusText: '正在扫描订阅目录 ($page/$maxP 页 · 已拉取 $fetched 篇)...',
+      );
+      unawaited(reloadLocal(silent: true));
+    });
+
+    try {
+      await task.result;
+      if (!mounted) return;
+      _ref.read(libraryRefreshTickProvider.notifier).state++;
+      await reloadLocal(silent: true);
+    } catch (e) {
+      if (mounted) {
+        state = state.copyWith(error: e.toString());
+      }
+    } finally {
+      await sub.cancel();
+      _cancelScanFn = null;
+      if (mounted) {
+        state = state.copyWith(
+          isScanningCloud: false,
+          clearScanStatus: true,
+        );
+      }
+    }
+  }
+
+  Future<void> moveFeedDocOptimistic(String docId, String targetLocation) async {
+    state = state.copyWith(
+      items: state.items.where((d) => d.id != docId).toList(),
+    );
+    await _ref
+        .read(documentListProvider.notifier)
+        .moveDocumentsOptimistic([docId], targetLocation);
+    await reloadLocal(silent: true);
+  }
+}
+
+final rssWorkspaceProvider =
+    StateNotifierProvider<RssWorkspaceNotifier, RssWorkspaceState>((ref) {
+  final notifier = RssWorkspaceNotifier(ref);
+  ref.listen<AsyncValue<Map<String, dynamic>>>(
+    coreBootstrapProvider,
+    (_, next) {
+      if (next.hasValue) {
+        notifier.reloadLocal();
+      }
+    },
+    fireImmediately: true,
+  );
+  ref.listen<int>(libraryRefreshTickProvider, (_, __) {
+    notifier.reloadLocal(silent: true);
+  });
+  return notifier;
+});

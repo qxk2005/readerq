@@ -246,6 +246,28 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
                       const SizedBox(width: 8),
                       if (filter.location == 'feed') ...[
                         Tooltip(
+                          message: '打开完整 RSS 订阅源目录树',
+                          child: ShadButton.outline(
+                            width: 36,
+                            height: 36,
+                            padding: EdgeInsets.zero,
+                            onPressed: () => ref
+                                .read(workspaceFilterProvider.notifier)
+                                .update(
+                                  (s) => s.copyWith(
+                                    navTab: 'feeds',
+                                    location: 'all',
+                                  ),
+                                ),
+                            child: Icon(
+                              LucideIcons.folderTree,
+                              size: 15,
+                              color: palette.accent,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Tooltip(
                           message: '刷新云端最新 RSS 订阅流',
                           child: ShadButton.outline(
                             width: 36,

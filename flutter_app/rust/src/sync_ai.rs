@@ -1129,6 +1129,167 @@ pub async fn fetch_feed_stream_page(
     }))
 }
 
+/// Lightweight cloud RSS subscription directory scanner (`withHtmlContent=false` by default — zero cold body bloat!).
+/// - `refresh_head == true`: pulls page 1 (newest RSS items) first so new subscriptions & posts appear immediately.
+/// - `max_pages`: scans additional historical `location=feed` pages using checkpointed `rss_tree_scan_cursor`
+///   so quieter RSS blogs/channels also appear in the complete RSS Directory Tree!
+pub async fn scan_rss_feed_directory<F>(
+    db_path: &Path,
+    max_pages: usize,
+    refresh_head: bool,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<Value>
+where
+    F: FnMut(Value),
+{
+    let has_token = {
+        let conn = open_db(db_path)?;
+        get_settings(&conn)?
+            .readwise_token
+            .map(|t| !t.trim().is_empty())
+            .unwrap_or(false)
+    };
+    if !has_token {
+        let conn = open_db(db_path)?;
+        let tree = crate::db::get_rss_directory_tree(&conn)?;
+        return Ok(json!({
+            "synced": 0,
+            "tree": tree,
+        }));
+    }
+
+    let mut total_synced = 0usize;
+    let mut pages_done = 0usize;
+    let target_pages = max_pages.clamp(1, 30);
+
+    if refresh_head && !cancel.load(Ordering::Relaxed) {
+        let head = fetch_feed_stream_page(db_path, None, cancel.clone()).await?;
+        let s = head.get("synced").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let rep_total = head.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
+        total_synced += s;
+        pages_done += 1;
+
+        let saved_scan_cursor: Option<String> = {
+            let conn = open_db(db_path)?;
+            conn.query_row(
+                "SELECT value FROM sync_state WHERE key = 'rss_tree_scan_cursor'",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+            .filter(|v: &String| !v.is_empty())
+        };
+
+        if saved_scan_cursor.is_none() {
+            let conn = open_db(db_path)?;
+            if let Some(nc) = head
+                .get("next_cursor")
+                .and_then(|v| v.as_str())
+                .filter(|c| !c.is_empty())
+            {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('rss_tree_scan_cursor', ?1)",
+                    params![nc],
+                );
+                let _ = conn.execute(
+                    "DELETE FROM sync_state WHERE key = 'rss_tree_exhausted'",
+                    [],
+                );
+            } else {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('rss_tree_exhausted', '1')",
+                    [],
+                );
+            }
+        }
+
+        on_progress(json!({
+            "phase": "rss_tree",
+            "page": pages_done,
+            "max_pages": target_pages,
+            "fetched": total_synced,
+            "total": rep_total,
+        }));
+    }
+
+    while pages_done < target_pages && !cancel.load(Ordering::Relaxed) {
+        let (scan_cursor, exhausted) = {
+            let conn = open_db(db_path)?;
+            let cur: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM sync_state WHERE key = 'rss_tree_scan_cursor'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok()
+                .filter(|v: &String| !v.is_empty());
+            let ex: bool = conn
+                .query_row(
+                    "SELECT value FROM sync_state WHERE key = 'rss_tree_exhausted'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .map(|v| v == "1")
+                .unwrap_or(false);
+            (cur, ex)
+        };
+
+        if exhausted && scan_cursor.is_none() {
+            break;
+        }
+
+        let res = fetch_feed_stream_page(db_path, scan_cursor.as_deref(), cancel.clone()).await?;
+        let s = res.get("synced").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let rep_total = res.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
+        total_synced += s;
+        pages_done += 1;
+
+        {
+            let conn = open_db(db_path)?;
+            if let Some(nc) = res
+                .get("next_cursor")
+                .and_then(|v| v.as_str())
+                .filter(|c| !c.is_empty())
+            {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('rss_tree_scan_cursor', ?1)",
+                    params![nc],
+                );
+                let _ = conn.execute(
+                    "DELETE FROM sync_state WHERE key = 'rss_tree_exhausted'",
+                    [],
+                );
+            } else {
+                let _ = conn.execute(
+                    "DELETE FROM sync_state WHERE key = 'rss_tree_scan_cursor'",
+                    [],
+                );
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('rss_tree_exhausted', '1')",
+                    [],
+                );
+            }
+        }
+
+        on_progress(json!({
+            "phase": "rss_tree",
+            "page": pages_done,
+            "max_pages": target_pages,
+            "fetched": total_synced,
+            "total": rep_total,
+        }));
+    }
+
+    let conn = open_db(db_path)?;
+    let tree = crate::db::get_rss_directory_tree(&conn)?;
+    Ok(json!({
+        "synced": total_synced,
+        "tree": tree,
+    }))
+}
+
 /// Dedicated single-bucket metadata backfill + bulk `withHtmlContent=true` offline downloader!
 /// Used when toggling ON an Offline Documents switch (`inbox | later | archive | feed`) or tapping「补齐差异」.
 pub async fn sync_bucket_offline<F>(

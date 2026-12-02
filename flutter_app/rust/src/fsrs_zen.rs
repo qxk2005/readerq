@@ -408,10 +408,7 @@ pub fn recommend_zen_cards(
     let mut candidates = query_documents(
         conn,
         &DocumentQuery {
-            location: None,
-            category: None,
             tag: focus_tag.map(|s| s.to_string()),
-            search: None,
             prioritize_inbox: Some(true),
             only_with_highlights: if explore_mode == "read" {
                 Some(true)
@@ -420,6 +417,7 @@ pub fn recommend_zen_cards(
             },
             limit: Some(300),
             offset: Some(0),
+            ..Default::default()
         },
     )?;
 
@@ -427,14 +425,10 @@ pub fn recommend_zen_cards(
         candidates = query_documents(
             conn,
             &DocumentQuery {
-                location: None,
-                category: None,
-                tag: None,
-                search: None,
                 prioritize_inbox: Some(true),
-                only_with_highlights: None,
                 limit: Some(300),
                 offset: Some(0),
+                ..Default::default()
             },
         )?;
     }

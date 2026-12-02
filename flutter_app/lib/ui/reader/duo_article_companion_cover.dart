@@ -8,6 +8,7 @@ import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
 import '../common/tag_capsule_editor.dart';
+import '../feeds/rss_feeds_view.dart';
 import '../library/document_list_pane.dart';
 import '../video/video_studio_pane.dart';
 
@@ -267,6 +268,8 @@ class _DuoArticleCompanionPaneState
   Widget build(BuildContext context) {
     final palette = ref.watch(paletteProvider);
     final activeState = ref.watch(activeDocumentProvider);
+    final navTab = ref.watch(workspaceFilterProvider.select((f) => f.navTab));
+    final isFeedsContext = navTab == 'feeds';
     final mode = ref.watch(duoCompanionModeProvider);
     final glassScope = MasterpieceGlassScope.of(context);
     final doc = activeState.doc;
@@ -275,6 +278,12 @@ class _DuoArticleCompanionPaneState
 
     // If no document is open (e.g. Library root before selection), show standard list directly
     if (activeState.selectedId == null) {
+      if (isFeedsContext) {
+        return RssFeedsWorkspaceView(
+          onOpenDocument: (d) =>
+              ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
+        );
+      }
       return DocumentListPane(
         key: widget.libraryKey,
         onDocumentSelected: (d) =>
@@ -285,7 +294,7 @@ class _DuoArticleCompanionPaneState
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Top Segmented Mode Bar (`本文封面` | `标准列表`)
+        // Top Segmented Mode Bar (`本文封面` | `标准列表 / 订阅目录`)
         Padding(
           padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
           child: Row(
@@ -319,8 +328,9 @@ class _DuoArticleCompanionPaneState
                             .state = 'cover',
                       ),
                       _buildModeSegment(
-                        label: '标准列表',
-                        icon: LucideIcons.list,
+                        label: isFeedsContext ? '订阅目录' : '标准列表',
+                        icon:
+                            isFeedsContext ? LucideIcons.rss : LucideIcons.list,
                         selected: mode == 'list',
                         palette: palette,
                         onTap: () => ref
@@ -333,7 +343,7 @@ class _DuoArticleCompanionPaneState
               ),
               const SizedBox(width: 8),
               Tooltip(
-                message: '返回全屏发现画廊',
+                message: '返回全屏画廊',
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onTap: () => ref
@@ -370,12 +380,18 @@ class _DuoArticleCompanionPaneState
 
         Expanded(
           child: mode == 'list'
-              ? DocumentListPane(
-                  key: widget.libraryKey,
-                  onDocumentSelected: (d) => ref
-                      .read(activeDocumentProvider.notifier)
-                      .selectDocument(d.id),
-                )
+              ? (isFeedsContext
+                  ? RssFeedsWorkspaceView(
+                      onOpenDocument: (d) => ref
+                          .read(activeDocumentProvider.notifier)
+                          .selectDocument(d.id),
+                    )
+                  : DocumentListPane(
+                      key: widget.libraryKey,
+                      onDocumentSelected: (d) => ref
+                          .read(activeDocumentProvider.notifier)
+                          .selectDocument(d.id),
+                    ))
               : _buildCoverPosterScroll(doc, palette, glassScope),
         ),
       ],

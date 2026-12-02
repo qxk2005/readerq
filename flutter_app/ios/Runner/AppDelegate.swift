@@ -506,7 +506,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     ("home", "发现", "safari", "safari.fill"),
     ("library", "文库", "tray.full", "tray.full.fill"),
     ("zen", "禅读", "sparkles", "sparkles"),
-    ("review", "回顾", "flame", "flame.fill"),
+    ("feeds", "订阅", "dot.radiowaves.up.forward", "dot.radiowaves.up.forward"),
     ("settings", "设置", "gearshape", "gearshape.fill"),
   ]
 

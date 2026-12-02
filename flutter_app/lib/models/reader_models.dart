@@ -771,3 +771,99 @@ class AppSettings {
     );
   }
 }
+
+class RssFeedSourceNode {
+  final String feedKey;
+  final String title;
+  final String domain;
+  final String groupKey;
+  final int totalCount;
+  final int unreadCount;
+  final String latestActivityAt;
+  final String? sampleImageUrl;
+
+  const RssFeedSourceNode({
+    required this.feedKey,
+    required this.title,
+    required this.domain,
+    required this.groupKey,
+    required this.totalCount,
+    required this.unreadCount,
+    required this.latestActivityAt,
+    this.sampleImageUrl,
+  });
+
+  factory RssFeedSourceNode.fromJson(Map<String, dynamic> j) {
+    return RssFeedSourceNode(
+      feedKey: (j['feed_key'] ?? '').toString(),
+      title: (j['title'] ?? '未命名订阅源').toString(),
+      domain: (j['domain'] ?? '').toString(),
+      groupKey: (j['group_key'] ?? 'blog').toString(),
+      totalCount: (j['total_count'] as num?)?.toInt() ?? 0,
+      unreadCount: (j['unread_count'] as num?)?.toInt() ?? 0,
+      latestActivityAt: (j['latest_activity_at'] ?? '').toString(),
+      sampleImageUrl: j['sample_image_url'] as String?,
+    );
+  }
+}
+
+class RssFeedGroupNode {
+  final String groupKey;
+  final String label;
+  final int totalCount;
+  final int unreadCount;
+  final int sourceCount;
+  final List<RssFeedSourceNode> feeds;
+
+  const RssFeedGroupNode({
+    required this.groupKey,
+    required this.label,
+    required this.totalCount,
+    required this.unreadCount,
+    required this.sourceCount,
+    required this.feeds,
+  });
+
+  factory RssFeedGroupNode.fromJson(Map<String, dynamic> j) {
+    final rawFeeds = j['feeds'] as List<dynamic>? ?? const [];
+    return RssFeedGroupNode(
+      groupKey: (j['group_key'] ?? 'blog').toString(),
+      label: (j['label'] ?? '媒体专栏与博客').toString(),
+      totalCount: (j['total_count'] as num?)?.toInt() ?? 0,
+      unreadCount: (j['unread_count'] as num?)?.toInt() ?? 0,
+      sourceCount: (j['source_count'] as num?)?.toInt() ?? rawFeeds.length,
+      feeds: rawFeeds
+          .map((e) => RssFeedSourceNode.fromJson(e as Map<String, dynamic>))
+          .toList(),
+    );
+  }
+}
+
+class RssDirectoryTree {
+  final int totalArticles;
+  final int totalUnread;
+  final int totalSources;
+  final bool hasMoreCloudHistory;
+  final List<RssFeedGroupNode> groups;
+
+  const RssDirectoryTree({
+    this.totalArticles = 0,
+    this.totalUnread = 0,
+    this.totalSources = 0,
+    this.hasMoreCloudHistory = true,
+    this.groups = const [],
+  });
+
+  factory RssDirectoryTree.fromJson(Map<String, dynamic> j) {
+    final rawGroups = j['groups'] as List<dynamic>? ?? const [];
+    return RssDirectoryTree(
+      totalArticles: (j['total_articles'] as num?)?.toInt() ?? 0,
+      totalUnread: (j['total_unread'] as num?)?.toInt() ?? 0,
+      totalSources: (j['total_sources'] as num?)?.toInt() ?? 0,
+      hasMoreCloudHistory: j['has_more_cloud_history'] != false,
+      groups: rawGroups
+          .map((e) => RssFeedGroupNode.fromJson(e as Map<String, dynamic>))
+          .toList(),
+    );
+  }
+}

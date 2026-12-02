@@ -493,129 +493,114 @@ class MasterpieceExhibitionHeader extends StatelessWidget {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: onEnterAppreciationMode,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          // Localized soft radial scrim behind bottom-left placard text — zero horizontal band edge!
-          gradient: RadialGradient(
-            center: const Alignment(-0.76, 0.56),
-            radius: 1.05,
-            stops: const [0.0, 0.56, 1.0],
-            colors: [
-              Colors.black.withValues(alpha: 0.48),
-              Colors.black.withValues(alpha: 0.18),
-              Colors.transparent,
-            ],
-          ),
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          horizontalPad + 2,
+          compact ? 168 : 118,
+          horizontalPad + 2,
+          10,
         ),
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            horizontalPad + 2,
-            compact ? 168 : 118,
-            horizontalPad + 2,
-            8,
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '今天 · $weekday',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            letterSpacing: 0.6,
-                            color: Color(0xFFEAE4DC),
-                            shadows: _ivoryShadow,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          dateHeadline,
-                          style: TextStyle(
-                            fontSize: compact ? 30 : 34,
-                            fontWeight: FontWeight.w500,
-                            fontFamily: 'Georgia',
-                            letterSpacing: 0.5,
-                            height: 1.10,
-                            color: const Color(0xFFFCFBF9),
-                            shadows: _ivoryShadow,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  // Two ultra-discreet 34pt circular frosted micro-buttons (never cover portrait center!)
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      _CircularMuseumIconButton(
-                        icon: Icons.palette_outlined,
-                        tooltip: '切换下一幅世界名画',
-                        onTap: onCycleNextArtwork,
+                      Text(
+                        '今天 · $weekday',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 0.6,
+                          color: Color(0xFFEAE4DC),
+                          shadows: _ivoryShadow,
+                        ),
                       ),
-                      const SizedBox(width: 8),
-                      _CircularMuseumIconButton(
-                        icon: Icons.tune_rounded,
-                        tooltip: '筛选、分类、标签与馆藏统计',
-                        showActiveDot: hasActiveFilters,
-                        dotColor: accentColor,
-                        onTap: onOpenFilterSheet,
+                      const SizedBox(height: 2),
+                      Text(
+                        dateHeadline,
+                        style: TextStyle(
+                          fontSize: compact ? 30 : 34,
+                          fontWeight: FontWeight.w500,
+                          fontFamily: 'Georgia',
+                          letterSpacing: 0.5,
+                          height: 1.10,
+                          color: const Color(0xFFFCFBF9),
+                          shadows: _ivoryShadow,
+                        ),
                       ),
                     ],
                   ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              Text(
-                artwork.title,
-                style: TextStyle(
-                  fontSize: compact ? 19 : 21.5,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 0.3,
-                  color: const Color(0xFFFFFFFF),
-                  shadows: _ivoryShadow,
                 ),
-              ),
-              const SizedBox(height: 3),
-              Text(
-                '${artwork.artist} · ${artwork.year}',
-                style: const TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w500,
-                  color: Color(0xFFE4DDD2),
-                  shadows: _ivoryShadow,
+                // Two ultra-discreet 34pt circular frosted micro-buttons (never cover portrait center!)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _CircularMuseumIconButton(
+                      icon: Icons.palette_outlined,
+                      tooltip: '切换下一幅世界名画',
+                      onTap: onCycleNextArtwork,
+                    ),
+                    const SizedBox(width: 8),
+                    _CircularMuseumIconButton(
+                      icon: Icons.tune_rounded,
+                      tooltip: '筛选、分类、标签与馆藏统计',
+                      showActiveDot: hasActiveFilters,
+                      dotColor: accentColor,
+                      onTap: onOpenFilterSheet,
+                    ),
+                  ],
                 ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Text(
+              artwork.title,
+              style: TextStyle(
+                fontSize: compact ? 19 : 21.5,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.3,
+                color: const Color(0xFFFFFFFF),
+                shadows: _ivoryShadow,
               ),
-              const SizedBox(height: 6),
-              Text(
-                artwork.museumNote,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 12.5,
-                  height: 1.48,
-                  color: Color(0xFFF3EEE6),
-                  shadows: _ivoryShadow,
-                ),
+            ),
+            const SizedBox(height: 3),
+            Text(
+              '${artwork.artist} · ${artwork.year}',
+              style: const TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w500,
+                color: Color(0xFFE4DDD2),
+                shadows: _ivoryShadow,
               ),
-              const SizedBox(height: 6),
-              Text(
-                '轻点画面，看全图与赏析',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w500,
-                  color: const Color(0xFFE0D8CC).withValues(alpha: 0.80),
-                  shadows: _ivoryShadow,
-                ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              artwork.museumNote,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 12.5,
+                height: 1.48,
+                color: Color(0xFFF3EEE6),
+                shadows: _ivoryShadow,
               ),
-            ],
-          ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '轻点画面，看全图与赏析',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w500,
+                color: const Color(0xFFE0D8CC).withValues(alpha: 0.84),
+                shadows: _ivoryShadow,
+              ),
+            ),
+          ],
         ),
       ),
     );

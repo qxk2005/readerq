@@ -935,6 +935,141 @@ void main() {
     // Clean up singleton video session at end of test
     VideoPlayerCoordinator.instance.releaseIfNot(null);
   });
+
+  testWidgets(
+      'Review module is replaced by 1st-class RSS Directory Tree workspace across folded & unfolded screens',
+      (WidgetTester tester) async {
+    const seededTree = RssDirectoryTree(
+      totalArticles: 3,
+      totalUnread: 2,
+      totalSources: 2,
+      hasMoreCloudHistory: true,
+      groups: [
+        RssFeedGroupNode(
+          groupKey: 'blog',
+          label: '媒体专栏与博客',
+          totalCount: 2,
+          unreadCount: 1,
+          sourceCount: 1,
+          feeds: [
+            RssFeedSourceNode(
+              feedKey: 'feed::blog::雷峰网',
+              title: '雷峰网',
+              domain: 'leiphone.com',
+              groupKey: 'blog',
+              totalCount: 2,
+              unreadCount: 1,
+              latestActivityAt: '2026-12-02T11:00:00Z',
+            ),
+          ],
+        ),
+        RssFeedGroupNode(
+          groupKey: 'video',
+          label: '视频频道订阅',
+          totalCount: 1,
+          unreadCount: 1,
+          sourceCount: 1,
+          feeds: [
+            RssFeedSourceNode(
+              feedKey: 'feed::video::andrej karpathy',
+              title: 'Andrej Karpathy',
+              domain: 'youtube.com',
+              groupKey: 'video',
+              totalCount: 1,
+              unreadCount: 1,
+              latestActivityAt: '2026-12-02T10:00:00Z',
+            ),
+          ],
+        ),
+      ],
+    );
+
+    const rssDocs = [
+      DocumentMeta(
+        id: 'rss_doc_1',
+        title: 'AI 芯片新架构深度剖析',
+        siteName: '雷峰网',
+        sourceUrl: 'https://www.leiphone.com/news/1',
+        category: 'rss',
+        location: 'feed',
+        wordCount: 2400,
+        readingProgress: 0.0,
+        lastActivityAt: '2026-12-02T11:00:00Z',
+        highlightsCount: 0,
+        hasBody: false,
+        hasBlog: false,
+        hasSubtitles: false,
+        tags: [],
+      ),
+    ];
+
+    late WidgetRef capturedRef;
+    tester.view.physicalSize = const Size(390 * 3, 844 * 3);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith((ref) async => const LibraryStats(
+                totalDocuments: 3,
+                totalHighlights: 0,
+                totalTags: 0,
+              )),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          rssWorkspaceProvider.overrideWith(
+            (ref) => _SeededRssWorkspaceNotifier(ref, seededTree, rssDocs),
+          ),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, const []),
+          ),
+        ],
+        child: Consumer(
+          builder: (context, ref, _) {
+            capturedRef = ref;
+            return const ReaderQApp();
+          },
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Bottom navigation bar has `订阅` and NO `回顾`!
+    expect(find.text('订阅'), findsOneWidget);
+    expect(find.text('回顾'), findsNothing);
+    // Home page does NOT have the duplicate `馆藏精选` / `RSS 订阅` pill
+    expect(find.text('馆藏精选'), findsNothing);
+
+    // Tap `订阅` tab on folded / compact phone -> opens 2-level RSS Directory Tree!
+    await tester.tap(find.text('订阅'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+
+    expect(find.text('目录树 2'), findsOneWidget);
+    expect(find.textContaining('媒体专栏与博客'), findsOneWidget);
+    expect(find.textContaining('视频频道订阅'), findsOneWidget);
+    expect(find.text('雷峰网'), findsOneWidget);
+    expect(find.text('Andrej Karpathy'), findsOneWidget);
+
+    // Tap `雷峰网` in the Directory Tree -> switches to stream view showing its article!
+    await tester.tap(find.text('雷峰网'));
+    await tester.pump();
+    expect(find.text('AI 芯片新架构深度剖析'), findsOneWidget);
+
+    // Switch to unfolded wide screen (951x669) -> both left RSS Directory Tree and right Stream render simultaneously!
+    tester.view.physicalSize = const Size(951 * 3, 669 * 3);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(find.text('RSS 订阅目录树'), findsOneWidget);
+    expect(find.text('Andrej Karpathy'), findsOneWidget);
+    expect(find.text('AI 芯片新架构深度剖析'), findsOneWidget);
+    expect(capturedRef.read(workspaceFilterProvider).navTab, equals('feeds'));
+  });
 }
 
 class _SeededActiveDocumentNotifier extends ActiveDocumentNotifier {
@@ -997,5 +1132,25 @@ class _SeededDocumentListNotifier extends DocumentListNotifier {
             .toList(),
       );
     }
+  }
+}
+
+class _SeededRssWorkspaceNotifier extends RssWorkspaceNotifier {
+  _SeededRssWorkspaceNotifier(
+    super.ref,
+    RssDirectoryTree seededTree,
+    List<DocumentMeta> seededDocs,
+  ) {
+    state = RssWorkspaceState(
+      tree: seededTree,
+      items: seededDocs,
+      isLoading: false,
+      hasMore: false,
+    );
+  }
+
+  @override
+  Future<void> reloadLocal({bool silent = false}) async {
+    state = state.copyWith(isLoading: false);
   }
 }

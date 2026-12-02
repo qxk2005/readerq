@@ -194,6 +194,11 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                 Ok(ok_json(crate::db::get_offline_and_sync_status(conn)?))
             });
         }
+        "get_rss_directory_tree" => {
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(crate::db::get_rss_directory_tree(conn)?))
+            });
+        }
         "get_tag_stats" => {
             return with_read_conn(db_path, |conn| Ok(ok_json(get_tag_stats(conn)?)));
         }
@@ -744,6 +749,21 @@ async fn dispatch_async(
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
             sync_ai::fetch_feed_stream_page(&db_path, cursor.as_deref(), cancel).await
+        }
+        "scan_rss_feed_directory" => {
+            let max_pages = payload
+                .get("max_pages")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(6) as usize;
+            let refresh_head = payload
+                .get("refresh_head")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            sync_ai::scan_rss_feed_directory(&db_path, max_pages, refresh_head, cancel, |prog| {
+                let evt = json!({ "event": "progress", "data": prog }).to_string();
+                callback(request_id, 0, to_c_char(evt));
+            })
+            .await
         }
         "sync_bucket_offline" => {
             let bucket = payload
@@ -1411,14 +1431,10 @@ mod tests {
         let page1 = db::query_documents(
             &conn,
             &models::DocumentQuery {
-                location: None,
-                category: None,
-                tag: None,
-                search: None,
                 prioritize_inbox: Some(true),
-                only_with_highlights: None,
                 limit: Some(50),
                 offset: Some(0),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1532,14 +1548,11 @@ mod tests {
         let by_tag = db::query_documents(
             &conn,
             &models::DocumentQuery {
-                location: None,
-                category: None,
                 tag: Some("ai智能体".to_string()),
-                search: None,
                 prioritize_inbox: Some(true),
-                only_with_highlights: None,
                 limit: Some(20),
                 offset: Some(0),
+                ..Default::default()
             },
         )
         .unwrap();

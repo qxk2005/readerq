@@ -1849,7 +1849,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             ),
           ),
           description: Text(
-            '用于十万级断点续传增量同步、保存网页链接、拉取官方每日回顾以及双向回写划线批注。',
+            '用于十万级断点续传增量同步、保存网页链接、同步 RSS 订阅源目录以及双向回写划线批注。',
             style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
           ),
           child: Padding(
@@ -2184,7 +2184,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                       enabled: !_isBusyVault,
                       icon: const Icon(LucideIcons.refreshCw, size: 15),
                       onPressed: _syncOssCloudProfile,
-                      child: const Text('立即同步禅读/回顾/进度'),
+                      child: const Text('立即同步禅读与阅读进度'),
                     ),
                   ],
                 ),
@@ -3218,7 +3218,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         ],
       ),
       description: Text(
-        '在发现、查询搜索、设置、禅读与回顾等非正文界面展示全出血世界名画，前景卡片采用随主题色温自适应的高对比光学毛玻璃；进入文章正文时自动恢复纯净护眼纸张。',
+        '在发现、文库、订阅目录树、禅读与设置等非正文界面展示全出血世界名画，前景卡片采用随主题色温自适应的高对比光学毛玻璃；进入文章正文时自动恢复纯净护眼纸张。',
         style: TextStyle(fontSize: 12.5, height: 1.48, color: palette.textSecondary),
       ),
       child: Padding(
