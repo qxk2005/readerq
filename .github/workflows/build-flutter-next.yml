@@ -1,7 +1,10 @@
-name: Build ReaderQ 2.0 Multi-Platform (Manual Dispatch)
+name: Build ReaderQ 2.0 Multi-Platform
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - 'v2.*.*'
 
 permissions:
   contents: read
@@ -19,7 +22,7 @@ jobs:
 
   build-windows:
     name: Build Windows Native (x64)
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

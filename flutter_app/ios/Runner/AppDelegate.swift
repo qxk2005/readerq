@@ -68,6 +68,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         bundle: nil
       )
 
+      #if compiler(>=6.4)
       if #available(iOS 27.1, *),
          windowScene.traitCollection.verticalBarEdge != .unspecified {
         let hostController = ReaderQDuoHostViewController(
@@ -78,6 +79,9 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
       } else {
         window.rootViewController = flutterViewController
       }
+      #else
+      window.rootViewController = flutterViewController
+      #endif
       appDelegate.window = window
     }
 
@@ -129,32 +133,38 @@ final class DuoShellBridge {
       }
       switch call.method {
       case "getInitialState":
+        #if compiler(>=6.4)
         if #available(iOS 27.1, *),
            let ctrl = self.duoControllerBox as? ReaderQDuoTabBarController {
           result(ctrl.currentMetricsPayload())
-        } else {
-          result([
-            "isVerticalBarActive": false,
-            "verticalBarEdge": "none",
-            "isUnfolded": false,
-            "width": 0.0,
-            "height": 0.0,
-          ])
+          return
         }
+        #endif
+        result([
+          "isVerticalBarActive": false,
+          "verticalBarEdge": "none",
+          "isUnfolded": false,
+          "width": 0.0,
+          "height": 0.0,
+        ])
       case "syncWorkspaceState":
+        #if compiler(>=6.4)
         if #available(iOS 27.1, *),
            let ctrl = self.duoControllerBox as? ReaderQDuoTabBarController,
            let args = call.arguments as? [String: Any] {
           ctrl.applyWorkspaceState(args)
         }
+        #endif
         result(nil)
       case "setTabBarMinimized":
+        #if compiler(>=6.4)
         if #available(iOS 27.1, *),
            let ctrl = self.duoControllerBox as? ReaderQDuoTabBarController,
            let args = call.arguments as? [String: Any],
            let minimized = args["minimized"] as? Bool {
           ctrl.applyScrollMinimization(minimized)
         }
+        #endif
         result(nil)
       case "consumePendingDeepLink":
         self.isDartDeepLinkReady = true
@@ -224,6 +234,7 @@ final class DuoShellBridge {
     }
   }
 
+  #if compiler(>=6.4)
   @available(iOS 27.1, *)
   func attachController(_ controller: ReaderQDuoTabBarController) {
     self.duoControllerBox = controller
@@ -231,11 +242,14 @@ final class DuoShellBridge {
       self?.notifyMetricsChanged()
     }
   }
+  #endif
 
   func notifyMetricsChanged() {
+    #if compiler(>=6.4)
     guard #available(iOS 27.1, *),
           let ctrl = duoControllerBox as? ReaderQDuoTabBarController else { return }
     channel?.invokeMethod("onShellMetricsChanged", arguments: ctrl.currentMetricsPayload())
+    #endif
   }
 
   func sendCommand(_ action: String, extra: [String: Any] = [:]) {
@@ -247,6 +261,7 @@ final class DuoShellBridge {
 
 // MARK: - Pass-Through Overlay & Permanent Host (Zero FlutterViewController Reparenting!)
 
+#if compiler(>=6.4)
 @available(iOS 27.1, *)
 final class DuoPassThroughSlotView: UIView {
   weak var onSafeAreaChangeOwner: ReaderQDuoHostViewController?
@@ -1038,6 +1053,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     return UIColor(red: r, green: g, blue: b, alpha: a)
   }
 }
+#endif
 
 // MARK: - Apple iCloud Synchronizable Keychain Config Sync Bridge (`ai.qiuyang.readerq/icloud_kv`)
 // Uses `kSecAttrSynchronizable = true` under shared access group `$(AppIdentifierPrefix)ai.qiuyang.readerq`
