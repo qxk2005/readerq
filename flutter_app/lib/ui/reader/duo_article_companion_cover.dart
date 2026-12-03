@@ -296,7 +296,7 @@ class _DuoArticleCompanionPaneState
       children: [
         // Top Segmented Mode Bar (`本文封面` | `标准列表 / 订阅目录`)
         Padding(
-          padding: const EdgeInsets.fromLTRB(12, 10, 8, 8),
+          padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
           child: Row(
             children: [
               Expanded(
@@ -341,7 +341,7 @@ class _DuoArticleCompanionPaneState
                   ),
                 ),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
               Tooltip(
                 message: '返回全屏画廊',
                 child: GestureDetector(
@@ -378,21 +378,35 @@ class _DuoArticleCompanionPaneState
           ),
         ),
 
+        // Fixed outer rounded glass card ending at `bottom: 12.0` — 100% pixel-aligned
+        // with `_DuoBookRightReadingStage`'s `sheetMargin: EdgeInsets.fromLTRB(4, 8, 8, 12)`!
         Expanded(
-          child: mode == 'list'
-              ? (isFeedsContext
-                  ? RssFeedsWorkspaceView(
-                      onOpenDocument: (d) => ref
-                          .read(activeDocumentProvider.notifier)
-                          .selectDocument(d.id),
-                    )
-                  : DocumentListPane(
-                      key: widget.libraryKey,
-                      onDocumentSelected: (d) => ref
-                          .read(activeDocumentProvider.notifier)
-                          .selectDocument(d.id),
-                    ))
-              : _buildCoverPosterScroll(doc, palette, glassScope),
+          child: Padding(
+            key: const ValueKey('duo_companion_bottom_aligned_card'),
+            padding: const EdgeInsets.fromLTRB(12, 0, 4, 12),
+            child: FrostedGlassSurface(
+              palette: palette,
+              blurSigma: 24,
+              opacityBoost: 0.06,
+              borderRadius: BorderRadius.circular(22),
+              padding: EdgeInsets.zero,
+              child: mode == 'list'
+                  ? (isFeedsContext
+                      ? RssFeedsWorkspaceView(
+                          forceCompactListOnly: true,
+                          onOpenDocument: (d) => ref
+                              .read(activeDocumentProvider.notifier)
+                              .selectDocument(d.id),
+                        )
+                      : DocumentListPane(
+                          key: widget.libraryKey,
+                          onDocumentSelected: (d) => ref
+                              .read(activeDocumentProvider.notifier)
+                              .selectDocument(d.id),
+                        ))
+                  : _buildCoverPosterScroll(doc, palette, glassScope),
+            ),
+          ),
         ),
       ],
     );
@@ -411,6 +425,7 @@ class _DuoArticleCompanionPaneState
         onTap: onTap,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 160),
+          padding: const EdgeInsets.symmetric(horizontal: 4),
           decoration: BoxDecoration(
             color: selected ? palette.accent : Colors.transparent,
             borderRadius: BorderRadius.circular(999),
@@ -421,16 +436,21 @@ class _DuoArticleCompanionPaneState
             children: [
               Icon(
                 icon,
-                size: 13.5,
+                size: 13,
                 color: selected ? palette.onAccent : palette.textSecondary,
               ),
-              const SizedBox(width: 5),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
-                  color: selected ? palette.onAccent : palette.textSecondary,
+              const SizedBox(width: 4),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.8,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+                    color: selected ? palette.onAccent : palette.textSecondary,
+                  ),
                 ),
               ),
             ],
@@ -460,14 +480,8 @@ class _DuoArticleCompanionPaneState
     final headers = _coverRefererHeaders(coverUrl, meta.sourceUrl ?? meta.url);
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(12, 4, 8, 24),
-      child: FrostedGlassSurface(
-        palette: palette,
-        blurSigma: 24,
-        opacityBoost: 0.06,
-        borderRadius: BorderRadius.circular(22),
-        padding: const EdgeInsets.all(16),
-        child: Column(
+      padding: const EdgeInsets.fromLTRB(14, 14, 14, 18),
+      child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             // 1. Live 16:9 Cinema Stage (for Video Articles on Unfolded Inner Screen!) or Editorial Cover Art
@@ -558,68 +572,85 @@ class _DuoArticleCompanionPaneState
             const SizedBox(height: 12),
 
             // 4. Quick Location Status Strip (`收件箱` / `稍后读` / `已归档`)
-            Row(
-              children: [
-                for (final (locId, locLabel, locIcon) in const [
-                  ('new', '收件箱', LucideIcons.inbox),
-                  ('later', '稍后读', LucideIcons.clock),
-                  ('archive', '归档', LucideIcons.archive),
-                ]) ...[
-                  if (locId != 'new') const SizedBox(width: 6),
-                  Expanded(
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () {
-                        triageOpenDocument(
-                          ref,
-                          doc: meta,
-                          targetLocation: locId,
-                          isSplitTwoPaneStage: true,
-                        );
-                      },
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(vertical: 6),
-                        decoration: BoxDecoration(
-                          color: meta.location == locId
-                              ? palette.accentSoft
-                              : palette.surfaceElevated.withValues(alpha: 0.65),
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(
-                            color: meta.location == locId
-                                ? palette.accent
-                                : palette.border,
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(
-                              locIcon,
-                              size: 12.5,
-                              color: meta.location == locId
-                                  ? palette.accent
-                                  : palette.textMuted,
+            LayoutBuilder(
+              builder: (ctx, locConstraints) {
+                final veryNarrow = locConstraints.maxWidth < 205;
+                return Row(
+                  children: [
+                    for (final (locId, locLabel, locIcon) in const [
+                      ('new', '收件箱', LucideIcons.inbox),
+                      ('later', '稍后读', LucideIcons.clock),
+                      ('archive', '归档', LucideIcons.archive),
+                    ]) ...[
+                      if (locId != 'new') const SizedBox(width: 5),
+                      Expanded(
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () {
+                            triageOpenDocument(
+                              ref,
+                              doc: meta,
+                              targetLocation: locId,
+                              isSplitTwoPaneStage: true,
+                            );
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                              vertical: 6,
                             ),
-                            const SizedBox(width: 4),
-                            Text(
-                              locLabel,
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: meta.location == locId
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
+                            decoration: BoxDecoration(
+                              color: meta.location == locId
+                                  ? palette.accentSoft
+                                  : palette.surfaceElevated
+                                      .withValues(alpha: 0.65),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
                                 color: meta.location == locId
                                     ? palette.accent
-                                    : palette.textSecondary,
+                                    : palette.border,
                               ),
                             ),
-                          ],
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (!veryNarrow) ...[
+                                    Icon(
+                                      locIcon,
+                                      size: 12.5,
+                                      color: meta.location == locId
+                                          ? palette.accent
+                                          : palette.textMuted,
+                                    ),
+                                    const SizedBox(width: 4),
+                                  ],
+                                  Text(
+                                    locLabel,
+                                    maxLines: 1,
+                                    softWrap: false,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: meta.location == locId
+                                          ? FontWeight.w700
+                                          : FontWeight.w500,
+                                      color: meta.location == locId
+                                          ? palette.accent
+                                          : palette.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
                         ),
                       ),
-                    ),
-                  ),
-                ],
-              ],
+                    ],
+                  ],
+                );
+              },
             ),
 
             const SizedBox(height: 16),
@@ -627,104 +658,124 @@ class _DuoArticleCompanionPaneState
             const SizedBox(height: 14),
 
             // 5. Interactive Document `#标签` & Metadata Quick Controls
-            Row(
+            // Uses `Wrap` with non-wrapping label so narrowing the left companion pane NEVER squeezes `本文标签` into vertical 1-char lines!
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Icon(LucideIcons.tags, size: 14, color: palette.accent),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    '本文标签',
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
-                      color: palette.textPrimary,
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(LucideIcons.tags, size: 14, color: palette.accent),
+                    const SizedBox(width: 5),
+                    Text(
+                      '本文标签',
+                      maxLines: 1,
+                      softWrap: false,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: palette.textPrimary,
+                      ),
                     ),
-                  ),
+                  ],
                 ),
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () {
-                    setState(() {
-                      _inlineTagAdderOpen = !_inlineTagAdderOpen;
-                      if (_inlineTagAdderOpen) {
-                        _quickTagCtrl.dispose();
-                        _quickTagCtrl = TagCapsuleController(
-                          initialTags: meta.tags,
-                        );
-                      }
-                    });
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 9,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: palette.accentSoft,
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          _inlineTagAdderOpen
-                              ? LucideIcons.chevronUp
-                              : LucideIcons.plus,
-                          size: 12,
-                          color: palette.accent,
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {
+                        setState(() {
+                          _inlineTagAdderOpen = !_inlineTagAdderOpen;
+                          if (_inlineTagAdderOpen) {
+                            _quickTagCtrl.dispose();
+                            _quickTagCtrl = TagCapsuleController(
+                              initialTags: meta.tags,
+                            );
+                          }
+                        });
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 4,
                         ),
-                        const SizedBox(width: 3),
-                        Text(
-                          _inlineTagAdderOpen ? '收起' : '加标签',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w700,
-                            color: palette.accent,
-                          ),
+                        decoration: BoxDecoration(
+                          color: palette.accentSoft,
+                          borderRadius: BorderRadius.circular(999),
                         ),
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => showDocumentMetadataEditorDialog(
-                    context: context,
-                    ref: ref,
-                    meta: meta,
-                    palette: palette,
-                  ),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 9,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: palette.surfaceElevated,
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: palette.border),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          LucideIcons.pencil,
-                          size: 11.5,
-                          color: palette.textSecondary,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              _inlineTagAdderOpen
+                                  ? LucideIcons.chevronUp
+                                  : LucideIcons.plus,
+                              size: 12,
+                              color: palette.accent,
+                            ),
+                            const SizedBox(width: 3),
+                            Text(
+                              _inlineTagAdderOpen ? '收起' : '加标签',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: palette.accent,
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 4),
-                        Text(
-                          '编辑元数据',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: palette.textSecondary,
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
-                  ),
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => showDocumentMetadataEditorDialog(
+                        context: context,
+                        ref: ref,
+                        meta: meta,
+                        palette: palette,
+                      ),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: palette.surfaceElevated,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: palette.border),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              LucideIcons.pencil,
+                              size: 11.5,
+                              color: palette.textSecondary,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '编辑元数据',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: palette.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -780,11 +831,15 @@ class _DuoArticleCompanionPaneState
                     children: [
                       Icon(LucideIcons.plus, size: 13.5, color: palette.accent),
                       const SizedBox(width: 6),
-                      Text(
-                        '点击为这篇文章添加第一个 #标签...',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: palette.textMuted,
+                      Expanded(
+                        child: Text(
+                          '点击为这篇文章添加第一个 #标签...',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: palette.textMuted,
+                          ),
                         ),
                       ),
                     ],
@@ -894,7 +949,6 @@ class _DuoArticleCompanionPaneState
             ],
           ],
         ),
-      ),
     );
   }
 

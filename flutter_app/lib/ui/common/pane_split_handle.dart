@@ -15,6 +15,9 @@ class GallerySplitStage extends StatefulWidget {
   final Widget firstChild;
   final Widget secondChild;
   final double fixedExtent;
+  final double minExtent;
+  final double? collapseTriggerExtent;
+  final VoidCallback? onCollapseRequested;
   final bool fixedOnRight;
   final double gutterWidth;
   final double topHitClearance;
@@ -32,6 +35,9 @@ class GallerySplitStage extends StatefulWidget {
     required this.firstChild,
     required this.secondChild,
     required this.fixedExtent,
+    this.minExtent = 120.0,
+    this.collapseTriggerExtent,
+    this.onCollapseRequested,
     this.fixedOnRight = false,
     this.gutterWidth = 10.0,
     this.topHitClearance = 56.0,
@@ -53,6 +59,7 @@ class _GallerySplitStageState extends State<GallerySplitStage> {
   bool _isHovered = false;
   bool _animateTransition = false;
   double _accumulatedTickDistance = 0.0;
+  double _virtualDragExtent = 0.0;
   double? _lastGlobalDragX;
 
   @override
@@ -67,6 +74,7 @@ class _GallerySplitStageState extends State<GallerySplitStage> {
   void _handleDragStart(DragStartDetails details) {
     if (widget.onDragDelta == null) return;
     _accumulatedTickDistance = 0.0;
+    _virtualDragExtent = widget.fixedExtent;
     _lastGlobalDragX = details.globalPosition.dx;
     setState(() {
       _isDragging = true;
@@ -86,6 +94,23 @@ class _GallerySplitStageState extends State<GallerySplitStage> {
     if (_animateTransition) {
       _animateTransition = false;
     }
+
+    // Detect intentional pull-past-minimum (slow drag OR single fast swipe) to auto-collapse!
+    final signedDeltaTowardExpand = widget.fixedOnRight ? -dx : dx;
+    _virtualDragExtent += signedDeltaTowardExpand;
+    final collapseCb = widget.onCollapseRequested;
+    final triggerW = widget.collapseTriggerExtent;
+    if (collapseCb != null &&
+        triggerW != null &&
+        signedDeltaTowardExpand < 0 &&
+        _virtualDragExtent <= triggerW - 38.0) {
+      _lastGlobalDragX = null;
+      setState(() => _isDragging = false);
+      ReaderHaptics.mediumConfirm();
+      collapseCb();
+      return;
+    }
+
     _accumulatedTickDistance += dx.abs();
     if (_accumulatedTickDistance >= 44.0) {
       _accumulatedTickDistance = 0.0;
@@ -123,9 +148,10 @@ class _GallerySplitStageState extends State<GallerySplitStage> {
       builder: (context, constraints) {
         final totalW = constraints.maxWidth;
         final totalH = constraints.maxHeight;
+        final safeMin = widget.minExtent.clamp(96.0, totalW);
         final safeMaxFixed =
-            (totalW - widget.gutterWidth - 120.0).clamp(120.0, totalW);
-        final targetExtent = widget.fixedExtent.clamp(120.0, safeMaxFixed);
+            (totalW - widget.gutterWidth - 120.0).clamp(safeMin, totalW);
+        final targetExtent = widget.fixedExtent.clamp(safeMin, safeMaxFixed);
 
         return TweenAnimationBuilder<double>(
           tween: Tween<double>(end: targetExtent),
@@ -134,7 +160,8 @@ class _GallerySplitStageState extends State<GallerySplitStage> {
               : Duration.zero,
           curve: Curves.easeOutCubic,
           builder: (context, animatedExtent, _) {
-            final resolvedExtent = animatedExtent.clamp(120.0, safeMaxFixed);
+            final resolvedExtent =
+                animatedExtent.clamp(safeMin, safeMaxFixed);
             final gutterCenterX = widget.fixedOnRight
                 ? (totalW - resolvedExtent - widget.gutterWidth * 0.5)
                 : (resolvedExtent + widget.gutterWidth * 0.5);

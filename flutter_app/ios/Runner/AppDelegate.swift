@@ -725,14 +725,16 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
       isHalfFoldedPosture = false
     case .partiallyOpen:
       hingeStatusString = "partiallyOpen"
-      // Hysteresis guard: avoid false half-fold triggers from minor ~8° hand flex near 180° flat,
-      // while immediately snapping to 50:50 book posture when genuinely bent (<= 154°) or when only status is reported!
+      // Strict physical book/tent fold hysteresis:
+      // 1) If `hinge.angle` is 0 / unmeasured (`!hasMeasuredAngle`), do NOT treat minor hand flex as half-folded!
+      // 2) Only enter 50:50 crease-lock when genuinely bent into book/laptop posture (`42°..138°`),
+      //    and exit cleanly once opened past `146°` so holding flat in hand/bed (`150°..180°`) never resets user split ratios!
       if !hasMeasuredAngle {
-        isHalfFoldedPosture = true
+        isHalfFoldedPosture = false
       } else if isHalfFoldedPosture {
-        isHalfFoldedPosture = deg < 162.0
+        isHalfFoldedPosture = deg >= 36.0 && deg < 146.0
       } else {
-        isHalfFoldedPosture = deg <= 154.0
+        isHalfFoldedPosture = deg >= 42.0 && deg <= 138.0
       }
     case .unknown:
       hingeStatusString = "unknown"

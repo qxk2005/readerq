@@ -467,7 +467,7 @@ packages:
       path: "packages/readerq_ffi"
       relative: true
     source: path
-    version: "2.0.1"
+    version: "2.0.2"
   riverpod:
     dependency: transitive
     description:

@@ -1,7 +1,7 @@
 name: readerq
 description: "ReaderQ 2.0 - 跨越 iPad / iPhone / 折叠屏 / OPPO Android / macOS / Windows 的 120Hz 原生智能阅读系统"
 publish_to: 'none'
-version: 2.0.1+20001
+version: 2.0.2+20002
 
 environment:
   sdk: ^3.6.2

@@ -5,8 +5,94 @@ import 'package:flutter/services.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../models/reader_models.dart';
 import '../../theme/reader_theme.dart';
 import 'native_latex_math.dart';
+
+/// Enriches a highlight's Markdown text with interleaved `![alt](url)` image markers
+/// when the highlight spans one or more `image` blocks in [doc] whose URLs weren't yet embedded
+/// (for instance, historical highlights where `SelectionArea` captured an image's `alt` caption text
+/// like `图 2. AI 自我改进的五种类型。` without its `![](url)` link).
+String enrichHighlightMarkdownWithDocumentImages(
+  HighlightItem hl,
+  DocumentFull? doc,
+) {
+  final raw = hl.text;
+  if (raw.trim().isEmpty || doc == null) return raw;
+
+  final blocks = hl.isAiBlogHighlight ? doc.blogBlocks : doc.blocks;
+  if (blocks.isEmpty) return raw;
+
+  String out = raw;
+  for (var idx = 0; idx < blocks.length; idx++) {
+    final b = blocks[idx];
+    if (b.kind != 'image') continue;
+    final src = b.src.trim();
+    if (src.isEmpty) continue;
+    if (out.contains(src)) continue;
+
+    final alt = b.alt.trim();
+    // 1. Exact caption line / substring match (e.g. `图 2. AI 自我改进的五种类型。`)
+    if (alt.length >= 3 && out.contains(alt) && !out.contains('![$alt](')) {
+      out = out.replaceFirst(alt, '\n![$alt]($src)\n');
+      continue;
+    }
+
+    // 2. Offset range match (`[locationStart, locationEnd)` spans across this image block)
+    final s = hl.locationStart;
+    final e = hl.locationEnd;
+    if (!hl.isAiBlogHighlight &&
+        s != null &&
+        e != null &&
+        e > s &&
+        b.charStart > s &&
+        b.charStart < e) {
+      // Try inserting right between the preceding & succeeding text blocks inside `out`
+      String? prevTail;
+      for (var p = idx - 1; p >= 0; p--) {
+        if (blocks[p].kind != 'image' &&
+            blocks[p].readableSentence.trim().isNotEmpty) {
+          final t = blocks[p].readableSentence.trim();
+          prevTail = t.length > 14 ? t.substring(t.length - 14) : t;
+          break;
+        }
+      }
+      if (prevTail != null && prevTail.isNotEmpty) {
+        final pos = out.indexOf(prevTail);
+        if (pos >= 0) {
+          final insertAt = pos + prevTail.length;
+          out =
+              '${out.substring(0, insertAt)}\n![$alt]($src)\n${out.substring(insertAt)}';
+          continue;
+        }
+      }
+      out = '$out\n\n![$alt]($src)';
+      continue;
+    }
+
+    // 3. Adjacent paragraph boundary match for captionless images (`prevTail` ... `nextHead`)
+    if (alt.isEmpty && idx > 0 && idx + 1 < blocks.length) {
+      final prevTxt = blocks[idx - 1].readableSentence.trim();
+      final nextTxt = blocks[idx + 1].readableSentence.trim();
+      if (prevTxt.length >= 8 && nextTxt.length >= 8) {
+        final prevTail =
+            prevTxt.length > 14 ? prevTxt.substring(prevTxt.length - 14) : prevTxt;
+        final nextHead =
+            nextTxt.length > 14 ? nextTxt.substring(0, 14) : nextTxt;
+        final pIdx = out.indexOf(prevTail);
+        final nIdx = pIdx >= 0
+            ? out.indexOf(nextHead, pIdx + prevTail.length)
+            : -1;
+        if (pIdx >= 0 && nIdx >= pIdx + prevTail.length && (nIdx - (pIdx + prevTail.length)) <= 16) {
+          final insertAt = pIdx + prevTail.length;
+          out =
+              '${out.substring(0, insertAt)}\n![]($src)\n${out.substring(insertAt)}';
+        }
+      }
+    }
+  }
+  return out;
+}
 
 /// Pure Flutter 120Hz Streaming-Safe GFM Markdown + LaTeX Renderer.
 /// Handles headings, horizontal rules, ordered/unordered lists (including CJK
@@ -20,6 +106,8 @@ class NativeMarkdownView extends StatelessWidget {
   final double lineHeight;
   final Color? textColorOverride;
   final bool selectable;
+  final String? sourceUrl;
+  final double maxImageHeight;
 
   const NativeMarkdownView({
     super.key,
@@ -29,6 +117,8 @@ class NativeMarkdownView extends StatelessWidget {
     this.lineHeight = 1.56,
     this.textColorOverride,
     this.selectable = true,
+    this.sourceUrl,
+    this.maxImageHeight = 280.0,
   });
 
   @override
@@ -210,6 +300,8 @@ class NativeMarkdownView extends StatelessWidget {
           alt: alt,
           url: url,
           palette: palette,
+          sourceUrl: sourceUrl,
+          maxImageHeight: maxImageHeight,
         );
 
       case _TableBlock(:final headers, :final rows):
@@ -286,6 +378,7 @@ class NativeMarkdownView extends StatelessWidget {
 
   static final RegExp _headingRe = RegExp(r'^\s{0,3}(#{1,6})\s+(.+?)\s*$');
   static final RegExp _imgLineRe = RegExp(r'^\s*!\[([^\]]*)\]\(([^)\s]+)\)\s*$');
+  static final RegExp _inlineImgSplitRe = RegExp(r'!\[([^\]]*)\]\(([^)\s]+)\)');
   static final RegExp _hrRe = RegExp(r'^\s{0,3}(?:-\s*){3,}$|^\s{0,3}(?:\*\s*){3,}$|^\s{0,3}(?:_\s*){3,}$');
   static final RegExp _fenceRe = RegExp(r'^\s{0,3}(```+|~~~+)\s*([^\s`~]*)\s*$');
   static final RegExp _ulRe = RegExp(r'^(\s*)[-*+•]\s+(.+)$');
@@ -293,9 +386,58 @@ class NativeMarkdownView extends StatelessWidget {
   static final RegExp _tableSepRe =
       RegExp(r'^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$');
 
+  List<String> _expandInlineImageLines(List<String> rawLines) {
+    final out = <String>[];
+    String? activeFenceChar;
+    int activeFenceLen = 0;
+
+    for (final line in rawLines) {
+      final fenceMatch = _fenceRe.firstMatch(line);
+      if (activeFenceChar == null && fenceMatch != null) {
+        final marker = fenceMatch.group(1)!;
+        activeFenceChar = marker[0];
+        activeFenceLen = marker.length;
+        out.add(line);
+        continue;
+      }
+      if (activeFenceChar != null) {
+        final closeCandidate = line.trim();
+        if (closeCandidate.startsWith(activeFenceChar * activeFenceLen) &&
+            closeCandidate.replaceAll(activeFenceChar, '').trim().isEmpty) {
+          activeFenceChar = null;
+          activeFenceLen = 0;
+        }
+        out.add(line);
+        continue;
+      }
+
+      if (!line.contains('![') || _imgLineRe.hasMatch(line)) {
+        out.add(line);
+        continue;
+      }
+
+      final matches = _inlineImgSplitRe.allMatches(line).toList();
+      if (matches.isEmpty) {
+        out.add(line);
+        continue;
+      }
+
+      var cursor = 0;
+      for (final m in matches) {
+        final before = line.substring(cursor, m.start).trim();
+        if (before.isNotEmpty) out.add(before);
+        out.add(line.substring(m.start, m.end).trim());
+        cursor = m.end;
+      }
+      final tail = line.substring(cursor).trim();
+      if (tail.isNotEmpty) out.add(tail);
+    }
+    return out;
+  }
+
   List<_MdBlock> _parseMarkdownBlocks(String raw) {
     final normalized = raw.replaceAll('\r\n', '\n');
-    final lines = normalized.split('\n');
+    final lines = _expandInlineImageLines(normalized.split('\n'));
     final blocks = <_MdBlock>[];
 
     var i = 0;
@@ -479,6 +621,7 @@ class NativeMarkdownView extends StatelessWidget {
         final nextTrim = next.trim();
         if (nextTrim.isEmpty ||
             _headingRe.hasMatch(next) ||
+            _imgLineRe.hasMatch(next) ||
             _hrRe.hasMatch(next) ||
             _fenceRe.hasMatch(next) ||
             nextTrim.startsWith('>') ||
@@ -782,23 +925,48 @@ class _MarkdownInlineImageCard extends StatelessWidget {
   final String alt;
   final String url;
   final ReaderPalette palette;
+  final String? sourceUrl;
+  final double maxImageHeight;
 
   const _MarkdownInlineImageCard({
     required this.alt,
     required this.url,
     required this.palette,
+    this.sourceUrl,
+    this.maxImageHeight = 280.0,
   });
 
-  static Map<String, String> _refererHeaders(String rawUrl) {
+  static Map<String, String> _refererHeaders(
+    String rawUrl,
+    String? articleSourceUrl,
+  ) {
     final lower = rawUrl.toLowerCase();
     if (lower.contains('qpic.cn') || lower.contains('qq.com')) {
-      return const {'Referer': 'https://mp.weixin.qq.com/'};
+      return const {
+        'Referer': 'https://mp.weixin.qq.com/',
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+      };
     }
     if (lower.contains('zhimg.com') || lower.contains('zhihu.com')) {
-      return const {'Referer': 'https://www.zhihu.com/'};
+      return const {
+        'Referer': 'https://www.zhihu.com/',
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+      };
     }
     if (lower.contains('hdslb.com') || lower.contains('bilibili.com')) {
-      return const {'Referer': 'https://www.bilibili.com/'};
+      return const {
+        'Referer': 'https://www.bilibili.com/',
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+      };
+    }
+    if (articleSourceUrl != null && articleSourceUrl.startsWith('http')) {
+      final uri = Uri.tryParse(articleSourceUrl);
+      if (uri != null && uri.host.isNotEmpty) {
+        return {
+          'Referer': '${uri.scheme}://${uri.host}/',
+          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+        };
+      }
     }
     return const {};
   }
@@ -814,7 +982,7 @@ class _MarkdownInlineImageCard extends StatelessWidget {
               onTap: () => Navigator.of(ctx).pop(),
               child: InteractiveViewer(
                 minScale: 0.6,
-                maxScale: 4.5,
+                maxScale: 5.0,
                 child: Center(
                   child: CachedNetworkImage(
                     imageUrl: url,
@@ -825,6 +993,34 @@ class _MarkdownInlineImageCard extends StatelessWidget {
               ),
             ),
           ),
+          if (alt.isNotEmpty)
+            Positioned(
+              left: 20,
+              right: 20,
+              bottom: 28,
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 7,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.68),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    alt,
+                    textAlign: TextAlign.center,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+              ),
+            ),
           Positioned(
             top: 24,
             right: 24,
@@ -843,48 +1039,110 @@ class _MarkdownInlineImageCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final headers = _refererHeaders(url);
+    final headers = _refererHeaders(url, sourceUrl);
     return SelectionContainer.disabled(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           GestureDetector(
+            key: ValueKey('md_inline_img_tap_$url'),
+            behavior: HitTestBehavior.opaque,
             onTap: () => _openZoom(context, headers),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(10),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 280),
-                child: CachedNetworkImage(
-                  imageUrl: url,
-                  httpHeaders: headers,
-                  fit: BoxFit.contain,
-                  placeholder: (_, __) => Container(
-                    height: 110,
-                    width: double.infinity,
-                    color: palette.surfaceElevated,
-                    alignment: Alignment.center,
-                    child: SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: palette.accent,
+            child: Stack(
+              children: [
+                Container(
+                  decoration: BoxDecoration(
+                    color: palette.surfaceElevated.withValues(alpha: 0.55),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: palette.border.withValues(alpha: 0.75),
+                    ),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxHeight: maxImageHeight),
+                    child: CachedNetworkImage(
+                      imageUrl: url,
+                      httpHeaders: headers,
+                      fit: BoxFit.contain,
+                      placeholder: (_, __) => Container(
+                        height: 104,
+                        width: double.infinity,
+                        color: palette.surfaceElevated,
+                        alignment: Alignment.center,
+                        child: SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: palette.accent,
+                          ),
+                        ),
+                      ),
+                      errorWidget: (_, __, ___) => Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: palette.surfaceElevated,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              LucideIcons.image,
+                              size: 14,
+                              color: palette.accent,
+                            ),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                alt.isNotEmpty ? alt : url,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: palette.textSecondary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
-                  errorWidget: (_, __, ___) => Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: palette.surfaceElevated,
-                      borderRadius: BorderRadius.circular(8),
+                ),
+                Positioned(
+                  right: 7,
+                  bottom: 7,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 3,
                     ),
-                    child: Text(
-                      alt.isNotEmpty ? '[图片] $alt' : url,
-                      style: TextStyle(fontSize: 12, color: palette.textMuted),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.56),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          LucideIcons.zoomIn,
+                          size: 11,
+                          color: Colors.white,
+                        ),
+                        SizedBox(width: 3),
+                        Text(
+                          '放大',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
-              ),
+              ],
             ),
           ),
           if (alt.isNotEmpty) ...[

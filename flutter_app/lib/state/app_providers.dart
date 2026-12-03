@@ -383,13 +383,19 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
   }
 
   Future<void> setUnfoldedReaderSplitRatio(double ratio) async {
-    final next = ratio.clamp(0.24, 0.58);
-    await updateMap({'unfolded_reader_split_ratio': next.toStringAsFixed(3)});
+    final next = ratio.clamp(0.16, 0.58);
+    state = state.copyWith(unfoldedReaderSplitRatio: next);
+    try {
+      await updateMap({'unfolded_reader_split_ratio': next.toStringAsFixed(3)});
+    } catch (_) {}
   }
 
   Future<void> setUnfoldedRssSplitRatio(double ratio) async {
-    final next = ratio.clamp(0.22, 0.54);
-    await updateMap({'unfolded_rss_split_ratio': next.toStringAsFixed(3)});
+    final next = ratio.clamp(0.16, 0.54);
+    state = state.copyWith(unfoldedRssSplitRatio: next);
+    try {
+      await updateMap({'unfolded_rss_split_ratio': next.toStringAsFixed(3)});
+    } catch (_) {}
   }
 }
 
@@ -417,6 +423,8 @@ final workspaceFilterProvider =
     StateProvider<WorkspaceFilter>((ref) => const WorkspaceFilter());
 
 final leftSidebarCollapsedProvider = StateProvider<bool>((ref) => false);
+final rssDirectoryCollapsedProvider = StateProvider<bool>((ref) => false);
+final secondaryListCollapsedProvider = StateProvider<bool>((ref) => false);
 
 /// `'info'` | `'notebook'` | `'ai'` | `null`
 final rightInspectorTabProvider = StateProvider<String?>((ref) => null);
@@ -431,6 +439,27 @@ final duoReaderPickerModeProvider = StateProvider<bool>((ref) => false);
 final duoSearchFocusTickProvider = StateProvider<int>((ref) => 0);
 final isReadingMoreSheetOpenProvider = StateProvider<bool>((ref) => false);
 final rssCompactPaneModeProvider = StateProvider<String>((ref) => 'tree');
+
+/// Session-persistent split overrides across widget unmount/remount (e.g. opening an RSS article & archiving back to RSS list!)
+final liveRssSplitRatioProvider = StateProvider<double?>((ref) => null);
+final halfFoldedRssDeltaProvider = StateProvider<double>((ref) => 0.0);
+final lastObservedRssHalfFoldedProvider = StateProvider<bool?>((ref) => null);
+final liveUnfoldedReaderRatioProvider = StateProvider<double?>((ref) => null);
+final halfFoldedReaderDeltaProvider = StateProvider<double>((ref) => 0.0);
+
+/// Focuses & scrolls directly to a target highlight card inside `InspectorPanels` (`划线笔记`).
+final pendingFocusHighlightIdProvider = StateProvider<String?>((ref) => null);
+
+/// Cross-mode (`reader` vs `blog`) highlight jump request when tapping `定位段落` in `划线笔记`.
+final pendingJumpHighlightRequestProvider = StateProvider<
+    ({
+      String docId,
+      String highlightId,
+      bool isAiBlog,
+      String quoteText,
+      int? charOffset,
+      int tick,
+    })?>((ref) => null);
 
 /// Tracks live modal route depth (`Dialog`, `ModalBottomSheet`, `ReadingMoreGridSheet`, etc.)
 /// so the native iOS 27 Right Vertical Bar `<` button knows when a dialog/popover can be popped!
@@ -1121,6 +1150,14 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
   }) async {
     final d = state.doc;
     if (d == null) return;
+    if (!ReaderQCoreBridge.instance.isInitialized) {
+      final optimistic = d.highlights.map((h) {
+        if (h.id != highlightId) return h;
+        return h.copyWith(note: note, color: color, tags: tags);
+      }).toList();
+      state = state.copyWith(doc: d.copyWith(highlights: optimistic));
+      return;
+    }
     final listRaw =
         await ReaderQCoreBridge.instance.call('update_highlight', {
       'id': highlightId,
@@ -1149,6 +1186,17 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
   Future<void> deleteHighlight(String highlightId) async {
     final d = state.doc;
     if (d == null) return;
+    if (!ReaderQCoreBridge.instance.isInitialized) {
+      final optimistic =
+          d.highlights.where((h) => h.id != highlightId).toList();
+      state = state.copyWith(
+        doc: d.copyWith(
+          highlights: optimistic,
+          meta: d.meta.copyWith(highlightsCount: optimistic.length),
+        ),
+      );
+      return;
+    }
     final listRaw = await ReaderQCoreBridge.instance
         .call('delete_highlight', {'id': highlightId}) as List<dynamic>;
     final updatedHls = listRaw

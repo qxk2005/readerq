@@ -255,6 +255,8 @@ class ArticleBlockModel {
 }
 
 class HighlightItem {
+  static const String kAiBlogHighlightTag = 'ai_blog';
+
   final String id;
   final String documentId;
   final String text;
@@ -288,6 +290,51 @@ class HighlightItem {
     this.fsrsDifficulty = 5,
     this.fsrsReps = 0,
   });
+
+  bool get isAiBlogHighlight =>
+      tags.any((t) => t.trim().toLowerCase() == kAiBlogHighlightTag);
+
+  List<String> get displayTags => tags
+      .where((t) => t.trim().toLowerCase() != kAiBlogHighlightTag)
+      .toList();
+
+  List<String> mergeUserTags(List<String> userTags) {
+    final cleaned = <String>[];
+    for (final raw in userTags) {
+      final t = raw.trim();
+      if (t.isEmpty || t.toLowerCase() == kAiBlogHighlightTag) continue;
+      if (!cleaned.contains(t)) cleaned.add(t);
+    }
+    if (isAiBlogHighlight) {
+      cleaned.add(kAiBlogHighlightTag);
+    }
+    return cleaned;
+  }
+
+  HighlightItem copyWith({
+    String? text,
+    String? note,
+    String? color,
+    List<String>? tags,
+  }) {
+    return HighlightItem(
+      id: id,
+      documentId: documentId,
+      text: text ?? this.text,
+      note: note ?? this.note,
+      color: color ?? this.color,
+      locationStart: locationStart,
+      locationEnd: locationEnd,
+      createdAt: createdAt,
+      tags: tags ?? this.tags,
+      documentTitle: documentTitle,
+      documentAuthor: documentAuthor,
+      sourceUrl: sourceUrl,
+      fsrsStability: fsrsStability,
+      fsrsDifficulty: fsrsDifficulty,
+      fsrsReps: fsrsReps,
+    );
+  }
 
   factory HighlightItem.fromJson(Map<String, dynamic> j) {
     return HighlightItem(
@@ -731,6 +778,61 @@ class AppSettings {
 
   bool get isWallpaperEnabled => wallpaperMode != 'off';
 
+  AppSettings copyWith({
+    String? theme,
+    double? fontSize,
+    double? readerGlassOpacity,
+    double? unfoldedReaderSplitRatio,
+    double? unfoldedRssSplitRatio,
+  }) {
+    return AppSettings(
+      readwiseToken: readwiseToken,
+      openaiApiKey: openaiApiKey,
+      openaiBaseUrl: openaiBaseUrl,
+      openaiModel: openaiModel,
+      ossRegion: ossRegion,
+      ossBucket: ossBucket,
+      ossAccessKeyId: ossAccessKeyId,
+      ossAccessKeySecret: ossAccessKeySecret,
+      ossCustomDomain: ossCustomDomain,
+      ossPathPrefix: ossPathPrefix,
+      youtubeCookie: youtubeCookie,
+      bilibiliCookie: bilibiliCookie,
+      theme: theme ?? this.theme,
+      fontSize: fontSize ?? this.fontSize,
+      lineHeight: lineHeight,
+      contentWidth: contentWidth,
+      fontFamily: fontFamily,
+      docListMode: docListMode,
+      coldCacheQuotaMb: coldCacheQuotaMb,
+      desktopMirrorAllBodies: desktopMirrorAllBodies,
+      autoAddReaderqTag: autoAddReaderqTag,
+      dailyReviewTarget: dailyReviewTarget,
+      ttsProvider: ttsProvider,
+      ttsSpeed: ttsSpeed,
+      icloudSyncEnabled: icloudSyncEnabled,
+      icloudLastSyncAt: icloudLastSyncAt,
+      icloudLastDevice: icloudLastDevice,
+      icloudAppliedMs: icloudAppliedMs,
+      wallpaperMode: wallpaperMode,
+      wallpaperId: wallpaperId,
+      wallpaperCustomPath: wallpaperCustomPath,
+      wallpaperGlassOpacity: wallpaperGlassOpacity,
+      readerGlassOpacity: readerGlassOpacity ?? this.readerGlassOpacity,
+      homeFoldedColumns: homeFoldedColumns,
+      homeUnfoldedColumns: homeUnfoldedColumns,
+      offlineInbox: offlineInbox,
+      offlineLater: offlineLater,
+      offlineArchive: offlineArchive,
+      offlineFeed: offlineFeed,
+      hapticsEnabled: hapticsEnabled,
+      unfoldedReaderSplitRatio:
+          unfoldedReaderSplitRatio ?? this.unfoldedReaderSplitRatio,
+      unfoldedRssSplitRatio:
+          unfoldedRssSplitRatio ?? this.unfoldedRssSplitRatio,
+    );
+  }
+
   factory AppSettings.fromJson(Map<String, dynamic> j) {
     return AppSettings(
       readwiseToken: j['readwise_token'] as String?,
@@ -782,10 +884,10 @@ class AppSettings {
       hapticsEnabled: j['haptics_enabled'] != false,
       unfoldedReaderSplitRatio:
           ((j['unfolded_reader_split_ratio'] as num?)?.toDouble() ?? 0.36)
-              .clamp(0.24, 0.58),
+              .clamp(0.16, 0.58),
       unfoldedRssSplitRatio:
           ((j['unfolded_rss_split_ratio'] as num?)?.toDouble() ?? 0.34)
-              .clamp(0.22, 0.54),
+              .clamp(0.16, 0.54),
     );
   }
 }

@@ -321,11 +321,13 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                                 key: const ValueKey('more_grid_picker'),
                                 icon: LucideIcons.highlighter,
                                 title: isPickerMode ? '退出点选' : '点选划线',
-                                isActive: isPickerMode && viewMode == 'reader',
+                                isActive: isPickerMode &&
+                                    (viewMode == 'reader' ||
+                                        viewMode == 'blog'),
                                 palette: palette,
                                 onTap: () {
                                   ReaderHaptics.lightTap();
-                                  if (viewMode != 'reader') {
+                                  if (viewMode == 'web') {
                                     ref
                                         .read(duoReaderViewModeProvider.notifier)
                                         .state = 'reader';

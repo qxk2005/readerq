@@ -93,9 +93,6 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
   final TextEditingController _streamSearchCtrl = TextEditingController();
   final ScrollController _streamScrollCtrl = ScrollController();
   final Set<String> _collapsedGroups = <String>{};
-  double? _liveRssSplitRatio;
-  double _halfFoldedRssDelta = 0.0;
-  bool _lastObservedHalfFolded = false;
 
   @override
   void dispose() {
@@ -166,24 +163,47 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
             );
           }
 
+          final isTreeCollapsed = ref.watch(rssDirectoryCollapsedProvider);
+          final liveRssRatio = ref.watch(liveRssSplitRatioProvider);
+          final halfFoldedRssDelta = ref.watch(halfFoldedRssDeltaProvider);
           final hinge = _findVerticalHinge(mq, constraints.biggest);
           final isHalfFolded = duoState.isHalfFolded ||
               (hinge?.state == DisplayFeatureState.postureHalfOpened);
-          if (isHalfFolded != _lastObservedHalfFolded) {
-            _lastObservedHalfFolded = isHalfFolded;
-            _halfFoldedRssDelta = 0.0;
+          final prevHalfFolded = ref.read(lastObservedRssHalfFoldedProvider);
+          if (prevHalfFolded != isHalfFolded) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) return;
+              ref.read(lastObservedRssHalfFoldedProvider.notifier).state =
+                  isHalfFolded;
+              if (prevHalfFolded != null) {
+                ref.read(halfFoldedRssDeltaProvider.notifier).state = 0.0;
+              }
+            });
+          }
+
+          final streamPane = _buildArticleStreamPane(
+            palette: palette,
+            rssState: rssState,
+            selectedDocId: selectedDocId,
+            glassScope: glassScope,
+            isCompact: false,
+            showExpandTreeButton: isTreeCollapsed,
+          );
+
+          if (isTreeCollapsed) {
+            return streamPane;
           }
 
           // Zero gutter gap (`0.0`) so the 2nd-level RSS Directory Tree docks seamlessly
           // from top (`y=0`) to bottom (`y=screenHeight`) right next to the 1st-level rail!
           const gutterWidth = 0.0;
           final contentAvailW = totalW.clamp(400.0, totalW);
-          final minTreeW = (contentAvailW * 0.24).clamp(220.0, 260.0);
+          final minTreeW = (contentAvailW * 0.17).clamp(164.0, 208.0);
           final maxTreeW =
               (contentAvailW * 0.52).clamp(minTreeW + 24.0, 500.0);
           final activeFlatRatio =
-              (_liveRssSplitRatio ?? settings.unfoldedRssSplitRatio)
-                  .clamp(0.24, 0.52);
+              (liveRssRatio ?? settings.unfoldedRssSplitRatio)
+                  .clamp(0.17, 0.52);
 
           final isMirroredLeading =
               (duoState.isUnfolded || hinge != null) && duoState.isLeading;
@@ -195,7 +215,7 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
               : (fullPhysicalW * 0.5);
 
           final treeExtent = isHalfFolded
-              ? (baseHalfFoldExtent + _halfFoldedRssDelta).clamp(
+              ? (baseHalfFoldExtent + halfFoldedRssDelta).clamp(
                   minTreeW,
                   (contentAvailW * 0.62).clamp(minTreeW, 540.0),
                 )
@@ -208,18 +228,15 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
             isCompact: false,
           );
 
-          final streamPane = _buildArticleStreamPane(
-            palette: palette,
-            rssState: rssState,
-            selectedDocId: selectedDocId,
-            glassScope: glassScope,
-            isCompact: false,
-          );
-
           return GallerySplitStage(
             palette: palette,
             fixedOnRight: isMirroredLeading,
             fixedExtent: treeExtent,
+            minExtent: minTreeW,
+            collapseTriggerExtent: minTreeW + 4.0,
+            onCollapseRequested: () {
+              ref.read(rssDirectoryCollapsedProvider.notifier).state = true;
+            },
             gutterWidth: gutterWidth,
             topHitClearance: 54.0,
             bottomHitClearance: 20.0,
@@ -227,44 +244,42 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
             handleKey: const ValueKey('rss_directory_split_handle'),
             onDragDelta: (dx) {
               final signedDx = isMirroredLeading ? -dx : dx;
-              setState(() {
-                if (isHalfFolded) {
-                  final cur = (baseHalfFoldExtent + _halfFoldedRssDelta).clamp(
-                    minTreeW,
-                    (contentAvailW * 0.62).clamp(minTreeW, 540.0),
-                  );
-                  final next = (cur + signedDx).clamp(minTreeW, maxTreeW);
-                  _halfFoldedRssDelta = next - baseHalfFoldExtent;
-                } else {
-                  final curRatio =
-                      (_liveRssSplitRatio ?? settings.unfoldedRssSplitRatio)
-                          .clamp(0.24, 0.52);
-                  final cur =
-                      (contentAvailW * curRatio).clamp(minTreeW, maxTreeW);
-                  final next = (cur + signedDx).clamp(minTreeW, maxTreeW);
-                  _liveRssSplitRatio =
-                      (next / contentAvailW).clamp(0.24, 0.52);
-                }
-              });
+              if (isHalfFolded) {
+                final curDelta = ref.read(halfFoldedRssDeltaProvider);
+                final cur = (baseHalfFoldExtent + curDelta).clamp(
+                  minTreeW,
+                  (contentAvailW * 0.62).clamp(minTreeW, 540.0),
+                );
+                final next = (cur + signedDx).clamp(minTreeW, maxTreeW);
+                ref.read(halfFoldedRssDeltaProvider.notifier).state =
+                    next - baseHalfFoldExtent;
+              } else {
+                final curRatio = (ref.read(liveRssSplitRatioProvider) ??
+                        ref.read(settingsProvider).unfoldedRssSplitRatio)
+                    .clamp(0.17, 0.52);
+                final cur =
+                    (contentAvailW * curRatio).clamp(minTreeW, maxTreeW);
+                final next = (cur + signedDx).clamp(minTreeW, maxTreeW);
+                final nextRatio = (next / contentAvailW).clamp(0.17, 0.52);
+                ref.read(liveRssSplitRatioProvider.notifier).state = nextRatio;
+              }
             },
             onDragEnd: () {
-              if (!isHalfFolded && _liveRssSplitRatio != null) {
+              final latestLive = ref.read(liveRssSplitRatioProvider);
+              if (!isHalfFolded && latestLive != null) {
                 unawaited(
                   ref
                       .read(settingsProvider.notifier)
-                      .setUnfoldedRssSplitRatio(_liveRssSplitRatio!),
+                      .setUnfoldedRssSplitRatio(latestLive),
                 );
+                ref.read(liveRssSplitRatioProvider.notifier).state = null;
               }
             },
             onDoubleTapReset: () {
-              setState(() {
-                if (isHalfFolded) {
-                  _halfFoldedRssDelta = 0.0;
-                } else {
-                  _liveRssSplitRatio = 0.34;
-                }
-              });
-              if (!isHalfFolded) {
+              if (isHalfFolded) {
+                ref.read(halfFoldedRssDeltaProvider.notifier).state = 0.0;
+              } else {
+                ref.read(liveRssSplitRatioProvider.notifier).state = null;
                 unawaited(
                   ref
                       .read(settingsProvider.notifier)
@@ -555,6 +570,35 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
                   onTap: () => ref
                       .read(rssWorkspaceProvider.notifier)
                       .refreshLatest(),
+                ),
+                const SizedBox(width: 6),
+                Tooltip(
+                  message: '收起订阅目录树',
+                  child: GestureDetector(
+                    key: const ValueKey('collapse_rss_tree_btn'),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      ReaderHaptics.lightTap();
+                      ref.read(rssDirectoryCollapsedProvider.notifier).state =
+                          true;
+                    },
+                    child: Container(
+                      width: 28,
+                      height: 28,
+                      decoration: BoxDecoration(
+                        color: palette.surfaceElevated,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: palette.border.withValues(alpha: 0.7),
+                        ),
+                      ),
+                      child: Icon(
+                        LucideIcons.panelLeftClose,
+                        size: 14,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -936,6 +980,7 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
     required String? selectedDocId,
     required MasterpieceGlassScope glassScope,
     required bool isCompact,
+    bool showExpandTreeButton = false,
   }) {
     final mq = MediaQuery.of(context);
     final isFilteredSource = rssState.selectedFilterKey != 'all';
@@ -963,6 +1008,51 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
                 children: [
                   Row(
                     children: [
+                      if (showExpandTreeButton) ...[
+                        GestureDetector(
+                          key: const ValueKey('expand_rss_tree_btn'),
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () {
+                            ReaderHaptics.lightTap();
+                            ref
+                                .read(rssDirectoryCollapsedProvider.notifier)
+                                .state = false;
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: palette.accentSoft,
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                color: palette.accent.withValues(alpha: 0.28),
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  LucideIcons.panelLeftOpen,
+                                  size: 13.5,
+                                  color: palette.accent,
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  '目录树',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                    color: palette.accent,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 9),
+                      ],
                       if (rssState.selectedDomain != null &&
                           rssState.selectedDomain!.isNotEmpty) ...[
                         _FeedFaviconAvatar(

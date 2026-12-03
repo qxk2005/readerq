@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
+import 'package:super_sliver_list/super_sliver_list.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/reader_models.dart';
@@ -57,8 +58,12 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
   // Notebook global search state (used when no doc is open or global toggle is active)
   final TextEditingController _hlSearchCtrl = TextEditingController();
   final ScrollController _hlScrollCtrl = ScrollController();
+  final ListController _hlListCtrl = ListController();
   Timer? _hlDebounce;
+  Timer? _hlFlashTimer;
   String _hlSearchQuery = '';
+  String _hlSourceFilter = 'all'; // 'all' | 'reader' | 'blog'
+  String? _flashingHighlightId;
   bool _forceGlobalNotebook = false;
   List<HighlightItem> _globalHighlights = const [];
   bool _isLoadingGlobalHls = false;
@@ -112,6 +117,7 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
         _fetchGlobalHighlights(reset: true);
       }
       _consumePendingAiPromptIfAny();
+      _consumePendingFocusHighlightIfAny();
     });
   }
 
@@ -132,12 +138,62 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
   void dispose() {
     _abortAiStream();
     _hlDebounce?.cancel();
+    _hlFlashTimer?.cancel();
     _hlScrollCtrl.removeListener(_onHighlightListScroll);
+    _hlListCtrl.dispose();
     _hlScrollCtrl.dispose();
     _hlSearchCtrl.dispose();
     _aiInputCtrl.dispose();
     _aiScrollCtrl.dispose();
     super.dispose();
+  }
+
+  void _consumePendingFocusHighlightIfAny() {
+    final targetId = ref.read(pendingFocusHighlightIdProvider);
+    if (targetId == null || targetId.isEmpty) return;
+    ref.read(pendingFocusHighlightIdProvider.notifier).state = null;
+
+    setState(() {
+      _activeTab = 'notebook';
+      _forceGlobalNotebook = false;
+      _hlSourceFilter = 'all';
+      if (_hlSearchQuery.isNotEmpty) {
+        _hlSearchQuery = '';
+        _hlSearchCtrl.clear();
+      }
+      _flashingHighlightId = targetId;
+    });
+
+    _hlFlashTimer?.cancel();
+    _hlFlashTimer = Timer(const Duration(milliseconds: 2400), () {
+      if (mounted) {
+        setState(() => _flashingHighlightId = null);
+      }
+    });
+
+    void tryJumpToTarget({required int attempt}) {
+      if (!mounted) return;
+      final doc = ref.read(activeDocumentProvider).doc;
+      if (doc == null) return;
+      final idx = doc.highlights.indexWhere((h) => h.id == targetId);
+      if (idx < 0) return;
+      if (_hlListCtrl.isAttached && _hlScrollCtrl.hasClients) {
+        _hlListCtrl.jumpToItem(
+          index: idx,
+          scrollController: _hlScrollCtrl,
+          alignment: 0.14,
+        );
+        WidgetsBinding.instance.ensureVisualUpdate();
+      } else if (attempt < 4) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          tryJumpToTarget(attempt: attempt + 1);
+        });
+      }
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      tryJumpToTarget(attempt: 0);
+    });
   }
 
   bool _isValidTab(String tab) =>
@@ -328,10 +384,10 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
   ) async {
     final openDocForContext = ref.read(activeDocumentProvider).doc;
     final noteCtrl = TextEditingController(text: hl.note);
-    final tagCapsuleCtrl = TagCapsuleController(initialTags: hl.tags);
+    final tagCapsuleCtrl = TagCapsuleController(initialTags: hl.displayTags);
     final contextTags = <String>[
       ...?openDocForContext?.meta.tags,
-      ...?openDocForContext?.highlights.expand((h) => h.tags),
+      ...?openDocForContext?.highlights.expand((h) => h.displayTags),
     ];
     String selectedColor = hl.color.isEmpty ? 'yellow' : hl.color;
 
@@ -462,7 +518,7 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
     );
 
     final newNote = noteCtrl.text.trim();
-    final newTags = tagCapsuleCtrl.finalizeTags();
+    final newTags = hl.mergeUserTags(tagCapsuleCtrl.finalizeTags());
     Future<void>.delayed(const Duration(milliseconds: 350), () {
       noteCtrl.dispose();
       tagCapsuleCtrl.dispose();
@@ -535,6 +591,14 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
       if (next != null && next.trim().isNotEmpty) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _consumePendingAiPromptIfAny();
+        });
+      }
+    });
+
+    ref.listen<String?>(pendingFocusHighlightIdProvider, (prev, next) {
+      if (next != null && next.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _consumePendingFocusHighlightIfAny();
         });
       }
     });
@@ -1121,17 +1185,29 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
   Widget _buildNotebookTab(DocumentFull? doc, ReaderPalette palette) {
     final isGlobalMode = doc == null || _forceGlobalNotebook;
 
+    final int readerCount = doc == null
+        ? 0
+        : doc.highlights.where((h) => !h.isAiBlogHighlight).length;
+    final int blogCount = doc == null
+        ? 0
+        : doc.highlights.where((h) => h.isAiBlogHighlight).length;
+
     final List<HighlightItem> displayedHighlights;
     if (isGlobalMode) {
       displayedHighlights = _globalHighlights;
     } else {
+      final bySource = switch (_hlSourceFilter) {
+        'reader' => doc.highlights.where((h) => !h.isAiBlogHighlight).toList(),
+        'blog' => doc.highlights.where((h) => h.isAiBlogHighlight).toList(),
+        _ => doc.highlights,
+      };
       final q = _hlSearchQuery.trim().toLowerCase();
       displayedHighlights = q.isEmpty
-          ? doc.highlights
-          : doc.highlights.where((h) {
+          ? bySource
+          : bySource.where((h) {
               return h.text.toLowerCase().contains(q) ||
                   h.note.toLowerCase().contains(q) ||
-                  h.tags.any((t) => t.toLowerCase().contains(q));
+                  h.displayTags.any((t) => t.toLowerCase().contains(q));
             }).toList();
     }
 
@@ -1141,6 +1217,7 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
           child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               SizedBox(
                 height: 35,
@@ -1183,18 +1260,53 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
               ),
               if (doc != null) ...[
                 const SizedBox(height: 8),
-                Row(
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    Text(
-                      isGlobalMode
-                          ? '全库高亮结果 (${displayedHighlights.length})'
-                          : '本文共 ${doc.highlights.length} 条划线',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        color: palette.textMuted,
+                    if (isGlobalMode)
+                      Text(
+                        '全库高亮结果 (${displayedHighlights.length})',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: palette.textMuted,
+                        ),
+                      )
+                    else
+                      Wrap(
+                        spacing: 5,
+                        runSpacing: 4,
+                        children: [
+                          _NotebookSourceFilterChip(
+                            key: const ValueKey('nb_filter_all'),
+                            label: '全部 ${doc.highlights.length}',
+                            selected: _hlSourceFilter == 'all',
+                            palette: palette,
+                            onTap: () =>
+                                setState(() => _hlSourceFilter = 'all'),
+                          ),
+                          _NotebookSourceFilterChip(
+                            key: const ValueKey('nb_filter_reader'),
+                            label: '原文 $readerCount',
+                            icon: LucideIcons.bookOpen,
+                            selected: _hlSourceFilter == 'reader',
+                            palette: palette,
+                            onTap: () =>
+                                setState(() => _hlSourceFilter = 'reader'),
+                          ),
+                          _NotebookSourceFilterChip(
+                            key: const ValueKey('nb_filter_blog'),
+                            label: 'AI博客 $blogCount',
+                            icon: LucideIcons.sparkles,
+                            selected: _hlSourceFilter == 'blog',
+                            palette: palette,
+                            onTap: () =>
+                                setState(() => _hlSourceFilter = 'blog'),
+                          ),
+                        ],
                       ),
-                    ),
-                    const Spacer(),
                     InkWell(
                       borderRadius: BorderRadius.circular(6),
                       onTap: () {
@@ -1253,7 +1365,7 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
                             ),
                             const SizedBox(height: 10),
                             Text(
-                              isGlobalMode ? '未检索到匹配的划线笔记' : '本文尚无划线笔记',
+                              isGlobalMode ? '未检索到匹配的划线笔记' : '当前分类尚无划线笔记',
                               style: TextStyle(
                                 fontSize: 13.5,
                                 fontWeight: FontWeight.w600,
@@ -1262,7 +1374,7 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
                             ),
                             const SizedBox(height: 6),
                             Text(
-                              '在正文中拖拽选中文字，或开启顶部「点选划线」模式即可一键摘录金句。',
+                              '在原文或 AI 博客中拖拽选中文字，或开启顶部「划线」模式即可摘录金句与图表。',
                               textAlign: TextAlign.center,
                               style: TextStyle(
                                 fontSize: 12,
@@ -1273,32 +1385,59 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
                         ),
                       ),
                     )
-                  : ListView.separated(
+                  : SuperListView.builder(
+                      listController: _hlListCtrl,
                       controller: _hlScrollCtrl,
                       padding: const EdgeInsets.all(12),
                       itemCount: displayedHighlights.length,
-                      separatorBuilder: (_, __) => const SizedBox(height: 10),
                       itemBuilder: (context, index) {
                         final hl = displayedHighlights[index];
-                        return _InspectorHighlightCard(
-                          key: ValueKey('insp_hl_${hl.id}'),
-                          hl: hl,
-                          showDocSource: isGlobalMode,
-                          palette: palette,
-                          onJump: () {
-                            ref
-                                .read(activeDocumentProvider.notifier)
-                                .selectDocument(
-                                  hl.documentId,
-                                  jumpToOffset: hl.locationStart,
-                                );
-                            if (widget.isSheet) {
-                              Navigator.of(context).maybePop();
-                            }
-                            widget.onClose?.call();
-                          },
-                          onEdit: () => _openHighlightEditDialog(hl, palette),
-                          onDelete: () => _deleteHighlightItem(hl),
+                        return Padding(
+                          padding: EdgeInsets.only(
+                            bottom: index == displayedHighlights.length - 1
+                                ? 0
+                                : 10,
+                          ),
+                          child: _InspectorHighlightCard(
+                            key: ValueKey('insp_hl_${hl.id}'),
+                            hl: hl,
+                            doc: isGlobalMode ? null : doc,
+                            isFocusedFlash: _flashingHighlightId == hl.id,
+                            showDocSource: isGlobalMode,
+                            palette: palette,
+                            onJump: () {
+                              if (doc == null ||
+                                  doc.meta.id != hl.documentId) {
+                                ref
+                                    .read(activeDocumentProvider.notifier)
+                                    .selectDocument(
+                                      hl.documentId,
+                                      jumpToOffset: hl.isAiBlogHighlight
+                                          ? null
+                                          : hl.locationStart,
+                                    );
+                              }
+                              ref
+                                  .read(
+                                    pendingJumpHighlightRequestProvider
+                                        .notifier,
+                                  )
+                                  .state = (
+                                docId: hl.documentId,
+                                highlightId: hl.id,
+                                isAiBlog: hl.isAiBlogHighlight,
+                                quoteText: hl.text,
+                                charOffset: hl.locationStart,
+                                tick: DateTime.now().microsecondsSinceEpoch,
+                              );
+                              if (widget.isSheet) {
+                                Navigator.of(context).maybePop();
+                              }
+                              widget.onClose?.call();
+                            },
+                            onEdit: () => _openHighlightEditDialog(hl, palette),
+                            onDelete: () => _deleteHighlightItem(hl),
+                          ),
                         );
                       },
                     ),
@@ -1581,8 +1720,64 @@ class _InfoMetaRow extends StatelessWidget {
   }
 }
 
+class _NotebookSourceFilterChip extends StatelessWidget {
+  final String label;
+  final IconData? icon;
+  final bool selected;
+  final ReaderPalette palette;
+  final VoidCallback onTap;
+
+  const _NotebookSourceFilterChip({
+    super.key,
+    required this.label,
+    this.icon,
+    required this.selected,
+    required this.palette,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final fg = selected ? palette.onAccent : palette.textSecondary;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3.5),
+        decoration: BoxDecoration(
+          color: selected ? palette.accent : palette.surfaceElevated,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: selected ? palette.accent : palette.border,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (icon != null) ...[
+              Icon(icon!, size: 11, color: fg),
+              const SizedBox(width: 3.5),
+            ],
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+                color: fg,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _InspectorHighlightCard extends StatelessWidget {
   final HighlightItem hl;
+  final DocumentFull? doc;
+  final bool isFocusedFlash;
   final bool showDocSource;
   final ReaderPalette palette;
   final VoidCallback onJump;
@@ -1592,6 +1787,8 @@ class _InspectorHighlightCard extends StatelessWidget {
   const _InspectorHighlightCard({
     super.key,
     required this.hl,
+    this.doc,
+    this.isFocusedFlash = false,
     required this.showDocSource,
     required this.palette,
     required this.onJump,
@@ -1621,12 +1818,28 @@ class _InspectorHighlightCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final barCol = _barColor(hl.color);
+    final renderedMarkdown = enrichHighlightMarkdownWithDocumentImages(hl, doc);
+    final hasImage = renderedMarkdown.contains('![');
+    final displayTags = hl.displayTags;
 
-    return Container(
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 240),
       decoration: BoxDecoration(
-        color: palette.surface,
+        color: isFocusedFlash ? palette.accentSoft : palette.surface,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: palette.border),
+        border: Border.all(
+          color: isFocusedFlash ? palette.accent : palette.border,
+          width: isFocusedFlash ? 1.8 : 1.0,
+        ),
+        boxShadow: isFocusedFlash
+            ? [
+                BoxShadow(
+                  color: palette.accent.withValues(alpha: 0.22),
+                  blurRadius: 12,
+                  offset: const Offset(0, 3),
+                ),
+              ]
+            : null,
       ),
       clipBehavior: Clip.antiAlias,
       child: IntrinsicHeight(
@@ -1640,34 +1853,83 @@ class _InspectorHighlightCard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (showDocSource &&
-                        hl.documentTitle != null &&
-                        hl.documentTitle!.trim().isNotEmpty) ...[
-                      GestureDetector(
-                        onTap: onJump,
-                        child: Text(
-                          hl.documentTitle!.trim(),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: palette.accent,
-                          ),
-                        ),
+                    if ((showDocSource &&
+                            hl.documentTitle != null &&
+                            hl.documentTitle!.trim().isNotEmpty) ||
+                        hl.isAiBlogHighlight) ...[
+                      Row(
+                        children: [
+                          if (showDocSource &&
+                              hl.documentTitle != null &&
+                              hl.documentTitle!.trim().isNotEmpty)
+                            Expanded(
+                              child: GestureDetector(
+                                onTap: onJump,
+                                child: Text(
+                                  hl.documentTitle!.trim(),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: palette.accent,
+                                  ),
+                                ),
+                              ),
+                            )
+                          else
+                            const Spacer(),
+                          if (hl.isAiBlogHighlight)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6.5,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: palette.accentSoft,
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                  color: palette.accent.withValues(alpha: 0.30),
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    LucideIcons.sparkles,
+                                    size: 10.5,
+                                    color: palette.accent,
+                                  ),
+                                  const SizedBox(width: 3),
+                                  Text(
+                                    'AI博客',
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w700,
+                                      color: palette.accent,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                        ],
                       ),
                       const SizedBox(height: 5),
                     ],
-                    if (hl.text.contains('!['))
+                    if (hasImage)
                       NativeMarkdownView(
-                        markdown: hl.text,
+                        markdown: renderedMarkdown,
                         palette: palette,
                         baseFontSize: 13,
                         lineHeight: 1.5,
+                        sourceUrl: doc?.meta.sourceUrl ??
+                            doc?.meta.url ??
+                            hl.sourceUrl,
+                        maxImageHeight: 164,
                       )
                     else
                       SelectableText(
-                        hl.text,
+                        renderedMarkdown,
                         style: TextStyle(
                           fontSize: 13,
                           height: 1.5,
@@ -1711,12 +1973,12 @@ class _InspectorHighlightCard extends StatelessWidget {
                         ),
                       ),
                     ],
-                    if (hl.tags.isNotEmpty) ...[
+                    if (displayTags.isNotEmpty) ...[
                       const SizedBox(height: 7),
                       Wrap(
                         spacing: 5,
                         runSpacing: 4,
-                        children: hl.tags.map((t) {
+                        children: displayTags.map((t) {
                           return Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 6,

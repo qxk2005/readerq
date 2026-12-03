@@ -6,6 +6,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import 'package:super_sliver_list/super_sliver_list.dart';
 
 import '../../models/reader_models.dart';
+import '../../services/reader_haptics.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
@@ -15,11 +16,13 @@ import '../common/masterpiece_glass.dart';
 class DocumentListPane extends ConsumerStatefulWidget {
   final void Function(DocumentMeta doc)? onDocumentSelected;
   final bool isDockedSidebar;
+  final VoidCallback? onCollapsePane;
 
   const DocumentListPane({
     super.key,
     this.onDocumentSelected,
     this.isDockedSidebar = false,
+    this.onCollapsePane,
   });
 
   @override
@@ -299,6 +302,27 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
                           ),
                         ),
                       ),
+                      if (widget.onCollapsePane != null) ...[
+                        const SizedBox(width: 6),
+                        Tooltip(
+                          message: '收起文章列表',
+                          child: ShadButton.outline(
+                            key: const ValueKey('collapse_doc_list_btn'),
+                            width: 36,
+                            height: 36,
+                            padding: EdgeInsets.zero,
+                            onPressed: () {
+                              ReaderHaptics.lightTap();
+                              widget.onCollapsePane!();
+                            },
+                            child: Icon(
+                              LucideIcons.panelLeftClose,
+                              size: 15,
+                              color: palette.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),

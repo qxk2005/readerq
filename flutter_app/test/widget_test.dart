@@ -12,6 +12,7 @@ import 'package:readerq/state/app_providers.dart';
 import 'package:readerq/theme/reader_theme.dart';
 import 'package:readerq/ui/common/masterpiece_glass.dart';
 import 'package:readerq/ui/common/native_latex_math.dart';
+import 'package:readerq/ui/common/native_markdown_view.dart';
 import 'package:readerq/ui/common/pane_split_handle.dart';
 import 'package:readerq/ui/feeds/rss_feeds_view.dart';
 import 'package:readerq/ui/home/home_feed_view.dart';
@@ -27,6 +28,8 @@ void main() {
     for (final id in ['light', 'dark', 'sepia', 'zen']) {
       final p = ReaderPalette.of(id);
       expect(p.accent, isNot(equals(p.onAccent)));
+      expect(p.accent, isNot(equals(p.accentSoft)));
+      expect(p.accentSoft.a, closeTo(1.0, 0.001));
       expect(p.background, isNot(equals(p.textPrimary)));
       expect(p.glassFill(0.82).a, closeTo(0.82, 0.01));
     }
@@ -1578,6 +1581,27 @@ void main() {
           rssWorkspaceProvider.overrideWith(
             (ref) => _SeededRssWorkspaceNotifier(ref, sampleTree, sampleDocs),
           ),
+          activeDocumentProvider.overrideWith(
+            (ref) => _SeededActiveDocumentNotifier(
+              ref,
+              {
+                'portrait_doc_0': DocumentFull(
+                  meta: sampleDocs.first,
+                  plainText: '测试竖屏展开正文第一段内容。',
+                  blocks: const [
+                    ArticleBlockModel(
+                      kind: 'paragraph',
+                      text: '测试竖屏展开正文第一段内容。',
+                      charStart: 0,
+                      charEnd: 14,
+                    ),
+                  ],
+                  blogBlocks: const [],
+                  highlights: const [],
+                ),
+              },
+            ),
+          ),
         ],
         child: const MediaQuery(
           data: MediaQueryData(
@@ -1611,6 +1635,28 @@ void main() {
     expect(rssRect.bottom, equals(951.0));
     expect(find.text('RSS 订阅目录树'), findsOneWidget);
 
+    // 2b) 1-tap collapse button hides RSS directory tree and reveals `目录树` expand capsule in stream header!
+    await tester.tap(find.byKey(const ValueKey('collapse_rss_tree_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('RSS 订阅目录树'), findsNothing);
+    expect(find.byKey(const ValueKey('expand_rss_tree_btn')), findsOneWidget);
+
+    // Re-expand via `目录树` capsule, then drag left past narrow minimum (`-260px`) to verify gesture snap-collapse!
+    await tester.tap(find.byKey(const ValueKey('expand_rss_tree_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('RSS 订阅目录树'), findsOneWidget);
+
+    await tester.drag(
+      find.byKey(const ValueKey('rss_directory_split_handle')),
+      const Offset(-260.0, 0.0),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('RSS 订阅目录树'), findsNothing);
+    expect(find.byKey(const ValueKey('expand_rss_tree_btn')), findsOneWidget);
+
     // 3) Switch to `文库` (`DocumentListPane`) -> docked list also spans full height (`0.0 .. 951.0`) flush at `x == 64.0`!
     await tester.tap(find.text('文库').first);
     await tester.pump();
@@ -1620,6 +1666,573 @@ void main() {
     expect(libRect.left, equals(64.0));
     expect(libRect.top, equals(0.0));
     expect(libRect.bottom, equals(951.0));
+
+    // 4) Open an article in portrait unfolded (`669x951`) -> reading sheet docks flush (`left == 64.0, top == 0.0, bottom == 951.0`)
+    //    and top quick-action capsules dodge the top-right `138pt` system clock zone (`right <= 535.0`)!
+    await tester.tap(find.textContaining('竖屏展开通底卡片验证文章 0').first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    final sheetRect =
+        tester.getRect(find.byKey(const ValueKey('frosted_reading_scroll_sheet')));
+    expect(sheetRect.left, equals(64.0));
+    expect(sheetRect.top, equals(0.0));
+    expect(sheetRect.bottom, equals(951.0));
+
+    final moreBtnRect =
+        tester.getRect(find.byKey(const ValueKey('mobile_reader_more_btn')));
+    expect(moreBtnRect.right, lessThanOrEqualTo(669.0 - 130.0));
+  });
+
+  testWidgets(
+      'AI Blog isolates original highlights without random bleed, resolves multi-image caption selections, and enriches mixed thumbnails',
+      (WidgetTester tester) async {
+    const p1 = '人们用“递归自我改进”来指代从 AI 提升人类研究者的生产力（类型 5）。';
+    const fig2Alt = '图 2. AI 自我改进的五种类型。';
+    const fig3Alt = '图 3. 算力扩展曲线。';
+    const p2 = '我们在类型 1 和类型 2 上取得了真正的进展：强大的模型可以训练较小的模型。';
+    const plain = '$p1\n\n$p2';
+    final p2Start = plain.indexOf(p2);
+
+    final b0 = ArticleBlockModel(
+      kind: 'paragraph',
+      text: p1,
+      charStart: 0,
+      charEnd: p1.length,
+    );
+    final img1 = ArticleBlockModel(
+      kind: 'image',
+      src: 'https://noahpinion.blog/img/fig2.png',
+      alt: fig2Alt,
+      charStart: p1.length + 1,
+      charEnd: p1.length + 2,
+    );
+    final img2 = ArticleBlockModel(
+      kind: 'image',
+      src: 'https://noahpinion.blog/img/fig3.png',
+      alt: fig3Alt,
+      charStart: p1.length + 2,
+      charEnd: p1.length + 3,
+    );
+    final b3 = ArticleBlockModel(
+      kind: 'paragraph',
+      text: p2,
+      charStart: p2Start,
+      charEnd: plain.length,
+    );
+
+    const blogPara1 = '这是刚生成的 AI 深度解读博客第一段，绝对不应被原文偏移量误染成黄色高亮。';
+    const blogPara2 = '第二段包含值得单独划线的洞察结论：治理闭环优先于单纯堆叠算力。';
+    const blogMd = '$blogPara1\n\n$blogPara2';
+    final blogB0 = ArticleBlockModel(
+      kind: 'paragraph',
+      text: blogPara1,
+      charStart: 0,
+      charEnd: blogPara1.length,
+    );
+    final blogB1 = ArticleBlockModel(
+      kind: 'paragraph',
+      text: blogPara2,
+      charStart: blogMd.indexOf(blogPara2),
+      charEnd: blogMd.length,
+    );
+
+    final doc = DocumentFull(
+      meta: const DocumentMeta(
+        id: 'doc_blog_and_mixed_img',
+        title: '智能爆炸在哪里？',
+        sourceUrl: 'https://noahpinion.blog/p/singularity',
+        category: 'article',
+        location: 'new',
+        wordCount: 2035,
+        readingProgress: 0.2,
+        lastActivityAt: '2026-12-03T00:00:00Z',
+        highlightsCount: 2,
+        hasBody: true,
+        hasBlog: true,
+        hasSubtitles: false,
+        tags: ['translate_readerq'],
+      ),
+      plainText: plain,
+      blogMarkdown: blogMd,
+      blocks: [b0, img1, img2, b3],
+      blogBlocks: [blogB0, blogB1],
+      highlights: [
+        // Original article highlight at offset 0..p1.length (previously caused random highlight on blogB0!)
+        HighlightItem(
+          id: 'hl_orig_caption_mixed',
+          documentId: 'doc_blog_and_mixed_img',
+          text: '$p1\n$fig2Alt\n$p2',
+          note: '',
+          color: 'yellow',
+          locationStart: 0,
+          locationEnd: p1.length,
+          createdAt: '2026-12-03T00:01:00Z',
+          tags: const ['分类分级'],
+        ),
+        // AI Blog highlight tagged with `ai_blog`
+        const HighlightItem(
+          id: 'hl_blog_only',
+          documentId: 'doc_blog_and_mixed_img',
+          text: '治理闭环优先于单纯堆叠算力。',
+          note: 'AI博客核心金句',
+          color: 'green',
+          createdAt: '2026-12-03T00:02:00Z',
+          tags: ['治理', HighlightItem.kAiBlogHighlightTag],
+        ),
+      ],
+    );
+
+    // 1. Original anchor map resolves ONLY `hl_orig_caption_mixed` (never `hl_blog_only`),
+    //    while AI Blog anchor map has ZERO ranges on `blogB0` and anchors ONLY `hl_blog_only` on `blogB1`!
+    final origAnchors = DocumentHighlightAnchorMap.resolve(doc);
+    final blogAnchors = DocumentHighlightAnchorMap.resolveAiBlog(doc);
+    expect(blogAnchors.rangesOverlappingBlock(blogB0), isEmpty);
+    expect(blogAnchors.rangesOverlappingBlock(blogB1).length, equals(1));
+    expect(
+      blogAnchors.rangesOverlappingBlock(blogB1).first.hl.id,
+      equals('hl_blog_only'),
+    );
+    expect(
+      origAnchors.rangesOverlappingBlock(b0).any((r) => r.hl.id == 'hl_blog_only'),
+      isFalse,
+    );
+
+    // 2. Drag-selecting text + 2 captioned images + text resolves BOTH interleaved images!
+    final selectionHit =
+        DocumentHighlightAnchorMap.resolveSelectionAcrossAstBlocks(
+      blocks: doc.blocks,
+      plainText: doc.plainText,
+      snippet: '$p1\n$fig2Alt\n$fig3Alt\n$p2',
+    );
+    expect(selectionHit.firstBlockIdx, equals(0));
+    expect(selectionHit.lastBlockIdx, equals(3));
+    expect(selectionHit.interleavedImages.length, equals(2));
+    expect(
+      selectionHit.interleavedImages.first.src,
+      equals('https://noahpinion.blog/img/fig2.png'),
+    );
+
+    // 3. Historical mixed highlight (`hl_orig_caption_mixed`) enriches `fig2Alt` into zoomable `![alt](url)` thumbnail!
+    final enriched = enrichHighlightMarkdownWithDocumentImages(
+      doc.highlights.first,
+      doc,
+    );
+    expect(
+      enriched,
+      contains('![$fig2Alt](https://noahpinion.blog/img/fig2.png)'),
+    );
+
+    // 4. NativeMarkdownView renders single-newline & inline `![alt](url)` as tappable zoom thumbnails
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: NativeMarkdownView(
+            markdown: enriched,
+            palette: ReaderPalette.of('sepia'),
+            sourceUrl: doc.meta.sourceUrl,
+            maxImageHeight: 160,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(
+      find.byKey(
+        const ValueKey('md_inline_img_tap_https://noahpinion.blog/img/fig2.png'),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets(
+      'Unfolded RSS split ratio persists across article archive, left/right cards align at bottom:12, and narrow 本文标签 never wraps vertically',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(951, 669);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const rssDoc = DocumentMeta(
+      id: 'rss_doc_ratio_test',
+      title: 'New Windows 11 Build 27686 Canary Channel',
+      author: 'emanueldas',
+      siteName: 'itstechbased.com',
+      sourceUrl: 'https://itstechbased.com/win11-27686',
+      summary: 'Windows 11 Insider Preview Build 27686 在 Canary 频道发布，包含多项沙盒与存储改进。',
+      category: 'rss',
+      location: 'feed',
+      wordCount: 1200,
+      readingTime: '3 mins',
+      readingProgress: 1.0,
+      lastActivityAt: '2026-12-03T01:00:00Z',
+      highlightsCount: 0,
+      hasBody: true,
+      hasBlog: false,
+      hasSubtitles: false,
+      tags: ['技术'],
+    );
+    final fullRssDoc = DocumentFull(
+      meta: rssDoc,
+      plainText: 'Build 27686 核心变化在于运行时交互沙盒。',
+      blocks: const [
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: 'Build 27686 核心变化在于运行时交互沙盒。',
+          charStart: 0,
+          charEnd: 26,
+        ),
+      ],
+      blogBlocks: const [],
+      highlights: const [],
+    );
+
+    const rssTree = RssDirectoryTree(
+      totalArticles: 10,
+      totalUnread: 10,
+      totalSources: 1,
+      groups: [
+        RssFeedGroupNode(
+          groupKey: 'blog',
+          label: '媒体专栏与博客',
+          totalCount: 10,
+          unreadCount: 10,
+          sourceCount: 1,
+          feeds: [
+            RssFeedSourceNode(
+              feedKey: 'domain:itstechbased.com',
+              title: 'Tech Based',
+              domain: 'itstechbased.com',
+              groupKey: 'blog',
+              totalCount: 10,
+              unreadCount: 10,
+              latestActivityAt: '2026-12-03T01:00:00Z',
+            ),
+          ],
+        ),
+      ],
+    );
+
+    late WidgetRef capturedRef;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith((ref) async => const LibraryStats(
+                totalDocuments: 1,
+                totalHighlights: 0,
+                totalTags: 1,
+              )),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          duoShellStateProvider.overrideWith(
+            (ref) => const DuoShellState(
+              isVerticalBarActive: true,
+              verticalBarEdge: 'trailing',
+              isUnfolded: true,
+              isHalfFolded: false,
+              sceneWidth: 951,
+              sceneHeight: 669,
+            ),
+          ),
+          rssWorkspaceProvider.overrideWith(
+            (ref) => _SeededRssWorkspaceNotifier(ref, rssTree, const [rssDoc]),
+          ),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, const [rssDoc]),
+          ),
+          activeDocumentProvider.overrideWith(
+            (ref) => _SeededActiveDocumentNotifier(
+              ref,
+              {'rss_doc_ratio_test': fullRssDoc},
+            ),
+          ),
+        ],
+        child: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(951, 669),
+            padding: EdgeInsets.only(right: 74, bottom: 12),
+          ),
+          child: Consumer(
+            builder: (context, ref, _) {
+              capturedRef = ref;
+              return const ReaderQApp();
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Switch to `feeds` (RSS 订阅) and drag RSS directory split handle narrower (~230pt, far narrower than 50:50!)
+    capturedRef.read(workspaceFilterProvider.notifier).state =
+        const WorkspaceFilter(navTab: 'feeds', location: 'feed');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+
+    final rssHandleFinder =
+        find.byKey(const ValueKey('rss_directory_split_handle'));
+    expect(rssHandleFinder, findsOneWidget);
+    await tester.drag(rssHandleFinder, const Offset(-72, 0));
+    await tester.pump();
+    final narrowedHandleX = tester.getCenter(rssHandleFinder).dx;
+    expect(narrowedHandleX, lessThan(260.0));
+
+    // Open the RSS article -> `RssFeedsWorkspaceView` unmounts and `DuoArticleCompanionPane` + `NativeReadingPane` mount
+    await capturedRef
+        .read(activeDocumentProvider.notifier)
+        .selectDocument('rss_doc_ratio_test');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Verify Left Companion Card & Right Reading Sheet visible glass bottoms align pixel-for-pixel (`bottom == 669 - 12 = 657.0`)!
+    final leftGlassBottom = tester
+        .getRect(
+          find
+              .descendant(
+                of: find.byKey(
+                    const ValueKey('duo_companion_bottom_aligned_card')),
+                matching: find.byType(FrostedGlassSurface),
+              )
+              .first,
+        )
+        .bottom;
+    final rightGlassBottom = tester
+        .getRect(
+          find
+              .descendant(
+                of: find.byKey(const ValueKey('frosted_reading_scroll_sheet')),
+                matching: find.byType(ClipRRect),
+              )
+              .first,
+        )
+        .bottom;
+    expect(leftGlassBottom, closeTo(657.0, 0.5));
+    expect(rightGlassBottom, closeTo(657.0, 0.5));
+    expect(leftGlassBottom, closeTo(rightGlassBottom, 0.5));
+
+    // Drag the reader companion split handle very narrow (-95pt) and verify `本文标签` stays horizontal (height < 28pt)!
+    final readerHandleFinder =
+        find.byKey(const ValueKey('duo_reader_split_handle'));
+    await tester.drag(readerHandleFinder, const Offset(-95, 0));
+    await tester.pump();
+    final tagHeadingRect = tester.getRect(find.text('本文标签'));
+    expect(tagHeadingRect.height, lessThan(28.0));
+    expect(tester.takeException(), isNull);
+
+    // Archive the RSS article -> returns to `RssFeedsWorkspaceView` and MUST preserve `narrowedHandleX` (NOT reset to 50:50!)
+    await triageOpenDocument(
+      capturedRef,
+      doc: rssDoc,
+      targetLocation: 'archive',
+      isSplitTwoPaneStage: true,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(capturedRef.read(activeDocumentProvider).selectedId, isNull);
+    expect(capturedRef.read(workspaceFilterProvider).navTab, equals('feeds'));
+    final restoredHandleX = tester
+        .getCenter(find.byKey(const ValueKey('rss_directory_split_handle')))
+        .dx;
+    expect(restoredHandleX, closeTo(narrowedHandleX, 2.0));
+    expect(restoredHandleX, lessThan(260.0));
+  });
+
+  testWidgets(
+      'Tapping reader highlight opens Frosted Quick Bottom Sheet for live note/color edit, and 全部高亮 scrolls InspectorPanels directly to target card',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(951, 669);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const targetQuote = '产品经理职业晋升阶梯通常分为两条主要发展路径';
+    const bodyText = '导言段落。\n\n$targetQuote，即个人贡献者与管理序列。';
+    final p2Start = bodyText.indexOf(targetQuote);
+
+    final highlights = <HighlightItem>[
+      for (var i = 1; i <= 24; i++)
+        HighlightItem(
+          id: 'hl_$i',
+          documentId: 'doc_30_hls',
+          text: '前置测试划线条目编号 #$i —— 用于撑开划线笔记列表高度以验证精准滚动定位能力。',
+          note: '前置批注 $i',
+          color: 'yellow',
+          createdAt: '2026-12-03T00:00:00Z',
+          tags: const [],
+        ),
+      HighlightItem(
+        id: 'hl_25_target',
+        documentId: 'doc_30_hls',
+        text: targetQuote,
+        note: '原始批注',
+        color: 'yellow',
+        locationStart: p2Start,
+        locationEnd: p2Start + targetQuote.length,
+        createdAt: '2026-12-03T00:25:00Z',
+        tags: const ['职业发展'],
+      ),
+      for (var i = 26; i <= 30; i++)
+        HighlightItem(
+          id: 'hl_$i',
+          documentId: 'doc_30_hls',
+          text: '后续测试划线条目 #$i',
+          note: '',
+          color: 'blue',
+          createdAt: '2026-12-03T00:30:00Z',
+          tags: const [],
+        ),
+    ];
+
+    final fullDoc = DocumentFull(
+      meta: DocumentMeta(
+        id: 'doc_30_hls',
+        title: '产品经理能力模型全解',
+        category: 'article',
+        location: 'new',
+        wordCount: 3000,
+        readingProgress: 0.0,
+        lastActivityAt: '2026-12-03T01:00:00Z',
+        highlightsCount: highlights.length,
+        hasBody: true,
+        hasBlog: true,
+        hasSubtitles: false,
+        tags: const [],
+      ),
+      plainText: bodyText,
+      blocks: [
+        const ArticleBlockModel(
+          kind: 'paragraph',
+          text: '导言段落。',
+          charStart: 0,
+          charEnd: 5,
+        ),
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: '$targetQuote，即个人贡献者与管理序列。',
+          charStart: p2Start,
+          charEnd: bodyText.length,
+        ),
+      ],
+      blogBlocks: const [],
+      highlights: highlights,
+    );
+
+    late WidgetRef capturedRef;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith((ref) async => const LibraryStats(
+                totalDocuments: 1,
+                totalHighlights: 30,
+                totalTags: 1,
+              )),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          duoShellStateProvider.overrideWith(
+            (ref) => const DuoShellState(
+              isVerticalBarActive: true,
+              verticalBarEdge: 'trailing',
+              isUnfolded: true,
+              sceneWidth: 951,
+              sceneHeight: 669,
+            ),
+          ),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, [fullDoc.meta]),
+          ),
+          activeDocumentProvider.overrideWith(
+            (ref) => _SeededActiveDocumentNotifier(
+              ref,
+              {'doc_30_hls': fullDoc},
+            ),
+          ),
+        ],
+        child: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(951, 669),
+            padding: EdgeInsets.only(right: 74, bottom: 12),
+          ),
+          child: Consumer(
+            builder: (context, ref, _) {
+              capturedRef = ref;
+              return const ReaderQApp();
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    await capturedRef
+        .read(activeDocumentProvider.notifier)
+        .selectDocument('doc_30_hls');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Tap the highlighted text span inside `NativeReadingPane` -> opens `highlight_quick_bottom_sheet` (NOT InspectorPanels yet!)
+    final richTextFinder = find.byWidgetPredicate(
+      (w) =>
+          w is RichText &&
+          w.text.toPlainText().contains(targetQuote),
+    );
+    expect(richTextFinder, findsOneWidget);
+    final rect = tester.getRect(richTextFinder);
+    await tester.tapAt(Offset(rect.left + 28, rect.top + 10));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(
+      find.byKey(const ValueKey('highlight_quick_bottom_sheet')),
+      findsOneWidget,
+    );
+    expect(capturedRef.read(rightInspectorTabProvider), isNull);
+
+    // Change color to green & update note inside the quick bottom sheet
+    await tester.tap(find.byKey(const ValueKey('quick_sheet_color_green')));
+    await tester.pump();
+    await tester.enterText(
+      find.descendant(
+        of: find.byKey(const ValueKey('quick_sheet_note_input')),
+        matching: find.byType(EditableText),
+      ),
+      '在半屏抽屉直接修改后的批注',
+    );
+    await tester.pump();
+
+    // Tap `全部高亮` -> auto-saves note/color, closes sheet, opens `划线笔记`, and scrolls straight to `insp_hl_hl_25_target`!
+    await tester.tap(
+      find.byKey(const ValueKey('quick_sheet_all_highlights_btn')),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pump();
+
+    final updatedHl25 = capturedRef
+        .read(activeDocumentProvider)
+        .doc!
+        .highlights
+        .firstWhere((h) => h.id == 'hl_25_target');
+    expect(updatedHl25.note, equals('在半屏抽屉直接修改后的批注'));
+    expect(updatedHl25.color, equals('green'));
+
+    expect(capturedRef.read(rightInspectorTabProvider), equals('notebook'));
+    expect(find.byKey(const ValueKey('nb_filter_all')), findsOneWidget);
+    expect(find.byKey(const ValueKey('nb_filter_blog')), findsOneWidget);
+
+    // Item #25 (`insp_hl_hl_25_target`) MUST be scrolled into view, while item #1 is scrolled off-screen!
+    final card25Finder = find.byKey(const ValueKey('insp_hl_hl_25_target'));
+    expect(card25Finder, findsOneWidget);
+    final card25Rect = tester.getRect(card25Finder);
+    expect(card25Rect.top, greaterThan(40.0));
+    expect(card25Rect.top, lessThan(560.0));
+    expect(find.byKey(const ValueKey('insp_hl_hl_1')), findsNothing);
+
+    // Flush flash timers cleanly before teardown
+    await tester.pump(const Duration(milliseconds: 2600));
   });
 }
 
@@ -1646,6 +2259,37 @@ class _SeededActiveDocumentNotifier extends ActiveDocumentNotifier {
       isLoadingBody: false,
       pendingJumpHighlightCharOffset: jumpToOffset,
     );
+  }
+
+  @override
+  Future<void> updateHighlight({
+    required String highlightId,
+    required String note,
+    required String color,
+    required List<String> tags,
+  }) async {
+    final d = state.doc;
+    if (d == null) return;
+    final updated = d.highlights.map((h) {
+      if (h.id != highlightId) return h;
+      return h.copyWith(note: note, color: color, tags: tags);
+    }).toList();
+    final nextDoc = d.copyWith(highlights: updated);
+    _docs[d.meta.id] = nextDoc;
+    state = state.copyWith(doc: nextDoc);
+  }
+
+  @override
+  Future<void> deleteHighlight(String highlightId) async {
+    final d = state.doc;
+    if (d == null) return;
+    final updated = d.highlights.where((h) => h.id != highlightId).toList();
+    final nextDoc = d.copyWith(
+      highlights: updated,
+      meta: d.meta.copyWith(highlightsCount: updated.length),
+    );
+    _docs[d.meta.id] = nextDoc;
+    state = state.copyWith(doc: nextDoc);
   }
 }
 

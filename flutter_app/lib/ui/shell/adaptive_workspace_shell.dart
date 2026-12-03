@@ -1320,6 +1320,9 @@ class _AdaptiveWorkspaceShellState
         hideTopToolbar: true,
         isFoldableTabletop: isTabletop,
         externalVideoStageHosted: leftHostsLiveVideo,
+        onExpandSecondaryList: leftPageCollapsed
+            ? () => ref.read(duoLeftPageCollapsedProvider.notifier).state = false
+            : null,
       ),
     );
 
@@ -1358,13 +1361,13 @@ class _AdaptiveWorkspaceShellState
             .clamp(320.0, fullSceneW);
         final physicalFoldCenterX =
             hinge?.bounds.center.dx ?? (fullSceneW * 0.5);
-        final minCompanion = (contentAvailW * 0.26).clamp(228.0, 272.0);
+        final minCompanion = (contentAvailW * 0.18).clamp(180.0, 224.0);
         final maxCompanion =
             (contentAvailW * 0.56).clamp(minCompanion + 24.0, 520.0);
 
         final activeFlatRatio =
             (_liveUnfoldedReaderRatio ?? settings.unfoldedReaderSplitRatio)
-                .clamp(0.26, 0.56);
+                .clamp(0.18, 0.56);
 
         // If user rotates 180° left-handed (`isLeading`), mirror so Reader stays next to the thumb's vertical bar!
         if (duoState.isLeading) {
@@ -1382,6 +1385,11 @@ class _AdaptiveWorkspaceShellState
             palette: palette,
             fixedOnRight: true,
             fixedExtent: rightCompanionWidth + mq.padding.right,
+            minExtent: minCompanion + mq.padding.right,
+            collapseTriggerExtent: minCompanion + mq.padding.right + 4.0,
+            onCollapseRequested: () {
+              ref.read(duoLeftPageCollapsedProvider.notifier).state = true;
+            },
             gutterWidth: gutterWidth,
             topHitClearance: mq.padding.top + 56.0,
             bottomHitClearance: 24.0,
@@ -1400,12 +1408,12 @@ class _AdaptiveWorkspaceShellState
                 } else {
                   final curRatio = (_liveUnfoldedReaderRatio ??
                           settings.unfoldedReaderSplitRatio)
-                      .clamp(0.26, 0.56);
+                      .clamp(0.18, 0.56);
                   final cur =
                       (contentAvailW * curRatio).clamp(minCompanion, maxCompanion);
                   final next = (cur - dx).clamp(minCompanion, maxCompanion);
                   _liveUnfoldedReaderRatio =
-                      (next / contentAvailW).clamp(0.26, 0.56);
+                      (next / contentAvailW).clamp(0.18, 0.56);
                 }
               });
             },
@@ -1471,6 +1479,11 @@ class _AdaptiveWorkspaceShellState
         return GallerySplitStage(
           palette: palette,
           fixedExtent: mq.padding.left + naturalLeftPageWidth,
+          minExtent: mq.padding.left + minCompanion,
+          collapseTriggerExtent: mq.padding.left + minCompanion + 4.0,
+          onCollapseRequested: () {
+            ref.read(duoLeftPageCollapsedProvider.notifier).state = true;
+          },
           gutterWidth: gutterWidth,
           topHitClearance: mq.padding.top + 56.0,
           bottomHitClearance: 24.0,
@@ -1489,12 +1502,12 @@ class _AdaptiveWorkspaceShellState
               } else {
                 final curRatio = (_liveUnfoldedReaderRatio ??
                         settings.unfoldedReaderSplitRatio)
-                    .clamp(0.26, 0.56);
+                    .clamp(0.18, 0.56);
                 final cur =
                     (contentAvailW * curRatio).clamp(minCompanion, maxCompanion);
                 final next = (cur + dx).clamp(minCompanion, maxCompanion);
                 _liveUnfoldedReaderRatio =
-                    (next / contentAvailW).clamp(0.26, 0.56);
+                    (next / contentAvailW).clamp(0.18, 0.56);
               }
             });
           },
@@ -1884,29 +1897,30 @@ class _AdaptiveWorkspaceShellState
     required bool isTabletop,
     required double screenWidth,
     required VoidCallback? onBack,
+    VoidCallback? onExpandSecondaryList,
   }) {
     final mq = MediaQuery.of(context);
-    final isDesktopOS = !kIsWeb &&
-        (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
-    final topInset = isDesktopOS
-        ? 8.0
-        : (mq.padding.top > 0 ? mq.padding.top + 4.0 : 8.0);
-    final bottomMargin = isDesktopOS ? 10.0 : 0.0;
-    final sheetRadius = isDesktopOS
-        ? BorderRadius.circular(20)
-        : const BorderRadius.vertical(top: Radius.circular(22));
+    final isDesktopWindow = !kIsWeb &&
+        (Platform.isMacOS || Platform.isWindows || Platform.isLinux) &&
+        mq.padding.top == 0.0;
+    final sheetMargin = isDesktopWindow
+        ? const EdgeInsets.fromLTRB(8, 8, 8, 10)
+        : EdgeInsets.zero;
+    final sheetRadius =
+        isDesktopWindow ? BorderRadius.circular(20) : BorderRadius.zero;
 
     final readerPane = NativeReadingPane(
       key: _sharedDuoReaderKey,
       isFoldableTabletop: isTabletop,
       onBack: onBack,
+      onExpandSecondaryList: onExpandSecondaryList,
     );
     if (screenWidth < 980) {
       return _DuoBookRightReadingStage(
         palette: palette,
         hasOpenArticle: hasOpenArticle,
         isWebMode: duoViewMode == 'web',
-        sheetMargin: EdgeInsets.fromLTRB(8, topInset, 8, bottomMargin),
+        sheetMargin: sheetMargin,
         sheetBorderRadius: sheetRadius,
         inspectorTab: rightTab,
         onCloseInspector: () =>
@@ -1919,7 +1933,7 @@ class _AdaptiveWorkspaceShellState
     }
     return FrostedReadingScrollSheet(
       palette: palette,
-      margin: EdgeInsets.fromLTRB(8, topInset, 8, bottomMargin),
+      margin: sheetMargin,
       borderRadius: sheetRadius,
       forceOpaqueInterior: duoViewMode == 'web',
       child: readerPane,
@@ -1938,6 +1952,7 @@ class _AdaptiveWorkspaceShellState
     required bool isTabletop,
     required double screenWidth,
   }) {
+    final secondaryCollapsed = ref.watch(secondaryListCollapsedProvider);
     final isFullStageTab = filter.navTab == 'zen' ||
         filter.navTab == 'settings' ||
         filter.navTab == 'highlights' ||
@@ -1945,8 +1960,15 @@ class _AdaptiveWorkspaceShellState
         (filter.navTab == 'home' && activeDoc.selectedId == null);
     final glassScope = MasterpieceGlassScope.of(context);
     final mq = MediaQuery.of(context);
-    final showSecondaryDockedPane =
-        !sidebarCollapsed && !isFullStageTab && screenWidth >= 760;
+    final showSecondaryDockedPane = !sidebarCollapsed &&
+        !secondaryCollapsed &&
+        !isFullStageTab &&
+        screenWidth >= 760;
+    final expandSecondaryCb =
+        (!sidebarCollapsed && secondaryCollapsed && screenWidth >= 760)
+            ? () =>
+                ref.read(secondaryListCollapsedProvider.notifier).state = false
+            : null;
 
     final mainColumn = Column(
       children: [
@@ -2034,6 +2056,7 @@ class _AdaptiveWorkspaceShellState
                     isTabletop: isTabletop,
                     screenWidth: screenWidth,
                     onBack: () => unawaited(_handleStepBack()),
+                    onExpandSecondaryList: expandSecondaryCb,
                   )
                 : RssFeedsWorkspaceView(
                     key: _sharedDuoFeedsKey,
@@ -2065,6 +2088,7 @@ class _AdaptiveWorkspaceShellState
                     isTabletop: isTabletop,
                     screenWidth: screenWidth,
                     onBack: () => unawaited(_handleStepBack()),
+                    onExpandSecondaryList: expandSecondaryCb,
                   )
                 : HomeFeedView(
                     key: _sharedDuoHomeKey,
@@ -2094,6 +2118,7 @@ class _AdaptiveWorkspaceShellState
                     onBack: screenWidth < 760
                         ? () => unawaited(_handleStepBack())
                         : null,
+                    onExpandSecondaryList: expandSecondaryCb,
                   ),
           },
         ),
@@ -2116,7 +2141,13 @@ class _AdaptiveWorkspaceShellState
           child: showSecondaryDockedPane
               ? GallerySplitStage(
                   palette: palette,
-                  fixedExtent: _docListWidth.clamp(250.0, screenWidth * 0.42),
+                  fixedExtent: _docListWidth.clamp(180.0, screenWidth * 0.42),
+                  minExtent: 180.0,
+                  collapseTriggerExtent: 184.0,
+                  onCollapseRequested: () {
+                    ref.read(secondaryListCollapsedProvider.notifier).state =
+                        true;
+                  },
                   gutterWidth: 0.0,
                   topHitClearance: mq.padding.top + 54.0,
                   bottomHitClearance: 20.0,
@@ -2124,7 +2155,7 @@ class _AdaptiveWorkspaceShellState
                   onDragDelta: (dx) {
                     setState(() {
                       _docListWidth =
-                          (_docListWidth + dx).clamp(250.0, screenWidth * 0.45);
+                          (_docListWidth + dx).clamp(180.0, screenWidth * 0.45);
                     });
                   },
                   onDoubleTapReset: () {
@@ -2149,6 +2180,9 @@ class _AdaptiveWorkspaceShellState
                     _ => DocumentListPane(
                         key: _sharedDuoLibraryKey,
                         isDockedSidebar: true,
+                        onCollapsePane: () => ref
+                            .read(secondaryListCollapsedProvider.notifier)
+                            .state = true,
                         onDocumentSelected: (d) => ref
                             .read(activeDocumentProvider.notifier)
                             .selectDocument(d.id),
