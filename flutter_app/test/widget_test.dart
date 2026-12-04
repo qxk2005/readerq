@@ -8,6 +8,7 @@ import 'package:readerq/main.dart';
 import 'package:readerq/models/reader_models.dart';
 import 'package:readerq/services/ios_duo_shell_service.dart';
 import 'package:readerq/services/reader_haptics.dart';
+import 'package:readerq/services/tts_audiobook_service.dart';
 import 'package:readerq/state/app_providers.dart';
 import 'package:readerq/theme/reader_theme.dart';
 import 'package:readerq/ui/common/masterpiece_glass.dart';
@@ -2234,6 +2235,524 @@ void main() {
     // Flush flash timers cleanly before teardown
     await tester.pump(const Duration(milliseconds: 2600));
   });
+
+  testWidgets(
+      'Unfolded iPhone duo 4-block full-width-space (\\u3000) selection opens Frosted Create Sheet and applies 0ms optimistic yellow highlight + AI·2 + list badge',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(951, 669);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const b0 = '别人抄不走、卷不动、可终身增值的核心壁垒，彻底跳出低水平重复的行业内耗。';
+    const b1 = '一、绝大多数设计师的致命问题：工作无复利';
+    const b2 = '很多设计师看似每天很忙、不停接单、不停落地，实则一直在做「无效重复劳动」。';
+    const b3 = '\u3000\u3000\u3000\u3000没有沉淀、没有归档、没有模型、没有标准化。';
+    const b4 = '\u3000\u3000\u3000\u3000\u3000\u3000我总结了行业三大无复利陷阱：';
+    const b5 = '案例只存美图，不存逻辑';
+
+    final blocks = <ArticleBlockModel>[];
+    final plainBuf = StringBuffer();
+    void pushBlock(String kind, String text, {int level = 2, bool ordered = false, int listIdx = 1}) {
+      if (plainBuf.isNotEmpty) plainBuf.write('\n\n');
+      final cs = plainBuf.length;
+      plainBuf.write(text);
+      final ce = plainBuf.length;
+      blocks.add(
+        ArticleBlockModel(
+          kind: kind,
+          level: level,
+          text: text,
+          ordered: ordered,
+          listIndex: listIdx,
+          charStart: cs,
+          charEnd: ce,
+        ),
+      );
+    }
+
+    pushBlock('paragraph', b0);
+    pushBlock('heading', b1, level: 2);
+    pushBlock('paragraph', b2);
+    pushBlock('paragraph', b3);
+    pushBlock('paragraph', b4);
+    pushBlock('list_item', b5, ordered: true, listIdx: 1);
+
+    final plainText = plainBuf.toString();
+
+    // 1. Direct unit check on exact `SelectionArea` unseparated concatenation (no `\n`, no `\u3000`!) + `1.` list bullet
+    const rawUnseparatedSelection =
+        '一、绝大多数设计师的致命问题：工作无复利很多设计师看似每天很忙、不停接单、不停落地，实则一直在做「无效重复劳动」。没有沉淀、没有归档、没有模型、没有标准化。我总结了行业三大无复利陷阱：';
+    final resolved4 = DocumentHighlightAnchorMap.resolveSelectionAcrossAstBlocks(
+      blocks: blocks,
+      plainText: plainText,
+      snippet: rawUnseparatedSelection,
+    );
+    expect(resolved4.firstBlockIdx, equals(1));
+    expect(resolved4.lastBlockIdx, equals(4));
+    expect(resolved4.start, equals(blocks[1].charStart));
+    expect(resolved4.end, equals(blocks[4].charEnd));
+
+    final resolvedWithList =
+        DocumentHighlightAnchorMap.resolveSelectionAcrossAstBlocks(
+      blocks: blocks,
+      plainText: plainText,
+      snippet: '${rawUnseparatedSelection}1.案例只存美图，不存逻辑',
+    );
+    expect(resolvedWithList.firstBlockIdx, equals(1));
+    expect(resolvedWithList.lastBlockIdx, equals(5));
+
+    final existingHl = HighlightItem(
+      id: 'hl_existing_1',
+      documentId: 'woshipm_doc',
+      text: b0,
+      note: '',
+      color: 'yellow',
+      locationStart: blocks[0].charStart,
+      locationEnd: blocks[0].charEnd,
+      createdAt: '2026-12-04T00:10:00Z',
+      tags: const [],
+    );
+
+    final fullDoc = DocumentFull(
+      meta: const DocumentMeta(
+        id: 'woshipm_doc',
+        title: '家装设计师核心护城河：为什么越做越轻松的设计师都有资产思维',
+        author: '设计师阿泽',
+        siteName: 'woshipm.com',
+        sourceUrl: 'https://www.woshipm.com/pmd/6123456.html',
+        category: 'article',
+        location: 'new',
+        wordCount: 2800,
+        readingProgress: 0.25,
+        lastActivityAt: '2026-12-04T00:20:00Z',
+        highlightsCount: 1,
+        hasBody: true,
+        hasBlog: true,
+        hasSubtitles: false,
+        tags: ['技术'],
+      ),
+      plainText: plainText,
+      blocks: blocks,
+      blogBlocks: const [],
+      highlights: [existingHl],
+    );
+
+    late WidgetRef capturedRef;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith((ref) async => const LibraryStats(
+                totalDocuments: 1,
+                totalHighlights: 1,
+                totalTags: 2,
+              )),
+          tagStatsProvider.overrideWith((ref) async => const [
+                TagStat(
+                  key: '邱洋有感',
+                  name: '邱洋有感',
+                  documentCount: 4,
+                  highlightCount: 8,
+                  totalCount: 12,
+                ),
+                TagStat(
+                  key: '技术',
+                  name: '技术',
+                  documentCount: 3,
+                  highlightCount: 5,
+                  totalCount: 8,
+                ),
+              ]),
+          duoShellStateProvider.overrideWith(
+            (ref) => const DuoShellState(
+              isVerticalBarActive: true,
+              verticalBarEdge: 'trailing',
+              isUnfolded: true,
+              sceneWidth: 951,
+              sceneHeight: 669,
+            ),
+          ),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, [fullDoc.meta]),
+          ),
+          activeDocumentProvider.overrideWith(
+            (ref) => _SeededActiveDocumentNotifier(
+              ref,
+              {'woshipm_doc': fullDoc},
+            ),
+          ),
+        ],
+        child: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(951, 669),
+            padding: EdgeInsets.only(right: 74, bottom: 12),
+          ),
+          child: Consumer(
+            builder: (context, ref, _) {
+              capturedRef = ref;
+              return const ReaderQApp();
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Switch left pane to `标准列表` (`library`) and open `woshipm_doc` (matching Screenshot 1–3!)
+    capturedRef.read(workspaceFilterProvider.notifier).state =
+        const WorkspaceFilter(navTab: 'library', location: 'all');
+    await capturedRef
+        .read(activeDocumentProvider.notifier)
+        .selectDocument('woshipm_doc');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(find.text('AI·1'), findsOneWidget);
+    expect(
+      capturedRef.read(documentListProvider).items.single.highlightsCount,
+      equals(1),
+    );
+
+    // Drag-select across blocks 1..4 in `SelectionArea`!
+    final block1Rect = tester.getRect(
+      find.byWidgetPredicate(
+        (w) => w is RichText && w.text.toPlainText().contains('绝大多数设计师的致命问题'),
+      ),
+    );
+    final block4Rect = tester.getRect(
+      find.byWidgetPredicate(
+        (w) => w is RichText && w.text.toPlainText().contains('我总结了行业三大无复利陷阱'),
+      ),
+    );
+    final gesture = await tester.startGesture(
+      Offset(block1Rect.left + 4, block1Rect.top + 8),
+    );
+    await tester.pump(const Duration(milliseconds: 550)); // long-press selection start
+    await gesture.moveTo(Offset(block4Rect.right - 2, block4Rect.bottom - 4));
+    await tester.pump(const Duration(milliseconds: 100));
+    await gesture.up();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(find.text('添加批注划线'), findsOneWidget);
+    await tester.tap(find.text('添加批注划线'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // Verify the upgraded Frosted Glass Bottom Sheet opens (with clean `\n\n` paragraph breaks!)
+    final createSheetFinder =
+        find.byKey(const ValueKey('create_highlight_bottom_sheet'));
+    expect(createSheetFinder, findsOneWidget);
+
+    // Enter note + add `#邱洋有感` & `#技术` tags
+    await tester.enterText(
+      find.descendant(
+        of: find.byKey(const ValueKey('create_sheet_note_input')),
+        matching: find.byType(EditableText),
+      ),
+      '复利资产沉淀是破局关键',
+    );
+    await tester.pump();
+    await tester.tap(
+      find.descendant(
+        of: createSheetFinder,
+        matching: find.textContaining('#邱洋有感'),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(
+      find.descendant(
+        of: createSheetFinder,
+        matching: find.textContaining('#技术'),
+      ),
+    );
+    await tester.pump();
+
+    // Tap `保存划线` -> on the VERY FIRST FRAME (`tester.pump()` with 0ms duration!), highlight MUST already be active!
+    await tester.tap(find.byKey(const ValueKey('create_sheet_save_btn')));
+    await tester.pump(); // Frame 1 (0ms, while bottom sheet is still animating out!)
+
+    final updatedDoc = capturedRef.read(activeDocumentProvider).doc!;
+    expect(updatedDoc.highlights.length, equals(2));
+    final createdHl = updatedDoc.highlights
+        .firstWhere((h) => h.id != 'hl_existing_1');
+    expect(createdHl.note, equals('复利资产沉淀是破局关键'));
+    expect(createdHl.tags, containsAll(<String>['邱洋有感', '技术']));
+    // Multi-paragraph breaks preserved cleanly instead of run-on concatenation!
+    expect(createdHl.text, contains('\n\n'));
+    expect(createdHl.text, contains('没有沉淀、没有归档、没有模型、没有标准化。'));
+
+    // Top bar `AI·2` and left list card `highlightsCount == 2` updated in 0ms!
+    expect(find.text('AI·2'), findsOneWidget);
+    expect(
+      capturedRef.read(documentListProvider).items.single.highlightsCount,
+      equals(2),
+    );
+
+    // Verify all 4 selected blocks in the reader have painted yellow highlight `backgroundColor` on Frame 1,
+    // while leading `\u3000` indentation spaces remain unhighlighted!
+    RichText findBlockRichText(String needle) {
+      return tester.widget<RichText>(
+        find.descendant(
+          of: find.byType(NativeReadingPane),
+          matching: find.byWidgetPredicate(
+            (w) => w is RichText && w.text.toPlainText().contains(needle),
+          ),
+        ),
+      );
+    }
+
+    bool hasHighlightedSubstring(InlineSpan root, String target) {
+      bool found = false;
+      root.visitChildren((span) {
+        if (span is TextSpan &&
+            (span.text ?? '').contains(target) &&
+            span.style?.backgroundColor != null) {
+          found = true;
+          return false;
+        }
+        return true;
+      });
+      return found;
+    }
+
+    bool leadingIndentIsUnhighlighted(InlineSpan root) {
+      TextSpan? firstLeaf;
+      root.visitChildren((span) {
+        if (span is TextSpan && (span.text ?? '').isNotEmpty) {
+          firstLeaf = span;
+          return false;
+        }
+        return true;
+      });
+      return firstLeaf != null &&
+          firstLeaf!.text!.startsWith('\u3000') &&
+          firstLeaf!.style?.backgroundColor == null;
+    }
+
+    expect(
+      hasHighlightedSubstring(
+        findBlockRichText('绝大多数设计师的致命问题').text,
+        '绝大多数设计师的致命问题',
+      ),
+      isTrue,
+    );
+    expect(
+      hasHighlightedSubstring(
+        findBlockRichText('无效重复劳动').text,
+        '无效重复劳动',
+      ),
+      isTrue,
+    );
+    final rt3 = findBlockRichText('没有沉淀、没有归档');
+    expect(hasHighlightedSubstring(rt3.text, '没有沉淀、没有归档'), isTrue);
+    expect(leadingIndentIsUnhighlighted(rt3.text), isTrue);
+
+    final rt4 = findBlockRichText('我总结了行业三大无复利陷阱');
+    expect(hasHighlightedSubstring(rt4.text, '我总结了行业三大无复利陷阱'), isTrue);
+    expect(leadingIndentIsUnhighlighted(rt4.text), isTrue);
+
+    // Settle remaining sheet & controller disposal timers cleanly
+    await tester.pump(const Duration(milliseconds: 500));
+  });
+
+  testWidgets(
+      'Neural TTS Smart Narrator sanitizes code/math/URLs, preserves paragraph prosody, hot-swaps voices via Floating Picker, and syncs 原文/AI博客',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(951, 669);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    // 1. Unit verify `TtsSmartNarratorSanitizer` keeps natural multi-sentence paragraphs intact while skipping code/math/URLs
+    final mixedBlocks = <ArticleBlockModel>[
+      const ArticleBlockModel(
+        kind: 'heading',
+        level: 2,
+        text: '一、智能体工程的上下文演化',
+        charStart: 0,
+        charEnd: 13,
+      ),
+      const ArticleBlockModel(
+        kind: 'paragraph',
+        text:
+            '第一句阐述核心背景。第二句连接上下文逻辑，保持呼吸韵律！详情参见 [官方文档](https://docs.example.com/agent/v2) 或 https://raw.example.com/dump.json。',
+        charStart: 15,
+        charEnd: 120,
+      ),
+      const ArticleBlockModel(
+        kind: 'code_block',
+        code: 'fn main() { println!("never read code aloud!"); }',
+        charStart: 122,
+        charEnd: 171,
+      ),
+      const ArticleBlockModel(
+        kind: 'math_block',
+        latex: r'\int_0^\infty e^{-x^2} dx',
+        charStart: 173,
+        charEnd: 198,
+      ),
+      const ArticleBlockModel(
+        kind: 'paragraph',
+        text: '总结段落收尾。',
+        charStart: 200,
+        charEnd: 207,
+      ),
+    ];
+
+    final narrationQueue =
+        TtsSmartNarratorSanitizer.buildNaturalQueue(mixedBlocks);
+    // Code block & math block skipped; paragraph 1 kept whole (NOT chopped into 3 robotic fragments!)
+    expect(narrationQueue.length, equals(3));
+    expect(narrationQueue[0].utterance, equals('一、智能体工程的上下文演化。'));
+    expect(narrationQueue[1].blockIdx, equals(1));
+    expect(narrationQueue[1].utterance, contains('第一句阐述核心背景。第二句连接上下文逻辑'));
+    expect(narrationQueue[1].utterance, contains('官方文档'));
+    expect(narrationQueue[1].utterance, isNot(contains('https://')));
+    expect(narrationQueue[2].blockIdx, equals(4));
+
+    // 2. End-to-end UI verification on unfolded `iPhone duo`: top `听书` chip -> Floating Mini Bar -> Voice Picker -> AI博客 TTS
+    const blogP1 = '这是 AI 深度解读博客的第一自然段，支持超拟人音色朗读与段落同步高亮。';
+    final fullDoc = DocumentFull(
+      meta: const DocumentMeta(
+        id: 'tts_neural_doc',
+        title: '超拟人有声阅读体验测试专刊',
+        author: 'ReaderQ Audio Lab',
+        siteName: 'readerq.ai',
+        imageUrl: 'https://images.woshipm.com/2026/12/cover_pencils.jpg',
+        category: 'article',
+        location: 'new',
+        wordCount: 900,
+        readingProgress: 0.0,
+        lastActivityAt: '2026-12-04T06:00:00Z',
+        highlightsCount: 0,
+        hasBody: true,
+        hasBlog: true,
+        hasSubtitles: false,
+        tags: [],
+      ),
+      plainText: '一、智能体工程的上下文演化\n\n总结段落收尾。',
+      blocks: mixedBlocks,
+      blogMarkdown: blogP1,
+      blogBlocks: const [
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: blogP1,
+          charStart: 0,
+          charEnd: blogP1.length,
+        ),
+      ],
+      highlights: const [],
+    );
+
+    late WidgetRef capturedRef;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith((ref) async => const LibraryStats(
+                totalDocuments: 1,
+                totalHighlights: 0,
+                totalTags: 0,
+              )),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          duoShellStateProvider.overrideWith(
+            (ref) => const DuoShellState(
+              isVerticalBarActive: true,
+              verticalBarEdge: 'trailing',
+              isUnfolded: true,
+              sceneWidth: 951,
+              sceneHeight: 669,
+            ),
+          ),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, [fullDoc.meta]),
+          ),
+          activeDocumentProvider.overrideWith(
+            (ref) => _SeededActiveDocumentNotifier(
+              ref,
+              {'tts_neural_doc': fullDoc},
+            ),
+          ),
+        ],
+        child: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(951, 669),
+            padding: EdgeInsets.only(right: 74, bottom: 12),
+          ),
+          child: Consumer(
+            builder: (context, ref, _) {
+              capturedRef = ref;
+              return const ReaderQApp();
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    await capturedRef
+        .read(activeDocumentProvider.notifier)
+        .selectDocument('tts_neural_doc');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Default provider is `edge` (`晓晓`)! Tap top `听书` capsule chip -> activates reader TTS
+    expect(find.text('听书'), findsOneWidget);
+    await tester.tap(find.text('听书'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+
+    final ttsCtrl = capturedRef.read(ttsControllerProvider);
+    expect(ttsCtrl.value.isPlaying, isTrue);
+    expect(ttsCtrl.value.sourceMode, equals('reader'));
+    expect(ttsCtrl.value.activeProvider, equals('edge'));
+    expect(ttsCtrl.value.voiceBadgeText, equals('晓晓'));
+    expect(
+      ttsCtrl.activeCoverUrl,
+      equals('https://images.woshipm.com/2026/12/cover_pencils.jpg'),
+    );
+    expect(ttsCtrl.totalEstimatedSeconds, greaterThan(10.0));
+
+    // Verify Lock Screen continuous timeline scrubber jump (`seekToArticleSecond`) jumps directly to final paragraph!
+    await ttsCtrl.seekToArticleSecond(ttsCtrl.totalEstimatedSeconds - 0.5);
+    await tester.pump();
+    expect(ttsCtrl.value.currentBlockIndex, equals(4));
+
+    // Tap `floating_tts_voice_btn` -> opens Frosted Voice Picker Sheet -> switch to `云希`
+    final voiceBtn = find.byKey(const ValueKey('floating_tts_voice_btn'));
+    expect(voiceBtn, findsOneWidget);
+    await tester.tap(voiceBtn);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(
+      find.byKey(const ValueKey('tts_voice_picker_sheet')),
+      findsOneWidget,
+    );
+    await tester.tap(
+      find.byKey(const ValueKey('tts_voice_opt_zh-CN-YunxiNeural')),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(ttsCtrl.value.activeVoice, equals('zh-CN-YunxiNeural'));
+    expect(ttsCtrl.value.voiceBadgeText, equals('云希'));
+
+    // Switch to `AI博客` tab -> top button shows `听书` for blog mode -> tap to read AI Blog!
+    await tester.tap(find.text('AI博客'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(find.text('听书'), findsOneWidget);
+    await tester.tap(find.text('听书'));
+    await tester.pump();
+    expect(ttsCtrl.value.sourceMode, equals('blog'));
+    expect(find.textContaining('AI博客 1 / 1'), findsOneWidget);
+
+    await ttsCtrl.stop();
+    await tester.pump(const Duration(milliseconds: 200));
+  });
 }
 
 class _SeededActiveDocumentNotifier extends ActiveDocumentNotifier {
@@ -2262,34 +2781,55 @@ class _SeededActiveDocumentNotifier extends ActiveDocumentNotifier {
   }
 
   @override
+  Future<HighlightItem?> createHighlight({
+    required String text,
+    String note = '',
+    String color = 'yellow',
+    int? locationStart,
+    int? locationEnd,
+    List<String> tags = const [],
+  }) async {
+    final created = await super.createHighlight(
+      text: text,
+      note: note,
+      color: color,
+      locationStart: locationStart,
+      locationEnd: locationEnd,
+      tags: tags,
+    );
+    final cur = state.doc;
+    if (cur != null) {
+      _docs[cur.meta.id] = cur;
+    }
+    return created;
+  }
+
+  @override
   Future<void> updateHighlight({
     required String highlightId,
     required String note,
     required String color,
     required List<String> tags,
   }) async {
-    final d = state.doc;
-    if (d == null) return;
-    final updated = d.highlights.map((h) {
-      if (h.id != highlightId) return h;
-      return h.copyWith(note: note, color: color, tags: tags);
-    }).toList();
-    final nextDoc = d.copyWith(highlights: updated);
-    _docs[d.meta.id] = nextDoc;
-    state = state.copyWith(doc: nextDoc);
+    await super.updateHighlight(
+      highlightId: highlightId,
+      note: note,
+      color: color,
+      tags: tags,
+    );
+    final cur = state.doc;
+    if (cur != null) {
+      _docs[cur.meta.id] = cur;
+    }
   }
 
   @override
   Future<void> deleteHighlight(String highlightId) async {
-    final d = state.doc;
-    if (d == null) return;
-    final updated = d.highlights.where((h) => h.id != highlightId).toList();
-    final nextDoc = d.copyWith(
-      highlights: updated,
-      meta: d.meta.copyWith(highlightsCount: updated.length),
-    );
-    _docs[d.meta.id] = nextDoc;
-    state = state.copyWith(doc: nextDoc);
+    await super.deleteHighlight(highlightId);
+    final cur = state.doc;
+    if (cur != null) {
+      _docs[cur.meta.id] = cur;
+    }
   }
 }
 

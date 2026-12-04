@@ -424,11 +424,15 @@ class _AdaptiveWorkspaceShellState
         final doc = ref.read(activeDocumentProvider).doc;
         if (doc == null) return;
         final tts = ref.read(ttsControllerProvider);
-        if (tts.value.isActive && tts.value.documentId == doc.meta.id) {
+        final activeMode =
+            ref.read(duoReaderViewModeProvider) == 'blog' ? 'blog' : 'reader';
+        if (tts.value.isActive &&
+            tts.value.documentId == doc.meta.id &&
+            tts.value.sourceMode == activeMode) {
           tts.togglePauseResume();
         } else {
           final speed = ref.read(settingsProvider).ttsSpeed;
-          tts.startDocument(doc, speed: speed);
+          tts.startDocument(doc, speed: speed, sourceMode: activeMode);
         }
         break;
 
@@ -2663,7 +2667,7 @@ class _SyncFloatingPill extends StatelessWidget {
   }
 }
 
-class _FloatingTtsMiniBar extends StatelessWidget {
+class _FloatingTtsMiniBar extends ConsumerWidget {
   final ReaderPalette palette;
   final TtsPlaybackState state;
   final TtsAudiobookController controller;
@@ -2674,18 +2678,365 @@ class _FloatingTtsMiniBar extends StatelessWidget {
     required this.controller,
   });
 
+  Future<void> _showQuickVoicePickerSheet(
+    BuildContext context,
+    WidgetRef ref,
+  ) async {
+    ReaderHaptics.lightTap();
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: false,
+      backgroundColor: Colors.transparent,
+      barrierColor: Colors.black.withValues(alpha: 0.28),
+      builder: (sheetCtx) {
+        return Consumer(
+          builder: (sheetCtx, sheetRef, _) {
+            final livePalette = sheetRef.watch(paletteProvider);
+            final settings = sheetRef.watch(settingsProvider);
+            final mq = MediaQuery.of(sheetCtx);
+            final bottomSafe =
+                mq.padding.bottom > 14.0 ? mq.padding.bottom : 14.0;
+
+            return ValueListenableBuilder<TtsPlaybackState>(
+              valueListenable: controller,
+              builder: (_, liveState, __) {
+                final curProv = liveState.activeProvider;
+                final curVoice = liveState.activeVoice;
+                final presets = TtsVoiceCatalog.presetsForProvider(curProv);
+
+                const engines = <(String id, String label, IconData icon)>[
+                  ('edge', 'Edge 真人', LucideIcons.sparkles),
+                  ('openai_tts', 'AI 语音', LucideIcons.cpu),
+                  ('doubao_tts', '豆包语音', LucideIcons.audioLines),
+                  ('system_offline', '离线高阶', LucideIcons.smartphone),
+                ];
+
+                return Align(
+                  alignment: Alignment.bottomCenter,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: 560,
+                      maxHeight: mq.size.height * 0.68,
+                    ),
+                    child: MasterpieceGlassScope(
+                      enabled: settings.isWallpaperEnabled,
+                      glassOpacity:
+                          settings.readerGlassOpacity.clamp(0.80, 0.94),
+                      wallpaperMode: settings.wallpaperMode,
+                      child: FrostedGlassSurface(
+                        key: const ValueKey('tts_voice_picker_sheet'),
+                        palette: livePalette,
+                        blurSigma: 30,
+                        opacityBoost: 0.08,
+                        borderRadius: const BorderRadius.vertical(
+                          top: Radius.circular(24),
+                        ),
+                        padding: EdgeInsets.fromLTRB(
+                          18,
+                          10,
+                          18,
+                          bottomSafe + 6,
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Center(
+                              child: Container(
+                                width: 38,
+                                height: 4.5,
+                                decoration: BoxDecoration(
+                                  color: livePalette.textMuted
+                                      .withValues(alpha: 0.36),
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            Row(
+                              children: [
+                                Icon(
+                                  LucideIcons.headphones,
+                                  size: 16,
+                                  color: livePalette.accent,
+                                ),
+                                const SizedBox(width: 7),
+                                Expanded(
+                                  child: Text(
+                                    '切换超拟人朗读引擎与音色',
+                                    style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w800,
+                                      color: livePalette.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                                Text(
+                                  '换音色即时无缝生效',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: livePalette.textMuted,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 12),
+                            SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                children: [
+                                  for (final eng in engines) ...[
+                                    GestureDetector(
+                                      key: ValueKey('tts_eng_chip_${eng.$1}'),
+                                      behavior: HitTestBehavior.opaque,
+                                      onTap: () {
+                                        ReaderHaptics.selectionTick(
+                                          bypassThrottle: true,
+                                        );
+                                        final defVoice = TtsVoiceCatalog
+                                            .defaultVoiceForProvider(eng.$1);
+                                        controller.switchVoiceAndProvider(
+                                          provider: eng.$1,
+                                          voice: defVoice,
+                                        );
+                                      },
+                                      child: Container(
+                                        margin: const EdgeInsets.only(right: 8),
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 7,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: curProv == eng.$1
+                                              ? livePalette.accent
+                                              : livePalette.surfaceElevated,
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                          border: Border.all(
+                                            color: curProv == eng.$1
+                                                ? livePalette.accent
+                                                : livePalette.border,
+                                          ),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              eng.$3,
+                                              size: 13,
+                                              color: curProv == eng.$1
+                                                  ? Colors.white
+                                                  : livePalette.textSecondary,
+                                            ),
+                                            const SizedBox(width: 5),
+                                            Text(
+                                              eng.$2,
+                                              style: TextStyle(
+                                                fontSize: 12.2,
+                                                fontWeight: FontWeight.w700,
+                                                color: curProv == eng.$1
+                                                    ? Colors.white
+                                                    : livePalette.textPrimary,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            if (presets.isEmpty)
+                              Container(
+                                padding: const EdgeInsets.all(14),
+                                decoration: BoxDecoration(
+                                  color: livePalette.surfaceElevated
+                                      .withValues(alpha: 0.65),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: livePalette.border),
+                                ),
+                                child: Text(
+                                  '已启用系统离线高阶语音，将自动优选当前设备已安装的 Siri / Enhanced 增强高品质声线，完全无需联网。',
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    height: 1.5,
+                                    color: livePalette.textSecondary,
+                                  ),
+                                ),
+                              )
+                            else
+                              Flexible(
+                                child: SingleChildScrollView(
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      for (final v in presets) ...[
+                                        GestureDetector(
+                                          key: ValueKey('tts_voice_opt_${v.id}'),
+                                          behavior: HitTestBehavior.opaque,
+                                          onTap: () {
+                                            ReaderHaptics.lightTap();
+                                            controller.switchVoiceAndProvider(
+                                              provider: v.provider,
+                                              voice: v.id,
+                                            );
+                                            Navigator.of(sheetCtx).pop();
+                                          },
+                                          child: Container(
+                                            margin: const EdgeInsets.only(
+                                              bottom: 8,
+                                            ),
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 12,
+                                              vertical: 10,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: curVoice == v.id
+                                                  ? livePalette.accentSoft
+                                                  : livePalette.surfaceElevated
+                                                      .withValues(alpha: 0.65),
+                                              borderRadius:
+                                                  BorderRadius.circular(12),
+                                              border: Border.all(
+                                                color: curVoice == v.id
+                                                    ? livePalette.accent
+                                                    : livePalette.border,
+                                                width:
+                                                    curVoice == v.id ? 1.4 : 1,
+                                              ),
+                                            ),
+                                            child: Row(
+                                              children: [
+                                                Expanded(
+                                                  child: Column(
+                                                    crossAxisAlignment:
+                                                        CrossAxisAlignment
+                                                            .start,
+                                                    children: [
+                                                      Row(
+                                                        children: [
+                                                          Flexible(
+                                                            child: Text(
+                                                              v.name,
+                                                              maxLines: 1,
+                                                              overflow:
+                                                                  TextOverflow
+                                                                      .ellipsis,
+                                                              style: TextStyle(
+                                                                fontSize: 13.2,
+                                                                fontWeight:
+                                                                    FontWeight
+                                                                        .w700,
+                                                                color: livePalette
+                                                                    .textPrimary,
+                                                              ),
+                                                            ),
+                                                          ),
+                                                          const SizedBox(
+                                                            width: 6,
+                                                          ),
+                                                          Container(
+                                                            padding:
+                                                                const EdgeInsets
+                                                                    .symmetric(
+                                                              horizontal: 6,
+                                                              vertical: 1.5,
+                                                            ),
+                                                            decoration:
+                                                                BoxDecoration(
+                                                              color: livePalette
+                                                                  .accentSoft,
+                                                              borderRadius:
+                                                                  BorderRadius
+                                                                      .circular(
+                                                                        999,
+                                                                      ),
+                                                            ),
+                                                            child: Text(
+                                                              v.badge,
+                                                              style: TextStyle(
+                                                                fontSize: 10,
+                                                                fontWeight:
+                                                                    FontWeight
+                                                                        .w700,
+                                                                color:
+                                                                    livePalette
+                                                                        .accent,
+                                                              ),
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      ),
+                                                      const SizedBox(height: 2),
+                                                      Text(
+                                                        v.subtitle,
+                                                        style: TextStyle(
+                                                          fontSize: 11.5,
+                                                          color: livePalette
+                                                              .textMuted,
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                                if (curVoice == v.id)
+                                                  Icon(
+                                                    LucideIcons.check,
+                                                    size: 16,
+                                                    color: livePalette.accent,
+                                                  ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final subtitleText = state.isBuffering
+        ? '正在合成自然段 ${state.currentBlockIndex + 1} / ${state.totalBlocks}...'
+        : '${state.sourceMode == "blog" ? "AI博客" : "段落"} ${state.currentBlockIndex + 1} / ${state.totalBlocks}${state.usingOfflineFallback ? " · 离线音色" : ""}';
+
     return FrostedGlassSurface(
       palette: palette,
       blurSigma: 26,
       opacityBoost: 0.08,
       borderRadius: BorderRadius.circular(18),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       child: Row(
         children: [
-          Icon(LucideIcons.volume2, size: 18, color: palette.accent),
-          const SizedBox(width: 10),
+          if (state.isBuffering)
+            SizedBox(
+              width: 17,
+              height: 17,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: palette.accent,
+              ),
+            )
+          else
+            Icon(LucideIcons.headphones, size: 18, color: palette.accent),
+          const SizedBox(width: 9),
           Expanded(
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -2696,54 +3047,105 @@ class _FloatingTtsMiniBar extends StatelessWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 12.5,
+                    fontSize: 12.3,
                     fontWeight: FontWeight.w600,
                     color: palette.textPrimary,
                   ),
                 ),
                 Text(
-                  '段落 ${state.currentBlockIndex + 1} / ${state.totalBlocks}',
-                  style: TextStyle(fontSize: 11, color: palette.textMuted),
+                  subtitleText,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 10.8, color: palette.textMuted),
                 ),
               ],
             ),
           ),
+          GestureDetector(
+            key: const ValueKey('floating_tts_voice_btn'),
+            behavior: HitTestBehavior.opaque,
+            onTap: () => _showQuickVoicePickerSheet(context, ref),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: palette.accentSoft,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                  color: palette.accent.withValues(alpha: 0.30),
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(LucideIcons.mic, size: 11.5, color: palette.accent),
+                  const SizedBox(width: 3),
+                  Text(
+                    state.voiceBadgeText,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: palette.accent,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 2),
           TextButton(
+            style: TextButton.styleFrom(
+              minimumSize: const Size(38, 32),
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+            ),
             onPressed: () {
-              const speeds = [1.0, 1.25, 1.5, 1.75, 2.0, 0.85];
-              final next =
-                  speeds[(speeds.indexOf(state.speed) + 1) % speeds.length];
+              const speeds = [1.0, 1.15, 1.25, 1.5, 1.75, 2.0, 0.85];
+              final curIdx = speeds.indexWhere(
+                (s) => (s - state.speed).abs() < 0.04,
+              );
+              final next = speeds[(curIdx + 1) % speeds.length];
               controller.setSpeed(next);
             },
             child: Text(
-              '${state.speed}x',
+              '${state.speed.toStringAsFixed(state.speed * 100 % 25 == 0 && state.speed * 10 % 1 == 0 ? 1 : 2)}x',
               style: TextStyle(
-                fontSize: 12,
+                fontSize: 11.8,
                 fontWeight: FontWeight.w700,
                 color: palette.accent,
               ),
             ),
           ),
           IconButton(
-            icon: Icon(LucideIcons.chevronLeft,
-                size: 18, color: palette.textPrimary),
+            visualDensity: VisualDensity.compact,
+            icon: Icon(
+              LucideIcons.chevronLeft,
+              size: 17,
+              color: palette.textPrimary,
+            ),
             onPressed: () => controller.skipDelta(-1),
           ),
           IconButton(
+            visualDensity: VisualDensity.compact,
             icon: Icon(
-              state.isPlaying ? LucideIcons.pause : LucideIcons.play,
-              size: 18,
+              state.isPlaying || state.isBuffering
+                  ? LucideIcons.pause
+                  : LucideIcons.play,
+              size: 17,
               color: palette.accent,
             ),
             onPressed: controller.togglePauseResume,
           ),
           IconButton(
-            icon: Icon(LucideIcons.chevronRight,
-                size: 18, color: palette.textPrimary),
+            visualDensity: VisualDensity.compact,
+            icon: Icon(
+              LucideIcons.chevronRight,
+              size: 17,
+              color: palette.textPrimary,
+            ),
             onPressed: () => controller.skipDelta(1),
           ),
           IconButton(
-            icon: Icon(LucideIcons.x, size: 16, color: palette.textMuted),
+            visualDensity: VisualDensity.compact,
+            icon: Icon(LucideIcons.x, size: 15, color: palette.textMuted),
             onPressed: controller.stop,
           ),
         ],

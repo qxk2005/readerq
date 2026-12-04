@@ -5,6 +5,7 @@ pub mod html_ast;
 pub mod models;
 pub mod oss_vault;
 pub mod sync_ai;
+pub mod tts_engine;
 
 use anyhow::{anyhow, Result};
 use db::{
@@ -241,6 +242,14 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
         "get_settings" => {
             return with_read_conn(db_path, |conn| Ok(ok_json(get_settings(conn)?)));
         }
+        "get_tts_cache_stats" => {
+            let stats = tts_engine::get_tts_cache_stats(db_path);
+            return Ok(ok_json(tts_engine::serialize_tts_stats_map(&stats)));
+        }
+        "clear_tts_cache" => {
+            let stats = tts_engine::clear_tts_cache(db_path)?;
+            return Ok(ok_json(tts_engine::serialize_tts_stats_map(&stats)));
+        }
         "get_cached_ai_models" => {
             let base_url = payload
                 .get("base_url")
@@ -428,7 +437,13 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
             {
                 tags.push("readerq".to_string());
             }
-            let hl_id = format!("local_{}", chrono::Utc::now().timestamp_micros());
+            let hl_id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("local_{}", chrono::Utc::now().timestamp_micros()));
             let now = crate::db::now_iso_utc();
             let parent_doc_info: Option<(String, Option<String>, Option<String>, String)> = conn
                 .query_row(
@@ -1140,6 +1155,25 @@ async fn dispatch_async(
                 .unwrap_or("");
             let client = build_http_client()?;
             sync_ai::test_readwise_token(&client, token).await
+        }
+        "synthesize_tts_chunk" => {
+            let res = tts_engine::synthesize_tts_chunk_with_cache(&db_path, &payload, cancel).await?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "test_tts_connection" => {
+            let mut test_payload = payload.clone();
+            if let Some(obj) = test_payload.as_object_mut() {
+                if !obj.contains_key("text") {
+                    obj.insert(
+                        "text".to_string(),
+                        json!("你好，这里是 ReaderQ 超拟人文章朗读试听，中英文 Mixed Reading 自然流畅。"),
+                    );
+                }
+                obj.insert("bypass_cache".to_string(), json!(true));
+                obj.insert("allow_edge_fallback".to_string(), json!(false));
+            }
+            let res = tts_engine::synthesize_tts_chunk_with_cache(&db_path, &test_payload, cancel).await?;
+            Ok(serde_json::to_value(res)?)
         }
         "test_oss_connection" => {
             let region = payload

@@ -312,6 +312,42 @@ fn init_schema(conn: &Connection) -> Result<()> {
         ",
     )?;
 
+    // One-time seamless upgrade of legacy default `tts_provider = "system"` -> `"edge"` (`zh-CN-XiaoxiaoNeural`)
+    let tts_migrated: bool = conn
+        .query_row(
+            "SELECT 1 FROM settings WHERE key = 'tts_neural_v1_migrated'",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if !tts_migrated {
+        let cur_prov: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'tts_provider'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let unquoted_prov = cur_prov
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<String>(s).ok())
+            .or(cur_prov);
+        if unquoted_prov.as_deref().unwrap_or("system") == "system" {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('tts_provider', 'edge')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES ('tts_voice', 'zh-CN-XiaoxiaoNeural')",
+                [],
+            )?;
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('tts_neural_v1_migrated', 'true')",
+            [],
+        )?;
+    }
+
     Ok(())
 }
 
@@ -1132,6 +1168,16 @@ pub fn get_aligned_highlights_for_document(
         return Ok(highlights);
     }
 
+    // Fast path: if every non-AI-blog highlight already carries resolved `[location_start, location_end)`,
+    // skip redundant Zstd HTML decompression & full DOM AST re-parsing on highlight CRUD!
+    let needs_align = highlights.iter().any(|h| {
+        let is_ai_blog = h.tags.iter().any(|t| t.trim().eq_ignore_ascii_case("ai_blog"));
+        !is_ai_blog && (h.location_start.is_none() || h.location_end.is_none())
+    });
+    if !needs_align {
+        return Ok(highlights);
+    }
+
     let meta_opt: Option<(Option<String>, Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT source_url, url, summary FROM documents_meta WHERE id = ?1",
@@ -1899,12 +1945,47 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
         tts_provider: map
             .get("tts_provider")
             .cloned()
-            .unwrap_or_else(|| "system".to_string()),
-        tts_voice: map.get("tts_voice").cloned().filter(|s| !s.is_empty()),
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "edge".to_string()),
+        tts_voice: map
+            .get("tts_voice")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some("zh-CN-XiaoxiaoNeural".to_string())),
         tts_speed: map
             .get("tts_speed")
             .and_then(|s| s.parse().ok())
             .unwrap_or(1.0),
+        tts_openai_reuse_ai_config: map
+            .get("tts_openai_reuse_ai_config")
+            .map(|s| s != "false")
+            .unwrap_or(true),
+        tts_openai_base_url: map
+            .get("tts_openai_base_url")
+            .cloned()
+            .filter(|s| !s.is_empty()),
+        tts_openai_api_key: map
+            .get("tts_openai_api_key")
+            .cloned()
+            .filter(|s| !s.is_empty()),
+        tts_openai_model: map
+            .get("tts_openai_model")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "gpt-4o-mini-tts".to_string()),
+        tts_doubao_app_id: map
+            .get("tts_doubao_app_id")
+            .cloned()
+            .filter(|s| !s.is_empty()),
+        tts_doubao_access_token: map
+            .get("tts_doubao_access_token")
+            .cloned()
+            .filter(|s| !s.is_empty()),
+        tts_doubao_resource_id: map
+            .get("tts_doubao_resource_id")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "seed-tts-2.0".to_string()),
         icloud_sync_enabled: map
             .get("icloud_sync_enabled")
             .map(|s| s != "false")

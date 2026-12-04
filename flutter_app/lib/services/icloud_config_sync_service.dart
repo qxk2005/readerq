@@ -35,6 +35,9 @@ class IcloudConfigSyncService {
   static const Set<String> _secretKeys = {
     'readwise_token',
     'openai_api_key',
+    'tts_openai_api_key',
+    'tts_doubao_app_id',
+    'tts_doubao_access_token',
     'oss_region',
     'oss_bucket',
     'oss_access_key_id',
@@ -59,7 +62,12 @@ class IcloudConfigSyncService {
     'auto_add_readerq_tag',
     'daily_review_target',
     'tts_provider',
+    'tts_voice',
     'tts_speed',
+    'tts_openai_reuse_ai_config',
+    'tts_openai_base_url',
+    'tts_openai_model',
+    'tts_doubao_resource_id',
     'wallpaper_mode',
     'wallpaper_id',
     'wallpaper_glass_opacity',
@@ -171,7 +179,11 @@ class IcloudConfigSyncService {
       'auto_add_readerq_tag': s.autoAddReaderqTag.toString(),
       'daily_review_target': s.dailyReviewTarget.toString(),
       'tts_provider': s.ttsProvider,
+      'tts_voice': s.ttsVoice,
       'tts_speed': s.ttsSpeed.toString(),
+      'tts_openai_reuse_ai_config': s.ttsOpenaiReuseAiConfig.toString(),
+      'tts_openai_model': s.ttsOpenaiModel,
+      'tts_doubao_resource_id': s.ttsDoubaoResourceId,
       'wallpaper_mode':
           s.wallpaperMode == 'custom' ? 'daily' : s.wallpaperMode,
       'wallpaper_id': s.wallpaperId,
@@ -196,6 +208,10 @@ class IcloudConfigSyncService {
 
     putIfNonEmpty('readwise_token', s.readwiseToken);
     putIfNonEmpty('openai_api_key', s.openaiApiKey);
+    putIfNonEmpty('tts_openai_base_url', s.ttsOpenaiBaseUrl);
+    putIfNonEmpty('tts_openai_api_key', s.ttsOpenaiApiKey);
+    putIfNonEmpty('tts_doubao_app_id', s.ttsDoubaoAppId);
+    putIfNonEmpty('tts_doubao_access_token', s.ttsDoubaoAccessToken);
     putIfNonEmpty('oss_region', s.ossRegion);
     putIfNonEmpty('oss_bucket', s.ossBucket);
     putIfNonEmpty('oss_access_key_id', s.ossAccessKeyId);
@@ -316,8 +332,10 @@ class IcloudConfigSyncService {
           updates[k] = v;
         }
       } else if (_preferenceKeys.contains(k)) {
-        if (isNewer && localMap[k] != v) {
-          updates[k] = v;
+        final normalizedV =
+            (k == 'tts_provider' && v == 'system') ? 'edge' : v;
+        if (isNewer && localMap[k] != normalizedV) {
+          updates[k] = normalizedV;
         }
       }
     }

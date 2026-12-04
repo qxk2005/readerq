@@ -14,6 +14,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../models/reader_models.dart';
 import '../../services/icloud_config_sync_service.dart';
 import '../../services/reader_haptics.dart';
+import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
@@ -114,6 +115,22 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   _MigrationReportData? _migrationReport;
   String? _migrationError;
 
+  // Neural Audiobook TTS controllers & audition state
+  late final TextEditingController _ttsVoiceCtrl;
+  late final TextEditingController _ttsOpenaiBaseUrlCtrl;
+  late final TextEditingController _ttsOpenaiKeyCtrl;
+  late final TextEditingController _ttsOpenaiModelCtrl;
+  late final TextEditingController _ttsDoubaoAppIdCtrl;
+  late final TextEditingController _ttsDoubaoTokenCtrl;
+  late final TextEditingController _ttsDoubaoResourceCtrl;
+  bool _obscureTtsOpenaiKey = true;
+  bool _obscureTtsDoubaoToken = true;
+  bool _isPreviewingTts = false;
+  String? _ttsPreviewBanner;
+  bool _ttsPreviewIsError = false;
+  int _ttsCacheFileCount = 0;
+  int _ttsCacheTotalBytes = 0;
+
   bool _controllersHydrated = false;
 
   static const String _workspaceLegacyDbPath =
@@ -137,6 +154,16 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     _ossPathPrefixCtrl = TextEditingController(text: s.ossPathPrefix);
     _vaultMasterPassCtrl = TextEditingController();
 
+    _ttsVoiceCtrl = TextEditingController(text: s.ttsVoice);
+    _ttsOpenaiBaseUrlCtrl =
+        TextEditingController(text: s.ttsOpenaiBaseUrl ?? '');
+    _ttsOpenaiKeyCtrl = TextEditingController(text: s.ttsOpenaiApiKey ?? '');
+    _ttsOpenaiModelCtrl = TextEditingController(text: s.ttsOpenaiModel);
+    _ttsDoubaoAppIdCtrl = TextEditingController(text: s.ttsDoubaoAppId ?? '');
+    _ttsDoubaoTokenCtrl =
+        TextEditingController(text: s.ttsDoubaoAccessToken ?? '');
+    _ttsDoubaoResourceCtrl = TextEditingController(text: s.ttsDoubaoResourceId);
+
     if (s.readwiseToken != null || s.openaiApiKey != null || s.ossBucket != null) {
       _controllersHydrated = true;
     }
@@ -144,6 +171,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && ReaderQCoreBridge.instance.isInitialized) {
         unawaited(_probeCloudDiffNow());
+        unawaited(_refreshTtsCacheStats());
         unawaited(
           ref
               .read(syncControllerProvider.notifier)
@@ -248,7 +276,84 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     _ossAkSecretCtrl.text = s.ossAccessKeySecret ?? '';
     _ossCustomDomainCtrl.text = s.ossCustomDomain ?? '';
     _ossPathPrefixCtrl.text = s.ossPathPrefix;
+    _ttsVoiceCtrl.text = s.ttsVoice;
+    _ttsOpenaiBaseUrlCtrl.text = s.ttsOpenaiBaseUrl ?? '';
+    _ttsOpenaiKeyCtrl.text = s.ttsOpenaiApiKey ?? '';
+    _ttsOpenaiModelCtrl.text = s.ttsOpenaiModel;
+    _ttsDoubaoAppIdCtrl.text = s.ttsDoubaoAppId ?? '';
+    _ttsDoubaoTokenCtrl.text = s.ttsDoubaoAccessToken ?? '';
+    _ttsDoubaoResourceCtrl.text = s.ttsDoubaoResourceId;
     _controllersHydrated = true;
+  }
+
+  Future<void> _refreshTtsCacheStats() async {
+    if (!ReaderQCoreBridge.instance.isInitialized) return;
+    try {
+      final raw = await ReaderQCoreBridge.instance.call('get_tts_cache_stats')
+          as Map<String, dynamic>?;
+      if (!mounted || raw == null) return;
+      setState(() {
+        _ttsCacheFileCount = (raw['file_count'] as num?)?.toInt() ?? 0;
+        _ttsCacheTotalBytes = (raw['total_bytes'] as num?)?.toInt() ?? 0;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _saveTtsAdvancedSettings({bool showToast = true}) async {
+    final s = ref.read(settingsProvider);
+    final voice = _ttsVoiceCtrl.text.trim().isEmpty
+        ? TtsVoiceCatalog.defaultVoiceForProvider(s.ttsProvider)
+        : _ttsVoiceCtrl.text.trim();
+    await ref.read(settingsProvider.notifier).updateMap({
+      'tts_voice': voice,
+      'tts_openai_base_url': _ttsOpenaiBaseUrlCtrl.text.trim(),
+      'tts_openai_api_key': _ttsOpenaiKeyCtrl.text.trim(),
+      'tts_openai_model': _ttsOpenaiModelCtrl.text.trim().isEmpty
+          ? 'gpt-4o-mini-tts'
+          : _ttsOpenaiModelCtrl.text.trim(),
+      'tts_doubao_app_id': _ttsDoubaoAppIdCtrl.text.trim(),
+      'tts_doubao_access_token': _ttsDoubaoTokenCtrl.text.trim(),
+      'tts_doubao_resource_id': _ttsDoubaoResourceCtrl.text.trim().isEmpty
+          ? 'seed-tts-2.0'
+          : _ttsDoubaoResourceCtrl.text.trim(),
+    });
+    if (showToast) {
+      _showToast('已保存超拟人语音朗读配置');
+    }
+  }
+
+  Future<void> _previewCurrentTtsVoice(AppSettings s) async {
+    if (_isPreviewingTts) return;
+    setState(() {
+      _isPreviewingTts = true;
+      _ttsPreviewBanner = null;
+      _ttsPreviewIsError = false;
+    });
+    await _saveTtsAdvancedSettings(showToast: false);
+    final latest = ref.read(settingsProvider);
+    final voice = _ttsVoiceCtrl.text.trim().isEmpty
+        ? latest.ttsVoice
+        : _ttsVoiceCtrl.text.trim();
+    final res = await ref.read(ttsControllerProvider).previewVoice(
+      provider: latest.ttsProvider,
+      voice: voice,
+      extraOverrides: {
+        'openai_reuse_ai_config': latest.ttsOpenaiReuseAiConfig,
+        'openai_base_url': _ttsOpenaiBaseUrlCtrl.text.trim(),
+        'openai_api_key': _ttsOpenaiKeyCtrl.text.trim(),
+        'openai_model': _ttsOpenaiModelCtrl.text.trim(),
+        'doubao_app_id': _ttsDoubaoAppIdCtrl.text.trim(),
+        'doubao_access_token': _ttsDoubaoTokenCtrl.text.trim(),
+        'doubao_resource_id': _ttsDoubaoResourceCtrl.text.trim(),
+      },
+    );
+    unawaited(_refreshTtsCacheStats());
+    if (!mounted) return;
+    setState(() {
+      _isPreviewingTts = false;
+      _ttsPreviewBanner = res.message;
+      _ttsPreviewIsError = !res.ok;
+    });
   }
 
   @override
@@ -264,6 +369,13 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     _ossCustomDomainCtrl.dispose();
     _ossPathPrefixCtrl.dispose();
     _vaultMasterPassCtrl.dispose();
+    _ttsVoiceCtrl.dispose();
+    _ttsOpenaiBaseUrlCtrl.dispose();
+    _ttsOpenaiKeyCtrl.dispose();
+    _ttsOpenaiModelCtrl.dispose();
+    _ttsDoubaoAppIdCtrl.dispose();
+    _ttsDoubaoTokenCtrl.dispose();
+    _ttsDoubaoResourceCtrl.dispose();
     super.dispose();
   }
 
@@ -851,7 +963,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                                   ),
                                 ),
                                 child: Text(
-                                  'v2.0.2',
+                                  'v2.0.3',
                                   style: TextStyle(
                                     fontSize: 11.5,
                                     fontWeight: FontWeight.w800,
@@ -3284,7 +3396,453 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             ),
           ),
         ),
+
+        const SizedBox(height: 18),
+
+        // 3. Human-Like Neural Audiobook TTS Engine Card
+        _buildNeuralTtsEngineCard(palette, settings),
       ],
+    );
+  }
+
+  Widget _buildNeuralTtsEngineCard(ReaderPalette palette, AppSettings settings) {
+    final curProv = settings.ttsProvider;
+    final presets = TtsVoiceCatalog.presetsForProvider(curProv);
+    final cacheMb = (_ttsCacheTotalBytes / (1024 * 1024)).toStringAsFixed(1);
+
+    const engineChoices = <(String id, String title, String desc, IconData icon)>[
+      ('edge', 'Edge 免费真人', '免 Key 直连 · 晓晓/云希播音级', LucideIcons.sparkles),
+      ('openai_tts', 'AI 兼容语音', 'OpenAI / 硅基流动 CosyVoice2', LucideIcons.cpu),
+      ('doubao_tts', '豆包超拟人', '火山引擎 Seed-TTS 2.0 / V1', LucideIcons.audioLines),
+      ('system_offline', '系统离线高阶', '零流量 · 优选 Siri Enhanced', LucideIcons.smartphone),
+    ];
+
+    return FrostedShadCard(
+      palette: palette,
+      padding: const EdgeInsets.all(22),
+      title: Text(
+        '超拟人文章朗读引擎 (Neural Audiobook TTS)',
+        style: TextStyle(
+          fontSize: 16,
+          fontWeight: FontWeight.w700,
+          color: palette.textPrimary,
+        ),
+      ),
+      description: Text(
+        '按自然段落保留上下文呼吸感与抑扬顿挫，自动跳过代码块/乱码链接，支持后 2 段预加载与断网无缝回退。',
+        style: TextStyle(
+          fontSize: 12.5,
+          color: palette.textMuted,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.only(top: 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final eng in engineChoices)
+                GestureDetector(
+                  key: ValueKey('settings_tts_provider_${eng.$1}'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    ReaderHaptics.selectionTick(bypassThrottle: true);
+                    final defVoice =
+                        TtsVoiceCatalog.defaultVoiceForProvider(eng.$1);
+                    _ttsVoiceCtrl.text = defVoice;
+                    ref.read(ttsControllerProvider).switchVoiceAndProvider(
+                          provider: eng.$1,
+                          voice: defVoice,
+                        );
+                  },
+                  child: Container(
+                    width: 158,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 9,
+                    ),
+                    decoration: BoxDecoration(
+                      color: curProv == eng.$1
+                          ? palette.accentSoft
+                          : palette.background,
+                      borderRadius: BorderRadius.circular(11),
+                      border: Border.all(
+                        color: curProv == eng.$1
+                            ? palette.accent
+                            : palette.border,
+                        width: curProv == eng.$1 ? 1.5 : 1,
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(
+                              eng.$4,
+                              size: 14,
+                              color: curProv == eng.$1
+                                  ? palette.accent
+                                  : palette.textSecondary,
+                            ),
+                            const SizedBox(width: 5),
+                            Expanded(
+                              child: Text(
+                                eng.$2,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12.6,
+                                  fontWeight: FontWeight.w700,
+                                  color: palette.textPrimary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          eng.$3,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 10.8,
+                            color: palette.textMuted,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+
+          if (presets.isNotEmpty) ...[
+            const SizedBox(height: 16),
+            Text(
+              '精选真人声线（点击即刻切换）',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                color: palette.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final v in presets)
+                  GestureDetector(
+                    onTap: () {
+                      ReaderHaptics.lightTap();
+                      setState(() => _ttsVoiceCtrl.text = v.id);
+                      ref.read(ttsControllerProvider).switchVoiceAndProvider(
+                            provider: curProv,
+                            voice: v.id,
+                          );
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 11,
+                        vertical: 7,
+                      ),
+                      decoration: BoxDecoration(
+                        color: settings.ttsVoice == v.id
+                            ? palette.accent
+                            : palette.background,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: settings.ttsVoice == v.id
+                              ? palette.accent
+                              : palette.border,
+                        ),
+                      ),
+                      child: Text(
+                        v.name,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: settings.ttsVoice == v.id
+                              ? Colors.white
+                              : palette.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            _buildLabeledInput(
+              palette: palette,
+              label: '当前音色编码 / 自定义 Voice ID',
+              controller: _ttsVoiceCtrl,
+              placeholder: TtsVoiceCatalog.defaultVoiceForProvider(curProv),
+            ),
+          ],
+
+          if (curProv == 'openai_tts') ...[
+            const SizedBox(height: 14),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: palette.background,
+                borderRadius: BorderRadius.circular(11),
+                border: Border.all(color: palette.border),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '一键复用「AI 推理引擎」的 Base URL 与 API Key',
+                              style: TextStyle(
+                                fontSize: 12.8,
+                                fontWeight: FontWeight.w700,
+                                color: palette.textPrimary,
+                              ),
+                            ),
+                            Text(
+                              '关闭后可单独填写硅基流动 SiliconFlow、OpenAI 或独立语音中转站密钥',
+                              style: TextStyle(
+                                fontSize: 11.2,
+                                color: palette.textMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Switch.adaptive(
+                        value: settings.ttsOpenaiReuseAiConfig,
+                        activeColor: palette.accent,
+                        onChanged: (val) {
+                          ref.read(settingsProvider.notifier).updateMap({
+                            'tts_openai_reuse_ai_config': val.toString(),
+                          });
+                        },
+                      ),
+                    ],
+                  ),
+                  if (!settings.ttsOpenaiReuseAiConfig) ...[
+                    const SizedBox(height: 10),
+                    _buildLabeledInput(
+                      palette: palette,
+                      label: '独立语音网关 Base URL',
+                      controller: _ttsOpenaiBaseUrlCtrl,
+                      placeholder: '如 https://api.siliconflow.cn/v1 或 https://api.openai.com/v1',
+                    ),
+                    const SizedBox(height: 10),
+                    _buildLabeledInput(
+                      palette: palette,
+                      label: '独立语音 API Key',
+                      controller: _ttsOpenaiKeyCtrl,
+                      placeholder: 'sk-...',
+                      obscureText: _obscureTtsOpenaiKey,
+                      onToggleObscure: () => setState(
+                        () => _obscureTtsOpenaiKey = !_obscureTtsOpenaiKey,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  _buildLabeledInput(
+                    palette: palette,
+                    label: '语音合成模型 (TTS Model)',
+                    controller: _ttsOpenaiModelCtrl,
+                    placeholder: 'gpt-4o-mini-tts / tts-1-hd / FunAudioLLM/CosyVoice2-0.5B',
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final m in const [
+                        'gpt-4o-mini-tts',
+                        'tts-1-hd',
+                        'FunAudioLLM/CosyVoice2-0.5B',
+                      ])
+                        GestureDetector(
+                          onTap: () =>
+                              setState(() => _ttsOpenaiModelCtrl.text = m),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: palette.surfaceElevated,
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(color: palette.border),
+                            ),
+                            child: Text(
+                              m,
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: palette.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+
+          if (curProv == 'doubao_tts') ...[
+            const SizedBox(height: 14),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: palette.background,
+                borderRadius: BorderRadius.circular(11),
+                border: Border.all(color: palette.border),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _buildLabeledInput(
+                    palette: palette,
+                    label: '火山引擎 App ID（V3 单 Key 鉴权可留空，V1 必填）',
+                    controller: _ttsDoubaoAppIdCtrl,
+                    placeholder: '在火山引擎语音技术控制台获取的 App ID',
+                  ),
+                  const SizedBox(height: 10),
+                  _buildLabeledInput(
+                    palette: palette,
+                    label: '火山引擎 Access Token / API Key',
+                    controller: _ttsDoubaoTokenCtrl,
+                    placeholder: '输入 Access Token 或 V3 API Key',
+                    obscureText: _obscureTtsDoubaoToken,
+                    onToggleObscure: () => setState(
+                      () => _obscureTtsDoubaoToken = !_obscureTtsDoubaoToken,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  _buildLabeledInput(
+                    palette: palette,
+                    label: '资源集群 (Resource ID / Cluster)',
+                    controller: _ttsDoubaoResourceCtrl,
+                    placeholder: 'seed-tts-2.0（V3 大模型）或 volcano_tts（V1 标准版）',
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final r in const [
+                        'seed-tts-2.0',
+                        'seed-tts-1.0',
+                        'volcano_tts',
+                        'volcano_mega',
+                      ])
+                        GestureDetector(
+                          onTap: () =>
+                              setState(() => _ttsDoubaoResourceCtrl.text = r),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: palette.surfaceElevated,
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(color: palette.border),
+                            ),
+                            child: Text(
+                              r,
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: palette.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              ShadButton(
+                size: ShadButtonSize.sm,
+                enabled: !_isPreviewingTts,
+                onPressed: () => _previewCurrentTtsVoice(settings),
+                icon: Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: _isPreviewingTts
+                      ? const SizedBox(
+                          width: 13,
+                          height: 13,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(LucideIcons.volume2, size: 14),
+                ),
+                child: Text(_isPreviewingTts ? '正在合成试听...' : '试听当前音色'),
+              ),
+              if (curProv != 'system_offline')
+                ShadButton.outline(
+                  size: ShadButtonSize.sm,
+                  onPressed: () => _saveTtsAdvancedSettings(showToast: true),
+                  child: const Text('保存语音配置'),
+                ),
+              if (_ttsCacheFileCount > 0)
+                ShadButton.ghost(
+                  size: ShadButtonSize.sm,
+                  onPressed: () async {
+                    await ReaderQCoreBridge.instance.call('clear_tts_cache');
+                    await _refreshTtsCacheStats();
+                    _showToast('已清理本地朗读音频缓存');
+                  },
+                  child: Text(
+                    '已缓存 $_ttsCacheFileCount 段 ($cacheMb MB) · 清理',
+                  ),
+                ),
+            ],
+          ),
+
+          if (_ttsPreviewBanner != null) ...[
+            const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: (_ttsPreviewIsError ? palette.danger : palette.accent)
+                    .withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: Text(
+                _ttsPreviewBanner!,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: _ttsPreviewIsError
+                      ? palette.danger
+                      : palette.textPrimary,
+                ),
+              ),
+            ),
+          ],
+        ],
+        ),
+      ),
     );
   }
 

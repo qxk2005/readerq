@@ -131,7 +131,15 @@ final coreBootstrapProvider = FutureProvider<Map<String, dynamic>>((ref) async {
 });
 
 final ttsControllerProvider = Provider<TtsAudiobookController>((ref) {
-  final ctrl = TtsAudiobookController();
+  final ctrl = TtsAudiobookController(
+    onPersistSettings: (updates) =>
+        ref.read(settingsProvider.notifier).updateMap(updates),
+  );
+  ref.listen<AppSettings>(
+    settingsProvider,
+    (_, next) => ctrl.syncSettings(next),
+    fireImmediately: true,
+  );
   ref.onDispose(ctrl.dispose);
   return ctrl;
 });
@@ -952,8 +960,31 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
   final Ref _ref;
   void Function()? _cancelBlogStream;
   StreamSubscription<Map<String, dynamic>>? _blogSub;
+  final Set<String> _inFlightHighlightIds = <String>{};
+  final Set<String> _inFlightDeletedHighlightIds = <String>{};
+  int _lastHighlightMicros = 0;
 
   ActiveDocumentNotifier(this._ref) : super(const ActiveDocumentState());
+
+  String _nextOptimisticHighlightId() {
+    var micros = DateTime.now().toUtc().microsecondsSinceEpoch;
+    if (micros <= _lastHighlightMicros) {
+      micros = _lastHighlightMicros + 1;
+    }
+    _lastHighlightMicros = micros;
+    return 'local_$micros';
+  }
+
+  static List<HighlightItem> _sortHighlights(List<HighlightItem> items) {
+    final sorted = List<HighlightItem>.from(items);
+    sorted.sort((a, b) {
+      final aLoc = a.locationStart ?? 999999999;
+      final bLoc = b.locationStart ?? 999999999;
+      if (aLoc != bLoc) return aLoc.compareTo(bLoc);
+      return a.createdAt.compareTo(b.createdAt);
+    });
+    return sorted;
+  }
 
   void _abortActiveStreams() {
     _cancelBlogStream?.call();
@@ -1103,7 +1134,7 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
     }
   }
 
-  Future<void> createHighlight({
+  Future<HighlightItem?> createHighlight({
     required String text,
     String note = '',
     String color = 'yellow',
@@ -1112,34 +1143,115 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
     List<String> tags = const [],
   }) async {
     final d = state.doc;
-    if (d == null) return;
-    final listRaw =
-        await ReaderQCoreBridge.instance.call('create_highlight', {
-      'document_id': d.meta.id,
-      'text': text,
-      'note': note,
-      'color': color,
-      'location_start': locationStart,
-      'location_end': locationEnd,
-      'tags': tags,
-    }) as List<dynamic>;
-    final updatedHls = listRaw
-        .map((e) => HighlightItem.fromJson(e as Map<String, dynamic>))
-        .toList();
+    if (d == null) return null;
+    final docId = d.meta.id;
+    final hlId = _nextOptimisticHighlightId();
     final nowIso = DateTime.now().toUtc().toIso8601String();
+
+    final effectiveTags = <String>[];
+    for (final raw in tags) {
+      final clean = raw.trim();
+      if (clean.isEmpty) continue;
+      if (!effectiveTags.any((t) => t.toLowerCase() == clean.toLowerCase())) {
+        effectiveTags.add(clean);
+      }
+    }
+    final autoReaderqTag = _ref.read(settingsProvider).autoAddReaderqTag;
+    if (autoReaderqTag &&
+        !effectiveTags.any((t) => t.toLowerCase() == 'readerq')) {
+      effectiveTags.add('readerq');
+    }
+
+    final optimisticHl = HighlightItem(
+      id: hlId,
+      documentId: docId,
+      text: text,
+      note: note,
+      color: color,
+      locationStart: locationStart,
+      locationEnd: locationEnd,
+      createdAt: nowIso,
+      tags: effectiveTags,
+      documentTitle: d.meta.title,
+      documentAuthor: d.meta.author,
+      sourceUrl: d.meta.sourceUrl ?? d.meta.url,
+    );
+
+    // 0ms synchronous optimistic update: paint highlight spans + update top `AI·N` & left `✏️ N` immediately!
+    final optimisticHls = _sortHighlights([...d.highlights, optimisticHl]);
+    final optimisticMeta = d.meta.copyWith(
+      highlightsCount: optimisticHls.length,
+      lastHighlightedAt: nowIso,
+      lastActivityAt: nowIso,
+    );
     state = state.copyWith(
       doc: d.copyWith(
-        highlights: updatedHls,
-        meta: d.meta.copyWith(
-          highlightsCount: updatedHls.length,
-          lastHighlightedAt: nowIso,
-          lastActivityAt: nowIso,
-        ),
+        highlights: optimisticHls,
+        meta: optimisticMeta,
       ),
     );
-    _ref.read(libraryRefreshTickProvider.notifier).state++;
-    unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
-    unawaited(IosWidgetBridgeService.instance.refreshNow());
+    _ref
+        .read(documentListProvider.notifier)
+        .replaceDocumentMetaOptimistic(optimisticMeta);
+
+    if (!ReaderQCoreBridge.instance.isInitialized) {
+      return optimisticHl;
+    }
+
+    _inFlightHighlightIds.add(hlId);
+    try {
+      final listRaw =
+          await ReaderQCoreBridge.instance.call('create_highlight', {
+        'id': hlId,
+        'document_id': docId,
+        'text': text,
+        'note': note,
+        'color': color,
+        'location_start': locationStart,
+        'location_end': locationEnd,
+        'tags': effectiveTags,
+      }) as List<dynamic>;
+      final persistedHls = listRaw
+          .map((e) => HighlightItem.fromJson(e as Map<String, dynamic>))
+          .toList();
+      _inFlightHighlightIds.remove(hlId);
+
+      final curDoc = state.doc;
+      if (mounted && curDoc != null && curDoc.meta.id == docId) {
+        final persistedIds = persistedHls.map((h) => h.id).toSet();
+        final stillInFlight = curDoc.highlights.where(
+          (h) =>
+              _inFlightHighlightIds.contains(h.id) &&
+              !persistedIds.contains(h.id),
+        );
+        final mergedHls = _sortHighlights([
+          ...persistedHls
+              .where((h) => !_inFlightDeletedHighlightIds.contains(h.id)),
+          ...stillInFlight,
+        ]);
+        final syncedMeta = curDoc.meta.copyWith(
+          highlightsCount: mergedHls.length,
+          lastHighlightedAt: nowIso,
+          lastActivityAt: nowIso,
+        );
+        state = state.copyWith(
+          doc: curDoc.copyWith(
+            highlights: mergedHls,
+            meta: syncedMeta,
+          ),
+        );
+        _ref
+            .read(documentListProvider.notifier)
+            .replaceDocumentMetaOptimistic(syncedMeta);
+      }
+      _ref.read(libraryRefreshTickProvider.notifier).state++;
+      unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
+      unawaited(IosWidgetBridgeService.instance.refreshNow());
+      return persistedHls.where((h) => h.id == hlId).firstOrNull ??
+          optimisticHl;
+    } finally {
+      _inFlightHighlightIds.remove(hlId);
+    }
   }
 
   Future<void> updateHighlight({
@@ -1150,14 +1262,32 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
   }) async {
     final d = state.doc;
     if (d == null) return;
+    final docId = d.meta.id;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+
+    // 0ms synchronous optimistic update
+    final optimisticHls = d.highlights.map((h) {
+      if (h.id != highlightId) return h;
+      return h.copyWith(note: note, color: color, tags: tags);
+    }).toList();
+    final optimisticMeta = d.meta.copyWith(
+      lastHighlightedAt: nowIso,
+      lastActivityAt: nowIso,
+    );
+    state = state.copyWith(
+      doc: d.copyWith(
+        highlights: optimisticHls,
+        meta: optimisticMeta,
+      ),
+    );
+    _ref
+        .read(documentListProvider.notifier)
+        .replaceDocumentMetaOptimistic(optimisticMeta);
+
     if (!ReaderQCoreBridge.instance.isInitialized) {
-      final optimistic = d.highlights.map((h) {
-        if (h.id != highlightId) return h;
-        return h.copyWith(note: note, color: color, tags: tags);
-      }).toList();
-      state = state.copyWith(doc: d.copyWith(highlights: optimistic));
       return;
     }
+
     final listRaw =
         await ReaderQCoreBridge.instance.call('update_highlight', {
       'id': highlightId,
@@ -1165,19 +1295,35 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
       'color': color,
       'tags': tags,
     }) as List<dynamic>;
-    final updatedHls = listRaw
+    final persistedHls = listRaw
         .map((e) => HighlightItem.fromJson(e as Map<String, dynamic>))
         .toList();
-    final nowIso = DateTime.now().toUtc().toIso8601String();
-    state = state.copyWith(
-      doc: d.copyWith(
-        highlights: updatedHls,
-        meta: d.meta.copyWith(
-          lastHighlightedAt: nowIso,
-          lastActivityAt: nowIso,
+    final curDoc = state.doc;
+    if (mounted &&
+        curDoc != null &&
+        curDoc.meta.id == docId &&
+        persistedHls.isNotEmpty) {
+      final persistedIds = persistedHls.map((h) => h.id).toSet();
+      final stillInFlight = curDoc.highlights.where(
+        (h) =>
+            _inFlightHighlightIds.contains(h.id) &&
+            !persistedIds.contains(h.id),
+      );
+      final mergedHls = _sortHighlights([
+        ...persistedHls
+            .where((h) => !_inFlightDeletedHighlightIds.contains(h.id)),
+        ...stillInFlight,
+      ]);
+      state = state.copyWith(
+        doc: curDoc.copyWith(
+          highlights: mergedHls,
+          meta: curDoc.meta.copyWith(
+            lastHighlightedAt: nowIso,
+            lastActivityAt: nowIso,
+          ),
         ),
-      ),
-    );
+      );
+    }
     _ref.read(libraryRefreshTickProvider.notifier).state++;
     unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
     unawaited(IosWidgetBridgeService.instance.refreshNow());
@@ -1186,31 +1332,67 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
   Future<void> deleteHighlight(String highlightId) async {
     final d = state.doc;
     if (d == null) return;
-    if (!ReaderQCoreBridge.instance.isInitialized) {
-      final optimistic =
-          d.highlights.where((h) => h.id != highlightId).toList();
-      state = state.copyWith(
-        doc: d.copyWith(
-          highlights: optimistic,
-          meta: d.meta.copyWith(highlightsCount: optimistic.length),
-        ),
-      );
-      return;
-    }
-    final listRaw = await ReaderQCoreBridge.instance
-        .call('delete_highlight', {'id': highlightId}) as List<dynamic>;
-    final updatedHls = listRaw
-        .map((e) => HighlightItem.fromJson(e as Map<String, dynamic>))
-        .toList();
+    final docId = d.meta.id;
+
+    // 0ms synchronous optimistic removal
+    final optimisticHls =
+        d.highlights.where((h) => h.id != highlightId).toList();
+    final optimisticMeta =
+        d.meta.copyWith(highlightsCount: optimisticHls.length);
     state = state.copyWith(
       doc: d.copyWith(
-        highlights: updatedHls,
-        meta: d.meta.copyWith(highlightsCount: updatedHls.length),
+        highlights: optimisticHls,
+        meta: optimisticMeta,
       ),
     );
-    _ref.read(libraryRefreshTickProvider.notifier).state++;
-    unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
-    unawaited(IosWidgetBridgeService.instance.refreshNow());
+    _ref
+        .read(documentListProvider.notifier)
+        .replaceDocumentMetaOptimistic(optimisticMeta);
+
+    if (!ReaderQCoreBridge.instance.isInitialized) {
+      return;
+    }
+
+    _inFlightDeletedHighlightIds.add(highlightId);
+    try {
+      final listRaw = await ReaderQCoreBridge.instance
+          .call('delete_highlight', {'id': highlightId}) as List<dynamic>;
+      final persistedHls = listRaw
+          .map((e) => HighlightItem.fromJson(e as Map<String, dynamic>))
+          .toList();
+      _inFlightDeletedHighlightIds.remove(highlightId);
+
+      final curDoc = state.doc;
+      if (mounted && curDoc != null && curDoc.meta.id == docId) {
+        final persistedIds = persistedHls.map((h) => h.id).toSet();
+        final stillInFlight = curDoc.highlights.where(
+          (h) =>
+              _inFlightHighlightIds.contains(h.id) &&
+              !persistedIds.contains(h.id),
+        );
+        final mergedHls = _sortHighlights([
+          ...persistedHls
+              .where((h) => !_inFlightDeletedHighlightIds.contains(h.id)),
+          ...stillInFlight,
+        ]);
+        final syncedMeta =
+            curDoc.meta.copyWith(highlightsCount: mergedHls.length);
+        state = state.copyWith(
+          doc: curDoc.copyWith(
+            highlights: mergedHls,
+            meta: syncedMeta,
+          ),
+        );
+        _ref
+            .read(documentListProvider.notifier)
+            .replaceDocumentMetaOptimistic(syncedMeta);
+      }
+      _ref.read(libraryRefreshTickProvider.notifier).state++;
+      unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
+      unawaited(IosWidgetBridgeService.instance.refreshNow());
+    } finally {
+      _inFlightDeletedHighlightIds.remove(highlightId);
+    }
   }
 
   void setLocalMetaLocation(String targetLocation) {

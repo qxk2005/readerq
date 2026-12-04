@@ -710,8 +710,16 @@ class AppSettings {
   final bool desktopMirrorAllBodies;
   final bool autoAddReaderqTag;
   final int dailyReviewTarget;
-  final String ttsProvider;
+  final String ttsProvider; // edge | openai_tts | doubao_tts | system_offline
+  final String ttsVoice;
   final double ttsSpeed;
+  final bool ttsOpenaiReuseAiConfig;
+  final String? ttsOpenaiBaseUrl;
+  final String? ttsOpenaiApiKey;
+  final String ttsOpenaiModel;
+  final String? ttsDoubaoAppId;
+  final String? ttsDoubaoAccessToken;
+  final String ttsDoubaoResourceId;
   final bool icloudSyncEnabled;
   final String? icloudLastSyncAt;
   final String? icloudLastDevice;
@@ -754,8 +762,16 @@ class AppSettings {
     this.desktopMirrorAllBodies = false,
     this.autoAddReaderqTag = false,
     this.dailyReviewTarget = 15,
-    this.ttsProvider = 'system',
+    this.ttsProvider = 'edge',
+    this.ttsVoice = 'zh-CN-XiaoxiaoNeural',
     this.ttsSpeed = 1.0,
+    this.ttsOpenaiReuseAiConfig = true,
+    this.ttsOpenaiBaseUrl,
+    this.ttsOpenaiApiKey,
+    this.ttsOpenaiModel = 'gpt-4o-mini-tts',
+    this.ttsDoubaoAppId,
+    this.ttsDoubaoAccessToken,
+    this.ttsDoubaoResourceId = 'seed-tts-2.0',
     this.icloudSyncEnabled = true,
     this.icloudLastSyncAt,
     this.icloudLastDevice,
@@ -784,6 +800,9 @@ class AppSettings {
     double? readerGlassOpacity,
     double? unfoldedReaderSplitRatio,
     double? unfoldedRssSplitRatio,
+    String? ttsProvider,
+    String? ttsVoice,
+    double? ttsSpeed,
   }) {
     return AppSettings(
       readwiseToken: readwiseToken,
@@ -808,8 +827,16 @@ class AppSettings {
       desktopMirrorAllBodies: desktopMirrorAllBodies,
       autoAddReaderqTag: autoAddReaderqTag,
       dailyReviewTarget: dailyReviewTarget,
-      ttsProvider: ttsProvider,
-      ttsSpeed: ttsSpeed,
+      ttsProvider: ttsProvider ?? this.ttsProvider,
+      ttsVoice: ttsVoice ?? this.ttsVoice,
+      ttsSpeed: ttsSpeed ?? this.ttsSpeed,
+      ttsOpenaiReuseAiConfig: ttsOpenaiReuseAiConfig,
+      ttsOpenaiBaseUrl: ttsOpenaiBaseUrl,
+      ttsOpenaiApiKey: ttsOpenaiApiKey,
+      ttsOpenaiModel: ttsOpenaiModel,
+      ttsDoubaoAppId: ttsDoubaoAppId,
+      ttsDoubaoAccessToken: ttsDoubaoAccessToken,
+      ttsDoubaoResourceId: ttsDoubaoResourceId,
       icloudSyncEnabled: icloudSyncEnabled,
       icloudLastSyncAt: icloudLastSyncAt,
       icloudLastDevice: icloudLastDevice,
@@ -858,8 +885,25 @@ class AppSettings {
       desktopMirrorAllBodies: j['desktop_mirror_all_bodies'] == true,
       autoAddReaderqTag: j['auto_add_readerq_tag'] == true,
       dailyReviewTarget: (j['daily_review_target'] as num?)?.toInt() ?? 15,
-      ttsProvider: (j['tts_provider'] as String?) ?? 'system',
+      ttsProvider: () {
+        final raw = (j['tts_provider'] as String?)?.trim() ?? '';
+        if (raw.isEmpty || raw == 'system') return 'edge';
+        return raw;
+      }(),
+      ttsVoice: () {
+        final raw = (j['tts_voice'] as String?)?.trim() ?? '';
+        return raw.isEmpty ? 'zh-CN-XiaoxiaoNeural' : raw;
+      }(),
       ttsSpeed: (j['tts_speed'] as num?)?.toDouble() ?? 1.0,
+      ttsOpenaiReuseAiConfig: j['tts_openai_reuse_ai_config'] != false,
+      ttsOpenaiBaseUrl: j['tts_openai_base_url'] as String?,
+      ttsOpenaiApiKey: j['tts_openai_api_key'] as String?,
+      ttsOpenaiModel:
+          (j['tts_openai_model'] as String?) ?? 'gpt-4o-mini-tts',
+      ttsDoubaoAppId: j['tts_doubao_app_id'] as String?,
+      ttsDoubaoAccessToken: j['tts_doubao_access_token'] as String?,
+      ttsDoubaoResourceId:
+          (j['tts_doubao_resource_id'] as String?) ?? 'seed-tts-2.0',
       icloudSyncEnabled: j['icloud_sync_enabled'] != false,
       icloudLastSyncAt: j['icloud_last_sync_at'] as String?,
       icloudLastDevice: j['icloud_last_device'] as String?,

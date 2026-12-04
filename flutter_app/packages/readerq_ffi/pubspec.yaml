@@ -1,6 +1,6 @@
 name: readerq_ffi
 description: "Zero-copy C-ABI + Background Worker Isolate bridge to ReaderQ Rust Core (readerq_core)"
-version: 2.0.2
+version: 2.0.3
 publish_to: 'none'
 
 environment:

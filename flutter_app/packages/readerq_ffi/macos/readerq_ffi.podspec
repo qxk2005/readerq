@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'readerq_ffi'
-  s.version          = '2.0.2'
+  s.version          = '2.0.3'
   s.summary          = 'ReaderQ Rust Core FFI Bridge for macOS'
   s.description      = 'Links libreaderq_core static archive for macOS (arm64 & x86_64).'
   s.homepage         = 'https://github.com/qxk2005/readerq'
@@ -25,7 +25,8 @@ Pod::Spec.new do |s|
       '$(PODS_TARGET_SRCROOT)/../../../rust/src/models.rs',
       '$(PODS_TARGET_SRCROOT)/../../../rust/src/html_ast.rs',
       '$(PODS_TARGET_SRCROOT)/../../../rust/src/fsrs_zen.rs',
-      '$(PODS_TARGET_SRCROOT)/../../../rust/src/compression.rs'
+      '$(PODS_TARGET_SRCROOT)/../../../rust/src/compression.rs',
+      '$(PODS_TARGET_SRCROOT)/../../../rust/src/tts_engine.rs'
     ],
     :output_files => ['$(BUILT_PRODUCTS_DIR)/readerq_rust/libreaderq_core_univ.a'],
     :script => <<-SCRIPT
@@ -43,7 +44,7 @@ Pod::Spec.new do |s|
         else
           TARGET="aarch64-apple-darwin"
         fi
-        cargo build --release --manifest-path "$RUST_MANIFEST" --target "$TARGET"
+        env -i HOME="$HOME" USER="${USER:-root}" PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" cargo build --release --manifest-path "$RUST_MANIFEST" --target "$TARGET"
         LIBS="$LIBS $RUST_DIR/target/${TARGET}/release/libreaderq_core.a"
       done
       TMP_LIB="$OUT_DIR/libreaderq_core_univ.a.tmp"

@@ -1,7 +1,7 @@
 name: readerq
 description: "ReaderQ 2.0 - 跨越 iPad / iPhone / 折叠屏 / OPPO Android / macOS / Windows 的 120Hz 原生智能阅读系统"
 publish_to: 'none'
-version: 2.0.2+20002
+version: 2.0.3+20003
 
 environment:
   sdk: ^3.6.2
@@ -22,6 +22,7 @@ dependencies:
   cached_network_image: ^3.4.1
   flutter_tts: ^4.2.0
   audio_session: ^0.1.21
+  audioplayers: ^6.1.0
   webview_flutter: ^4.10.0
   webview_flutter_wkwebview: ^3.15.0
   webview_flutter_android: ^4.0.0

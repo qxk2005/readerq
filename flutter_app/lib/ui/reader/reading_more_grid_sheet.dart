@@ -349,8 +349,14 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                               child: ValueListenableBuilder<TtsPlaybackState>(
                                 valueListenable: ttsCtrl,
                                 builder: (ctx, ttsState, _) {
+                                  final activeMode =
+                                      ref.watch(duoReaderViewModeProvider) ==
+                                              'blog'
+                                          ? 'blog'
+                                          : 'reader';
                                   final isDocTts = ttsState.isActive &&
-                                      ttsState.documentId == meta.id;
+                                      ttsState.documentId == meta.id &&
+                                      ttsState.sourceMode == activeMode;
                                   final isPlaying =
                                       isDocTts && ttsState.isPlaying;
                                   return _MoreGridTile(
@@ -359,6 +365,7 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                                         ? LucideIcons.pause
                                         : LucideIcons.headphones,
                                     title: isPlaying ? '暂停听书' : '语音听书',
+                                    badge: ttsState.voiceBadgeText,
                                     isActive: isPlaying,
                                     palette: palette,
                                     onTap: () {
@@ -370,6 +377,7 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                                         ttsCtrl.startDocument(
                                           doc,
                                           speed: settings.ttsSpeed,
+                                          sourceMode: activeMode,
                                         );
                                       }
                                     },

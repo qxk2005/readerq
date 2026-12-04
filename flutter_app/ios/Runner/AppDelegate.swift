@@ -1,5 +1,7 @@
+import AVFoundation
 import Flutter
 import ImageIO
+import MediaPlayer
 import QuartzCore
 import Security
 import UIKit
@@ -18,6 +20,7 @@ import WidgetKit
     DuoShellBridge.shared.configure(messenger: flutterEngine.binaryMessenger)
     IcloudKvBridge.shared.configure(messenger: flutterEngine.binaryMessenger)
     NewspaperWidgetBridge.shared.configure(messenger: flutterEngine.binaryMessenger)
+    NowPlayingAudioBridge.shared.configure(messenger: flutterEngine.binaryMessenger)
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
@@ -1253,5 +1256,624 @@ final class NewspaperWidgetBridge {
     }
     Self.writeSharedKeychainItem(account: Self.snapshotAccount, data: jsonData)
     WidgetCenter.shared.reloadAllTimelines()
+  }
+}
+
+// MARK: - Lock Screen, Dynamic Island & AirPods Native Player (`ai.qiuyang.readerq/now_playing`)
+
+final class NowPlayingAudioBridge {
+  static let shared = NowPlayingAudioBridge()
+  private init() {}
+
+  private var channel: FlutterMethodChannel?
+  private var commandsRegistered = false
+  private var remoteEventsBegun = false
+
+  private let player: AVPlayer = {
+    let p = AVPlayer()
+    p.allowsExternalPlayback = false
+    p.automaticallyWaitsToMinimizeStalling = false
+    return p
+  }()
+  private var itemEndObserver: NSObjectProtocol?
+  private var periodicTimeObserver: Any?
+  private var activePlayRate: Double = 1.0
+  private var isCurrentlyPlaying: Bool = false
+
+  // Full-article continuous timeline anchors (in 1.0x article seconds)
+  private var articleTotalDurationSec: Double = 60.0
+  private var currentChunkStartSec: Double = 0.0
+  private var currentChunkEstSec: Double = 12.0
+
+  // Cached NowPlaying metadata & two-stage 600x600 artwork cache
+  private var lastNowPlayingArgs: [String: Any] = [:]
+  private let artworkCache = NSCache<NSString, UIImage>()
+  private var activeCoverFetchKey: String?
+
+  func configure(messenger: FlutterBinaryMessenger) {
+    let ch = FlutterMethodChannel(
+      name: "ai.qiuyang.readerq/now_playing",
+      binaryMessenger: messenger
+    )
+    self.channel = ch
+    setupPeriodicObserver()
+
+    ch.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(nil)
+        return
+      }
+      let args = (call.arguments as? [String: Any]) ?? [:]
+      switch call.method {
+      case "activateSession":
+        self.activateSpokenAudioSession()
+        self.ensureRemoteCommandsRegistered()
+        result(true)
+      case "playFile":
+        guard let filePath = args["path"] as? String, !filePath.isEmpty else {
+          result(false)
+          return
+        }
+        let rate = (args["rate"] as? Double) ?? 1.0
+        self.playLocalAudioFile(path: filePath, rate: rate)
+        result(true)
+      case "pausePlayback":
+        self.pauseLocalAudio()
+        result(true)
+      case "resumePlayback":
+        let rate = (args["rate"] as? Double) ?? self.activePlayRate
+        self.resumeLocalAudio(rate: rate)
+        result(true)
+      case "setPlaybackRate":
+        let rate = (args["rate"] as? Double) ?? 1.0
+        self.updateLocalPlaybackRate(rate)
+        result(true)
+      case "stopPlayback":
+        self.stopLocalAudio(deactivateSession: false)
+        result(true)
+      case "updateNowPlaying":
+        self.activateSpokenAudioSession()
+        self.ensureRemoteCommandsRegistered()
+        self.applyNowPlayingInfo(args)
+        result(true)
+      case "clearNowPlaying":
+        self.stopLocalAudio(deactivateSession: true)
+        self.clearNowPlayingInfo()
+        result(true)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  private func setupPeriodicObserver() {
+    guard periodicTimeObserver == nil else { return }
+    let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
+    periodicTimeObserver = player.addPeriodicTimeObserver(
+      forInterval: interval,
+      queue: .main
+    ) { [weak self] currentTime in
+      guard let self = self, self.isCurrentlyPlaying else { return }
+      guard let item = self.player.currentItem else { return }
+      let durSec = CMTimeGetSeconds(item.duration)
+      let curSec = CMTimeGetSeconds(currentTime)
+      guard durSec.isFinite && durSec > 0.1 && curSec.isFinite && curSec >= 0 else {
+        return
+      }
+      let frac = min(1.0, max(0.0, curSec / durSec))
+      let elapsed = min(
+        self.articleTotalDurationSec,
+        self.currentChunkStartSec + frac * self.currentChunkEstSec
+      )
+      if var info = MPNowPlayingInfoCenter.default().nowPlayingInfo {
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+        info[MPMediaItemPropertyPlaybackDuration] = self.articleTotalDurationSec
+        info[MPNowPlayingInfoPropertyPlaybackRate] = self.activePlayRate
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+      }
+    }
+  }
+
+  private func activateSpokenAudioSession() {
+    let session = AVAudioSession.sharedInstance()
+    do {
+      if #available(iOS 13.0, *) {
+        try session.setCategory(
+          .playback,
+          mode: .spokenAudio,
+          policy: .longFormAudio,
+          options: []
+        )
+      } else {
+        try session.setCategory(.playback, mode: .spokenAudio, options: [])
+      }
+      try session.setActive(true)
+    } catch {
+      do {
+        try session.setCategory(.playback, mode: .spokenAudio, options: [.allowAirPlay])
+        try session.setActive(true)
+      } catch {}
+    }
+
+    if !remoteEventsBegun {
+      remoteEventsBegun = true
+      DispatchQueue.main.async {
+        UIApplication.shared.beginReceivingRemoteControlEvents()
+      }
+    }
+  }
+
+  private func playLocalAudioFile(path: String, rate: Double) {
+    activateSpokenAudioSession()
+    ensureRemoteCommandsRegistered()
+
+    if let oldObs = itemEndObserver {
+      NotificationCenter.default.removeObserver(oldObs)
+      itemEndObserver = nil
+    }
+
+    let url = URL(fileURLWithPath: path)
+    let item = AVPlayerItem(url: url)
+    item.audioTimePitchAlgorithm = .timeDomain
+    activePlayRate = max(0.5, min(2.5, rate))
+    isCurrentlyPlaying = true
+
+    itemEndObserver = NotificationCenter.default.addObserver(
+      forName: .AVPlayerItemDidPlayToEndTime,
+      object: item,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self = self else { return }
+      // Keep AVAudioSession & Dynamic Island continuously active across paragraphs!
+      self.channel?.invokeMethod("onChunkComplete", arguments: nil)
+    }
+
+    player.replaceCurrentItem(with: item)
+    player.playImmediately(atRate: Float(activePlayRate))
+
+    if !lastNowPlayingArgs.isEmpty {
+      lastNowPlayingArgs["isPlaying"] = true
+      lastNowPlayingArgs["rate"] = activePlayRate
+      applyNowPlayingInfo(lastNowPlayingArgs)
+    }
+  }
+
+  private func pauseLocalAudio() {
+    isCurrentlyPlaying = false
+    player.pause()
+    if var info = MPNowPlayingInfoCenter.default().nowPlayingInfo {
+      info[MPNowPlayingInfoPropertyPlaybackRate] = 0.0
+      MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+    if #available(iOS 13.0, *) {
+      MPNowPlayingInfoCenter.default().playbackState = .paused
+    }
+  }
+
+  private func resumeLocalAudio(rate: Double) {
+    activateSpokenAudioSession()
+    ensureRemoteCommandsRegistered()
+    activePlayRate = max(0.5, min(2.5, rate))
+    isCurrentlyPlaying = true
+    player.playImmediately(atRate: Float(activePlayRate))
+    if var info = MPNowPlayingInfoCenter.default().nowPlayingInfo {
+      info[MPNowPlayingInfoPropertyPlaybackRate] = activePlayRate
+      MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+    if #available(iOS 13.0, *) {
+      MPNowPlayingInfoCenter.default().playbackState = .playing
+    }
+  }
+
+  private func updateLocalPlaybackRate(_ rate: Double) {
+    activePlayRate = max(0.5, min(2.5, rate))
+    if isCurrentlyPlaying {
+      player.rate = Float(activePlayRate)
+      if var info = MPNowPlayingInfoCenter.default().nowPlayingInfo {
+        info[MPNowPlayingInfoPropertyPlaybackRate] = activePlayRate
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+      }
+    }
+  }
+
+  private func stopLocalAudio(deactivateSession: Bool) {
+    isCurrentlyPlaying = false
+    if let oldObs = itemEndObserver {
+      NotificationCenter.default.removeObserver(oldObs)
+      itemEndObserver = nil
+    }
+    player.pause()
+    player.replaceCurrentItem(with: nil)
+    if deactivateSession {
+      try? AVAudioSession.sharedInstance().setActive(
+        false,
+        options: [.notifyOthersOnDeactivation]
+      )
+    }
+  }
+
+  private func ensureRemoteCommandsRegistered() {
+    let cc = MPRemoteCommandCenter.shared()
+    cc.playCommand.isEnabled = true
+    cc.pauseCommand.isEnabled = true
+    cc.togglePlayPauseCommand.isEnabled = true
+    cc.nextTrackCommand.isEnabled = true
+    cc.previousTrackCommand.isEnabled = true
+    cc.changePlaybackPositionCommand.isEnabled = true
+    cc.skipForwardCommand.isEnabled = false
+    cc.skipBackwardCommand.isEnabled = false
+
+    guard !commandsRegistered else { return }
+    commandsRegistered = true
+
+    cc.playCommand.addTarget { [weak self] _ in
+      self?.sendRemoteEvent("play")
+      return .success
+    }
+    cc.pauseCommand.addTarget { [weak self] _ in
+      self?.sendRemoteEvent("pause")
+      return .success
+    }
+    cc.togglePlayPauseCommand.addTarget { [weak self] _ in
+      self?.sendRemoteEvent("toggle")
+      return .success
+    }
+    cc.nextTrackCommand.addTarget { [weak self] _ in
+      self?.sendRemoteEvent("next")
+      return .success
+    }
+    cc.previousTrackCommand.addTarget { [weak self] _ in
+      self?.sendRemoteEvent("previous")
+      return .success
+    }
+    cc.changePlaybackPositionCommand.addTarget { [weak self] event in
+      guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
+        return .commandFailed
+      }
+      DispatchQueue.main.async {
+        self?.channel?.invokeMethod(
+          "onRemoteCommand",
+          arguments: [
+            "action": "seekPosition",
+            "positionSeconds": posEvent.positionTime,
+          ]
+        )
+      }
+      return .success
+    }
+  }
+
+  private func sendRemoteEvent(_ action: String) {
+    DispatchQueue.main.async { [weak self] in
+      self?.channel?.invokeMethod("onRemoteCommand", arguments: ["action": action])
+    }
+  }
+
+  private func buildMediaArtwork(from image: UIImage) -> MPMediaItemArtwork {
+    return MPMediaItemArtwork(boundsSize: image.size) { requestedSize in
+      let targetW = max(64.0, requestedSize.width)
+      let targetH = max(64.0, requestedSize.height)
+      if abs(targetW - image.size.width) < 8 && abs(targetH - image.size.height) < 8 {
+        return image
+      }
+      let fmt = UIGraphicsImageRendererFormat()
+      fmt.scale = 1.0
+      fmt.opaque = true
+      let renderer = UIGraphicsImageRenderer(
+        size: CGSize(width: targetW, height: targetH),
+        format: fmt
+      )
+      return renderer.image { _ in
+        image.draw(in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+      }
+    }
+  }
+
+  private func loadBundledMasterpieceImage(wallpaperId: String) -> UIImage? {
+    let cleanId = wallpaperId.isEmpty ? "vermeer_pearl" : wallpaperId
+    let key = FlutterDartProject.lookupKey(forAsset: "assets/masterpieces/\(cleanId).jpg")
+    if let path = Bundle.main.path(forResource: key, ofType: nil),
+       let img = UIImage(contentsOfFile: path) {
+      return img
+    }
+    let fallbackKey = FlutterDartProject.lookupKey(forAsset: "assets/masterpieces/vermeer_pearl.jpg")
+    if let path = Bundle.main.path(forResource: fallbackKey, ofType: nil),
+       let img = UIImage(contentsOfFile: path) {
+      return img
+    }
+    return nil
+  }
+
+  private func renderEditorialCover(
+    docId: String,
+    title: String,
+    author: String,
+    wallpaperId: String
+  ) -> UIImage {
+    let cacheKey = "editorial|\(docId)|\(wallpaperId)|\(title)" as NSString
+    if let cached = artworkCache.object(forKey: cacheKey) {
+      return cached
+    }
+
+    let canvasSize = CGSize(width: 600, height: 600)
+    let fmt = UIGraphicsImageRendererFormat()
+    fmt.scale = 1.0
+    fmt.opaque = true
+
+    let rendered = UIGraphicsImageRenderer(size: canvasSize, format: fmt).image { ctx in
+      let cg = ctx.cgContext
+      let rect = CGRect(origin: .zero, size: canvasSize)
+
+      // 1. Base Masterpiece Painting (aspect-fill) or warm mahogany fallback
+      if let painting = loadBundledMasterpieceImage(wallpaperId: wallpaperId) {
+        let srcSize = painting.size
+        let scale = max(canvasSize.width / max(1, srcSize.width), canvasSize.height / max(1, srcSize.height))
+        let drawW = srcSize.width * scale
+        let drawH = srcSize.height * scale
+        let drawRect = CGRect(
+          x: (canvasSize.width - drawW) * 0.5,
+          y: (canvasSize.height - drawH) * 0.5,
+          width: drawW,
+          height: drawH
+        )
+        painting.draw(in: drawRect)
+      } else {
+        UIColor(red: 0.18, green: 0.12, blue: 0.09, alpha: 1.0).setFill()
+        cg.fill(rect)
+      }
+
+      // 2. Editorial museum-grade warm dark gradient overlay so typography & Dynamic Island pop cleanly
+      let colorSpace = CGColorSpaceCreateDeviceRGB()
+      let gradColors = [
+        UIColor(red: 0.08, green: 0.06, blue: 0.05, alpha: 0.38).cgColor,
+        UIColor(red: 0.08, green: 0.06, blue: 0.05, alpha: 0.84).cgColor,
+      ] as CFArray
+      if let grad = CGGradient(colorsSpace: colorSpace, colors: gradColors, locations: [0.0, 1.0]) {
+        cg.drawLinearGradient(
+          grad,
+          start: CGPoint(x: 300, y: 0),
+          end: CGPoint(x: 300, y: 600),
+          options: []
+        )
+      }
+
+      // 3. Subtle warm gold inner frame
+      let frameRect = rect.insetBy(dx: 24, dy: 24)
+      let framePath = UIBezierPath(roundedRect: frameRect, cornerRadius: 28)
+      UIColor(red: 0.88, green: 0.72, blue: 0.52, alpha: 0.42).setStroke()
+      framePath.lineWidth = 2.0
+      framePath.stroke()
+
+      // 4. Top-left ReaderQ Pill Badge
+      let badgeRect = CGRect(x: 48, y: 50, width: 214, height: 44)
+      let badgePath = UIBezierPath(roundedRect: badgeRect, cornerRadius: 22)
+      UIColor(red: 0.65, green: 0.38, blue: 0.16, alpha: 0.92).setFill()
+      badgePath.fill()
+
+      let badgeAttrs: [NSAttributedString.Key: Any] = [
+        .font: UIFont.systemFont(ofSize: 21, weight: .bold),
+        .foregroundColor: UIColor.white,
+      ]
+      let badgeStr = "ReaderQ · 听书" as NSString
+      let bSize = badgeStr.size(withAttributes: badgeAttrs)
+      badgeStr.draw(
+        at: CGPoint(
+          x: badgeRect.midX - bSize.width * 0.5,
+          y: badgeRect.midY - bSize.height * 0.5
+        ),
+        withAttributes: badgeAttrs
+      )
+
+      // 5. Crisp Multi-line Article Title & Author at bottom
+      let para = NSMutableParagraphStyle()
+      para.lineSpacing = 8
+      para.lineBreakMode = .byTruncatingTail
+
+      let titleAttrs: [NSAttributedString.Key: Any] = [
+        .font: UIFont.systemFont(ofSize: 44, weight: .heavy),
+        .foregroundColor: UIColor(white: 0.98, alpha: 1.0),
+        .paragraphStyle: para,
+      ]
+      let cleanTitle = (title.isEmpty ? "ReaderQ 精读有声" : title) as NSString
+      cleanTitle.draw(
+        with: CGRect(x: 48, y: 270, width: 504, height: 220),
+        options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+        attributes: titleAttrs,
+        context: nil
+      )
+
+      let authorAttrs: [NSAttributedString.Key: Any] = [
+        .font: UIFont.systemFont(ofSize: 24, weight: .semibold),
+        .foregroundColor: UIColor(red: 0.93, green: 0.80, blue: 0.63, alpha: 0.95),
+      ]
+      let cleanAuthor = (author.isEmpty ? "ReaderQ Neural Audiobook" : author) as NSString
+      cleanAuthor.draw(
+        in: CGRect(x: 48, y: 512, width: 504, height: 36),
+        withAttributes: authorAttrs
+      )
+    }
+
+    artworkCache.setObject(rendered, forKey: cacheKey)
+    return rendered
+  }
+
+  private func cropSquareCoverImage(_ src: UIImage) -> UIImage {
+    let targetSize = CGSize(width: 600, height: 600)
+    let fmt = UIGraphicsImageRendererFormat()
+    fmt.scale = 1.0
+    fmt.opaque = true
+    return UIGraphicsImageRenderer(size: targetSize, format: fmt).image { ctx in
+      UIColor(red: 0.10, green: 0.09, blue: 0.08, alpha: 1.0).setFill()
+      ctx.cgContext.fill(CGRect(origin: .zero, size: targetSize))
+      let w = max(1, src.size.width)
+      let h = max(1, src.size.height)
+      let scale = max(targetSize.width / w, targetSize.height / h)
+      let drawW = w * scale
+      let drawH = h * scale
+      let drawRect = CGRect(
+        x: (targetSize.width - drawW) * 0.5,
+        y: (targetSize.height - drawH) * 0.5,
+        width: drawW,
+        height: drawH
+      )
+      src.draw(in: drawRect)
+    }
+  }
+
+  private func resolveRefererHeader(imageUrl: String, sourceUrl: String?) -> String? {
+    let lower = imageUrl.lowercased()
+    if lower.contains("qpic.cn") || lower.contains("qq.com") {
+      return "https://mp.weixin.qq.com/"
+    }
+    if lower.contains("zhimg.com") || lower.contains("zhihu.com") {
+      return "https://www.zhihu.com/"
+    }
+    if lower.contains("hdslb.com") || lower.contains("bilibili.com") {
+      return "https://www.bilibili.com/"
+    }
+    if let s = sourceUrl, let u = URL(string: s), let host = u.host, !host.isEmpty {
+      let scheme = u.scheme ?? "https"
+      return "\(scheme)://\(host)/"
+    }
+    return nil
+  }
+
+  private func fetchRemoteCoverAndRefresh(
+    coverUrl: String,
+    sourceUrl: String?,
+    expectedKey: String
+  ) {
+    let cacheKey = "remote|\(coverUrl)" as NSString
+    if let existing = artworkCache.object(forKey: cacheKey) {
+      if var info = MPNowPlayingInfoCenter.default().nowPlayingInfo {
+        info[MPMediaItemPropertyArtwork] = buildMediaArtwork(from: existing)
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+      }
+      return
+    }
+
+    guard let url = URL(string: coverUrl) else { return }
+    var req = URLRequest(url: url, timeoutInterval: 12)
+    req.setValue(
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
+      forHTTPHeaderField: "User-Agent"
+    )
+    if let referer = resolveRefererHeader(imageUrl: coverUrl, sourceUrl: sourceUrl) {
+      req.setValue(referer, forHTTPHeaderField: "Referer")
+    }
+
+    URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+      guard let self = self, err == nil, let data = data, !data.isEmpty else { return }
+      if let httpResp = resp as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
+        return
+      }
+      guard let rawImg = UIImage(data: data),
+            rawImg.size.width >= 32,
+            rawImg.size.height >= 32 else {
+        return
+      }
+      let squared = self.cropSquareCoverImage(rawImg)
+      self.artworkCache.setObject(squared, forKey: cacheKey)
+
+      DispatchQueue.main.async {
+        guard self.activeCoverFetchKey == expectedKey else { return }
+        if var info = MPNowPlayingInfoCenter.default().nowPlayingInfo {
+          info[MPMediaItemPropertyArtwork] = self.buildMediaArtwork(from: squared)
+          MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        }
+      }
+    }.resume()
+  }
+
+  private func applyNowPlayingInfo(_ args: [String: Any]) {
+    lastNowPlayingArgs = args
+    let docId = (args["docId"] as? String) ?? "doc"
+    let title = (args["title"] as? String) ?? "ReaderQ 正在朗读"
+    let artist = (args["artist"] as? String) ?? "ReaderQ 超拟人朗读"
+    let authorOnly = (args["authorOnly"] as? String) ?? artist
+    let album = (args["album"] as? String) ?? ""
+    let isPlaying = (args["isPlaying"] as? Bool) ?? false
+    let rate = (args["rate"] as? Double) ?? 1.0
+    let totalSec = max(5.0, (args["totalDurationSec"] as? Double) ?? 60.0)
+    let chunkStartSec = max(0.0, (args["chunkStartSec"] as? Double) ?? 0.0)
+    let chunkEstSec = max(1.0, (args["chunkEstSec"] as? Double) ?? 10.0)
+    let coverUrl = ((args["coverUrl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let sourceUrl = args["sourceUrl"] as? String
+    let wallpaperId = (args["wallpaperId"] as? String) ?? "vermeer_pearl"
+
+    articleTotalDurationSec = totalSec
+    currentChunkStartSec = min(totalSec, chunkStartSec)
+    currentChunkEstSec = chunkEstSec
+    activePlayRate = rate
+
+    // Calculate accurate live elapsed if AVPlayer is already mid-paragraph
+    var liveElapsed = currentChunkStartSec
+    if let item = player.currentItem {
+      let d = CMTimeGetSeconds(item.duration)
+      let c = CMTimeGetSeconds(player.currentTime())
+      if d.isFinite && d > 0.1 && c.isFinite && c >= 0 {
+        let frac = min(1.0, max(0.0, c / d))
+        liveElapsed = min(totalSec, currentChunkStartSec + frac * currentChunkEstSec)
+      }
+    }
+
+    // Resolve artwork: cached remote square cover -> 0ms instant; otherwise editorial cover now + async remote upgrade!
+    let coverIdentity = "\(docId)|\(coverUrl)"
+    activeCoverFetchKey = coverIdentity
+
+    let initialCoverImage: UIImage
+    if !coverUrl.isEmpty,
+       let cachedRemote = artworkCache.object(forKey: "remote|\(coverUrl)" as NSString) {
+      initialCoverImage = cachedRemote
+    } else {
+      initialCoverImage = renderEditorialCover(
+        docId: docId,
+        title: title,
+        author: authorOnly,
+        wallpaperId: wallpaperId
+      )
+      if !coverUrl.isEmpty && coverUrl.lowercased().hasPrefix("http") {
+        fetchRemoteCoverAndRefresh(
+          coverUrl: coverUrl,
+          sourceUrl: sourceUrl,
+          expectedKey: coverIdentity
+        )
+      }
+    }
+
+    var info: [String: Any] = [
+      MPMediaItemPropertyTitle: title,
+      MPMediaItemPropertyArtist: artist,
+      MPMediaItemPropertyAlbumTitle: album,
+      MPMediaItemPropertyArtwork: buildMediaArtwork(from: initialCoverImage),
+      MPMediaItemPropertyPlaybackDuration: totalSec,
+      MPNowPlayingInfoPropertyElapsedPlaybackTime: liveElapsed,
+      MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? rate : 0.0,
+      MPNowPlayingInfoPropertyDefaultPlaybackRate: rate,
+    ]
+    if #available(iOS 10.0, *) {
+      info[MPNowPlayingInfoPropertyMediaType] = MPNowPlayingInfoMediaType.audio.rawValue
+      info[MPNowPlayingInfoPropertyIsLiveStream] = false
+    }
+    MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    if #available(iOS 13.0, *) {
+      MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
+    }
+  }
+
+  private func clearNowPlayingInfo() {
+    activeCoverFetchKey = nil
+    lastNowPlayingArgs = [:]
+    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    if #available(iOS 13.0, *) {
+      MPNowPlayingInfoCenter.default().playbackState = .stopped
+    }
+    let cc = MPRemoteCommandCenter.shared()
+    cc.playCommand.isEnabled = false
+    cc.pauseCommand.isEnabled = false
+    cc.togglePlayPauseCommand.isEnabled = false
+    cc.nextTrackCommand.isEnabled = false
+    cc.previousTrackCommand.isEnabled = false
+    cc.changePlaybackPositionCommand.isEnabled = false
   }
 }

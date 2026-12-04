@@ -309,9 +309,23 @@ pub struct AppSettings {
     pub desktop_mirror_all_bodies: bool,
     pub auto_add_readerq_tag: bool,
     pub daily_review_target: i64,
-    pub tts_provider: String, // "system" | "openai"
+    pub tts_provider: String, // "edge" | "openai_tts" | "doubao_tts" | "system_offline"
     pub tts_voice: Option<String>,
     pub tts_speed: f64,
+    #[serde(default = "default_true_bool")]
+    pub tts_openai_reuse_ai_config: bool,
+    #[serde(default)]
+    pub tts_openai_base_url: Option<String>,
+    #[serde(default)]
+    pub tts_openai_api_key: Option<String>,
+    #[serde(default = "default_tts_openai_model")]
+    pub tts_openai_model: String,
+    #[serde(default)]
+    pub tts_doubao_app_id: Option<String>,
+    #[serde(default)]
+    pub tts_doubao_access_token: Option<String>,
+    #[serde(default = "default_tts_doubao_resource_id")]
+    pub tts_doubao_resource_id: String,
     #[serde(default = "default_true_bool")]
     pub icloud_sync_enabled: bool,
     #[serde(default)]
@@ -352,6 +366,14 @@ pub struct AppSettings {
 
 fn default_true_bool() -> bool {
     true
+}
+
+fn default_tts_openai_model() -> String {
+    "gpt-4o-mini-tts".to_string()
+}
+
+fn default_tts_doubao_resource_id() -> String {
+    "seed-tts-2.0".to_string()
 }
 
 fn default_unfolded_reader_split_ratio() -> f64 {
