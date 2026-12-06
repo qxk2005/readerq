@@ -45,6 +45,9 @@ class IcloudConfigSyncService {
     'oss_custom_domain',
     'youtube_cookie',
     'bilibili_cookie',
+    'image_api_key',
+    'desktop_gateway_token',
+    'mobile_gateway_url',
   };
 
   static const Set<String> _preferenceKeys = {
@@ -81,6 +84,14 @@ class IcloudConfigSyncService {
     'haptics_enabled',
     'unfolded_reader_split_ratio',
     'unfolded_rss_split_ratio',
+    'agent_mode',
+    'codex_model',
+    'work_refresh_interval_hours',
+    'work_auto_reading_hints',
+    'image_provider',
+    'image_reuse_ai_config',
+    'image_base_url',
+    'image_model',
   };
 
   bool _initialized = false;
@@ -199,12 +210,24 @@ class IcloudConfigSyncService {
       'unfolded_reader_split_ratio':
           s.unfoldedReaderSplitRatio.toStringAsFixed(3),
       'unfolded_rss_split_ratio': s.unfoldedRssSplitRatio.toStringAsFixed(3),
+      'agent_mode': s.agentMode,
+      'work_refresh_interval_hours': s.workRefreshIntervalHours.toString(),
+      'work_auto_reading_hints': s.workAutoReadingHints.toString(),
+      'image_provider': s.imageProvider,
+      'image_reuse_ai_config': s.imageReuseAiConfig.toString(),
+      'image_model': s.imageModel,
     };
     void putIfNonEmpty(String k, String? v) {
       if (v != null && v.trim().isNotEmpty && !v.contains('•')) {
         map[k] = v.trim();
       }
     }
+
+    putIfNonEmpty('codex_model', s.codexModel);
+    putIfNonEmpty('image_base_url', s.imageBaseUrl);
+    putIfNonEmpty('image_api_key', s.imageApiKey);
+    putIfNonEmpty('desktop_gateway_token', s.desktopGatewayToken);
+    putIfNonEmpty('mobile_gateway_url', s.mobileGatewayUrl);
 
     putIfNonEmpty('readwise_token', s.readwiseToken);
     putIfNonEmpty('openai_api_key', s.openaiApiKey);

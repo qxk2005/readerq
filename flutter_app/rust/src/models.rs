@@ -362,6 +362,257 @@ pub struct AppSettings {
     pub unfolded_reader_split_ratio: f64,
     #[serde(default = "default_unfolded_rss_split_ratio")]
     pub unfolded_rss_split_ratio: f64,
+
+    // Agentic ReaderQ & Codex / Readwise MCP / Multi-Modal Vision Settings
+    #[serde(default = "default_agent_mode")]
+    pub agent_mode: String, // "auto" | "codex_only" | "builtin_only"
+    #[serde(default)]
+    pub codex_cli_path: Option<String>,
+    #[serde(default)]
+    pub codex_model: Option<String>,
+    #[serde(default)]
+    pub desktop_gateway_enabled: bool,
+    #[serde(default = "default_gateway_port")]
+    pub desktop_gateway_port: i64,
+    #[serde(default)]
+    pub desktop_gateway_token: Option<String>,
+    #[serde(default)]
+    pub mobile_gateway_url: Option<String>,
+    #[serde(default = "default_empty_json_array")]
+    pub work_watch_dirs_json: String,
+    #[serde(default = "default_true_bool")]
+    pub work_scan_codex_history: bool,
+    #[serde(default = "default_true_bool")]
+    pub work_use_external_mcp: bool,
+    #[serde(default = "default_work_refresh_hours")]
+    pub work_refresh_interval_hours: i64,
+    #[serde(default = "default_true_bool")]
+    pub work_auto_reading_hints: bool,
+    #[serde(default = "default_image_provider")]
+    pub image_provider: String, // "auto" | "openai_image" | "gemini_imagen" | "doubao_seedream" | "codex_mcp" | "svg_vector_only"
+    #[serde(default = "default_true_bool")]
+    pub image_reuse_ai_config: bool,
+    #[serde(default)]
+    pub image_base_url: Option<String>,
+    #[serde(default)]
+    pub image_api_key: Option<String>,
+    #[serde(default = "default_image_model")]
+    pub image_model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentCitation {
+    pub cite_id: String,
+    pub document_id: String,
+    pub document_title: String,
+    pub source_type: String, // "reader" | "blog" | "highlight" | "subtitle" | "readwise_mcp"
+    pub block_index: Option<usize>,
+    pub highlight_id: Option<String>,
+    pub timestamp_sec: Option<f64>,
+    pub quote: String,
+    pub verified: bool,
+    #[serde(default)]
+    pub char_start: Option<usize>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentToolStep {
+    pub step_id: String,
+    pub tool_name: String,
+    pub label: String,
+    pub status: String, // "running" | "done" | "error"
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentMessage {
+    pub id: String,
+    pub session_id: String,
+    pub role: String, // "user" | "assistant"
+    pub content: String,
+    #[serde(default)]
+    pub citations: Vec<AgentCitation>,
+    #[serde(default)]
+    pub tool_steps: Vec<AgentToolStep>,
+    #[serde(default)]
+    pub generated_assets: Vec<GeneratedAsset>,
+    #[serde(default)]
+    pub engine_used: String, // "codex_cli" | "desktop_gateway" | "rust_builtin"
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSession {
+    pub id: String,
+    pub bound_doc_id: Option<String>,
+    pub bound_doc_title: Option<String>,
+    pub title: String,
+    pub pinned: bool,
+    pub message_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkTopic {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    pub source_type: String, // "manual" | "auto_codex" | "git_notes" | "mcp"
+    pub priority: i64,       // 1..=5
+    pub status: String,      // "active" | "paused" | "archived"
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockWorkAnnotation {
+    pub block_index: usize,
+    pub topic_id: String,
+    pub topic_title: String,
+    pub badge_label: String,
+    pub insight: String,
+    pub quote_snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocWorkInsight {
+    pub document_id: String,
+    pub profile_hash: String,
+    pub relevance_score: i64, // 0..=100
+    #[serde(default)]
+    pub matched_topics: Vec<String>,
+    pub top_summary: String,
+    pub actionable_takeaway: String,
+    #[serde(default)]
+    pub block_annotations: Vec<BlockWorkAnnotation>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkRecommendationItem {
+    pub document: DocumentMeta,
+    pub matched_topic_id: String,
+    pub matched_topic_title: String,
+    pub score: i64,
+    pub reason: String,
+    #[serde(default)]
+    pub is_external_candidate: bool,
+    #[serde(default)]
+    pub external_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeneratedAsset {
+    pub id: String,
+    pub document_id: Option<String>,
+    pub highlight_id: Option<String>,
+    pub asset_type: String, // "diagram" | "sketchnote" | "quote_card" | "cover" | "quest_art" | "quest_badge" | "chat_image"
+    pub render_format: String, // "bitmap" | "svg"
+    pub title: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub local_path: Option<String>,
+    #[serde(default)]
+    pub oss_url: Option<String>,
+    #[serde(default)]
+    pub svg_markup: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub feedback: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestQuestion {
+    pub id: String,
+    pub kind: String, // "single_choice" | "trap_spotter" | "sequence_order" | "boss_feynman"
+    pub prompt: String,
+    #[serde(default)]
+    pub options: Vec<QuestOption>,
+    #[serde(default)]
+    pub correct_option_id: Option<String>,
+    #[serde(default)]
+    pub correct_order: Vec<String>,
+    #[serde(default)]
+    pub rubric_points: Vec<String>,
+    pub explanation: String,
+    #[serde(default)]
+    pub source_block_index: Option<usize>,
+    #[serde(default)]
+    pub source_quote: String,
+    #[serde(default)]
+    pub related_topic_title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestStage {
+    pub stage_index: usize,
+    pub title: String,
+    pub subtitle: String,
+    pub stage_type: String, // "icebreaker" | "logic_puzzle" | "boss_work_apply"
+    pub questions: Vec<QuestQuestion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArticleQuest {
+    pub id: String,
+    pub document_id: String,
+    pub mode: String, // "native_rpg" | "codex_html5"
+    pub title: String,
+    pub lore_intro: String,
+    #[serde(default)]
+    pub stages: Vec<QuestStage>,
+    #[serde(default)]
+    pub sandbox_html: Option<String>,
+    #[serde(default)]
+    pub sandbox_oss_url: Option<String>,
+    #[serde(default)]
+    pub cover_image_url: Option<String>,
+    #[serde(default)]
+    pub badge_image_url: Option<String>,
+    pub best_score: i64,
+    pub max_score: i64,
+    #[serde(default)]
+    pub rarity_unlocked: Option<String>, // "SSR" | "SR" | "R"
+    #[serde(default)]
+    pub completed_at: Option<String>,
+    pub updated_at: String,
+}
+
+fn default_agent_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_gateway_port() -> i64 {
+    17890
+}
+
+fn default_empty_json_array() -> String {
+    "[]".to_string()
+}
+
+fn default_work_refresh_hours() -> i64 {
+    6
+}
+
+fn default_image_provider() -> String {
+    "auto".to_string()
+}
+
+fn default_image_model() -> String {
+    "gpt-image-1".to_string()
 }
 
 fn default_true_bool() -> bool {

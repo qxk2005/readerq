@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../models/reader_models.dart';
+import '../../services/ios_duo_shell_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
@@ -56,8 +57,14 @@ Future<void> showDocumentMetadataEditorDialog({
   final saved = await showShadDialog<bool>(
     context: context,
     builder: (ctx) {
-      final maxBodyH = (MediaQuery.sizeOf(ctx).height * 0.64).clamp(260.0, 560.0);
-      return ShadDialog(
+      final mq = MediaQuery.of(ctx);
+      final duoSafe = ref
+          .read(duoShellStateProvider)
+          .insideSafeAreaHorizontalPadding(mq);
+      final maxBodyH = (mq.size.height * 0.64).clamp(260.0, 560.0);
+      return Padding(
+        padding: duoSafe,
+        child: ShadDialog(
         title: const Text('编辑文章标签与元数据'),
         description: const Text('修改将实时写入本地十万级索引，并自动回写同步至 Readwise 云端。'),
         actions: [
@@ -156,6 +163,7 @@ Future<void> showDocumentMetadataEditorDialog({
               ],
             ),
           ),
+        ),
         ),
       );
     },

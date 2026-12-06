@@ -19,6 +19,7 @@ import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
 import '../video/video_studio_pane.dart';
+import 'agent_settings_tab.dart';
 import 'ai_model_combobox.dart';
 
 class _MigrationReportData {
@@ -884,6 +885,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           const settingsTabs = <({String id, String label, IconData icon})>[
             (id: 'sync', label: '同步与离线', icon: LucideIcons.refreshCw),
             (id: 'api', label: 'API 与 AI 引擎', icon: LucideIcons.cpu),
+            (id: 'agent', label: '智能体与视觉生图', icon: LucideIcons.bot),
             (
               id: 'vault',
               label: '阿里云 OSS 与加密保险箱',
@@ -903,6 +905,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
 
           final Widget activeTabContent = switch (_selectedTab) {
             'api' => _buildApiAndAiTab(palette, settings),
+            'agent' => const AgentSettingsTab(),
             'vault' => _buildOssAndVaultTab(palette),
             'storage' =>
               _buildStorageAndMigrationTab(palette, settings, statsAsync),

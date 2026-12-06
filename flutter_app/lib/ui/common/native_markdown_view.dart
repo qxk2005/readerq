@@ -108,6 +108,7 @@ class NativeMarkdownView extends StatelessWidget {
   final bool selectable;
   final String? sourceUrl;
   final double maxImageHeight;
+  final void Function(String url, String label)? onLinkTap;
 
   const NativeMarkdownView({
     super.key,
@@ -119,6 +120,7 @@ class NativeMarkdownView extends StatelessWidget {
     this.selectable = true,
     this.sourceUrl,
     this.maxImageHeight = 280.0,
+    this.onLinkTap,
   });
 
   @override
@@ -796,6 +798,53 @@ class NativeMarkdownView extends StatelessWidget {
             final urlStr = input.substring(closeBracket + 2, closeParen).trim();
             if (!label.contains('\n') && !urlStr.contains(' ')) {
               flushPlain();
+              if (urlStr.startsWith('rqcite://')) {
+                final isExternal = urlStr == 'rqcite://external';
+                final badgeColor = isExternal
+                    ? const Color(0xFF6366F1)
+                    : palette.accent;
+                spans.add(
+                  WidgetSpan(
+                    alignment: PlaceholderAlignment.middle,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 2.5),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(999),
+                        onTap: onLinkTap == null
+                            ? null
+                            : () => onLinkTap!(urlStr, label),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6.5,
+                            vertical: 1.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: badgeColor.withValues(
+                              alpha: palette.isDark ? 0.22 : 0.13,
+                            ),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: badgeColor.withValues(alpha: 0.55),
+                              width: 0.9,
+                            ),
+                          ),
+                          child: Text(
+                            label,
+                            style: TextStyle(
+                              fontSize: (baseFontSize * 0.80).clamp(10.5, 12.5),
+                              fontWeight: FontWeight.w700,
+                              height: 1.2,
+                              color: badgeColor,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+                idx = closeParen + 1;
+                continue;
+              }
               spans.add(
                 TextSpan(
                   text: label,
@@ -806,6 +855,10 @@ class NativeMarkdownView extends StatelessWidget {
                   ),
                   recognizer: TapGestureRecognizer()
                     ..onTap = () {
+                      if (onLinkTap != null) {
+                        onLinkTap!(urlStr, label);
+                        return;
+                      }
                       final uri = Uri.tryParse(urlStr);
                       if (uri != null) {
                         launchUrl(uri, mode: LaunchMode.externalApplication);

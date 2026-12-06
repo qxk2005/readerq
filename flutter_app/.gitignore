@@ -27,6 +27,7 @@ migrate_working_dir/
 .pub-cache/
 .pub/
 /build/
+/dist/
 
 # Rust & Native build outputs (never commit multi-GB artifacts!)
 /rust/target/

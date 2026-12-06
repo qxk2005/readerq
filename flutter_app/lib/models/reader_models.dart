@@ -738,6 +738,23 @@ class AppSettings {
   final bool hapticsEnabled;
   final double unfoldedReaderSplitRatio;
   final double unfoldedRssSplitRatio;
+  final String agentMode; // auto | codex_only | builtin_only
+  final String? codexCliPath;
+  final String? codexModel;
+  final bool desktopGatewayEnabled;
+  final int desktopGatewayPort;
+  final String? desktopGatewayToken;
+  final String? mobileGatewayUrl;
+  final String workWatchDirsJson;
+  final bool workScanCodexHistory;
+  final bool workUseExternalMcp;
+  final int workRefreshIntervalHours;
+  final bool workAutoReadingHints;
+  final String imageProvider;
+  final bool imageReuseAiConfig;
+  final String? imageBaseUrl;
+  final String? imageApiKey;
+  final String imageModel;
 
   const AppSettings({
     this.readwiseToken,
@@ -790,7 +807,41 @@ class AppSettings {
     this.hapticsEnabled = true,
     this.unfoldedReaderSplitRatio = 0.36,
     this.unfoldedRssSplitRatio = 0.34,
+    this.agentMode = 'auto',
+    this.codexCliPath,
+    this.codexModel,
+    this.desktopGatewayEnabled = true,
+    this.desktopGatewayPort = 17890,
+    this.desktopGatewayToken,
+    this.mobileGatewayUrl,
+    this.workWatchDirsJson = '[]',
+    this.workScanCodexHistory = true,
+    this.workUseExternalMcp = true,
+    this.workRefreshIntervalHours = 6,
+    this.workAutoReadingHints = true,
+    this.imageProvider = 'auto',
+    this.imageReuseAiConfig = true,
+    this.imageBaseUrl,
+    this.imageApiKey,
+    this.imageModel = 'gpt-image-1',
   });
+
+  List<String> get workWatchDirs {
+    try {
+      final raw = workWatchDirsJson.trim();
+      if (raw.isEmpty || !raw.startsWith('[')) return const [];
+      // Simple JSON string array parse via dart:convert-free fallback or split
+      final list = <String>[];
+      final reg = RegExp(r'"((?:\\.|[^"\\])*)"');
+      for (final m in reg.allMatches(raw)) {
+        final s = (m.group(1) ?? '').replaceAll(r'\"', '"').replaceAll(r'\\', '\\').trim();
+        if (s.isNotEmpty) list.add(s);
+      }
+      return list;
+    } catch (_) {
+      return const [];
+    }
+  }
 
   bool get isWallpaperEnabled => wallpaperMode != 'off';
 
@@ -857,6 +908,23 @@ class AppSettings {
           unfoldedReaderSplitRatio ?? this.unfoldedReaderSplitRatio,
       unfoldedRssSplitRatio:
           unfoldedRssSplitRatio ?? this.unfoldedRssSplitRatio,
+      agentMode: agentMode,
+      codexCliPath: codexCliPath,
+      codexModel: codexModel,
+      desktopGatewayEnabled: desktopGatewayEnabled,
+      desktopGatewayPort: desktopGatewayPort,
+      desktopGatewayToken: desktopGatewayToken,
+      mobileGatewayUrl: mobileGatewayUrl,
+      workWatchDirsJson: workWatchDirsJson,
+      workScanCodexHistory: workScanCodexHistory,
+      workUseExternalMcp: workUseExternalMcp,
+      workRefreshIntervalHours: workRefreshIntervalHours,
+      workAutoReadingHints: workAutoReadingHints,
+      imageProvider: imageProvider,
+      imageReuseAiConfig: imageReuseAiConfig,
+      imageBaseUrl: imageBaseUrl,
+      imageApiKey: imageApiKey,
+      imageModel: imageModel,
     );
   }
 
@@ -932,6 +1000,25 @@ class AppSettings {
       unfoldedRssSplitRatio:
           ((j['unfolded_rss_split_ratio'] as num?)?.toDouble() ?? 0.34)
               .clamp(0.16, 0.54),
+      agentMode: (j['agent_mode'] as String?) ?? 'auto',
+      codexCliPath: j['codex_cli_path'] as String?,
+      codexModel: j['codex_model'] as String?,
+      desktopGatewayEnabled: j['desktop_gateway_enabled'] != false,
+      desktopGatewayPort:
+          (j['desktop_gateway_port'] as num?)?.toInt() ?? 17890,
+      desktopGatewayToken: j['desktop_gateway_token'] as String?,
+      mobileGatewayUrl: j['mobile_gateway_url'] as String?,
+      workWatchDirsJson: (j['work_watch_dirs_json'] as String?) ?? '[]',
+      workScanCodexHistory: j['work_scan_codex_history'] != false,
+      workUseExternalMcp: j['work_use_external_mcp'] != false,
+      workRefreshIntervalHours:
+          (j['work_refresh_interval_hours'] as num?)?.toInt() ?? 6,
+      workAutoReadingHints: j['work_auto_reading_hints'] != false,
+      imageProvider: (j['image_provider'] as String?) ?? 'auto',
+      imageReuseAiConfig: j['image_reuse_ai_config'] != false,
+      imageBaseUrl: j['image_base_url'] as String?,
+      imageApiKey: j['image_api_key'] as String?,
+      imageModel: (j['image_model'] as String?) ?? 'gpt-image-1',
     );
   }
 }
@@ -1028,6 +1115,518 @@ class RssDirectoryTree {
       groups: rawGroups
           .map((e) => RssFeedGroupNode.fromJson(e as Map<String, dynamic>))
           .toList(),
+    );
+  }
+}
+
+// ============================================================================
+// Agentic ReaderQ Domain Models (RAG Citations, Tool Trace, Work Radar, Vision, Quests)
+// ============================================================================
+
+class AgentCitationModel {
+  final String citeId;
+  final String documentId;
+  final String documentTitle;
+  final String sourceType; // reader | blog | highlight | subtitle | readwise_mcp
+  final int? blockIndex;
+  final String? highlightId;
+  final double? timestampSec;
+  final String quote;
+  final bool verified;
+  final int? charStart;
+  final String? sourceUrl;
+
+  const AgentCitationModel({
+    required this.citeId,
+    required this.documentId,
+    required this.documentTitle,
+    required this.sourceType,
+    this.blockIndex,
+    this.highlightId,
+    this.timestampSec,
+    required this.quote,
+    this.verified = true,
+    this.charStart,
+    this.sourceUrl,
+  });
+
+  factory AgentCitationModel.fromJson(Map<String, dynamic> j) {
+    return AgentCitationModel(
+      citeId: (j['cite_id'] ?? '').toString(),
+      documentId: (j['document_id'] ?? '').toString(),
+      documentTitle: (j['document_title'] ?? '知识库文档').toString(),
+      sourceType: (j['source_type'] ?? 'reader').toString(),
+      blockIndex: (j['block_index'] as num?)?.toInt(),
+      highlightId: j['highlight_id'] as String?,
+      timestampSec: (j['timestamp_sec'] as num?)?.toDouble(),
+      quote: (j['quote'] ?? '').toString(),
+      verified: j['verified'] != false,
+      charStart: (j['char_start'] as num?)?.toInt(),
+      sourceUrl: j['source_url'] as String?,
+    );
+  }
+}
+
+class AgentToolStepModel {
+  final String stepId;
+  final String toolName;
+  final String label;
+  final String status; // running | done | error
+  final String detail;
+  final int? durationMs;
+
+  const AgentToolStepModel({
+    required this.stepId,
+    required this.toolName,
+    required this.label,
+    required this.status,
+    this.detail = '',
+    this.durationMs,
+  });
+
+  factory AgentToolStepModel.fromJson(Map<String, dynamic> j) {
+    return AgentToolStepModel(
+      stepId: (j['step_id'] ?? '').toString(),
+      toolName: (j['tool_name'] ?? '').toString(),
+      label: (j['label'] ?? '').toString(),
+      status: (j['status'] ?? 'done').toString(),
+      detail: (j['detail'] ?? '').toString(),
+      durationMs: (j['duration_ms'] as num?)?.toInt(),
+    );
+  }
+}
+
+class GeneratedAssetModel {
+  final String id;
+  final String? documentId;
+  final String? highlightId;
+  final String assetType;
+  final String renderFormat; // bitmap | svg
+  final String title;
+  final String prompt;
+  final String? localPath;
+  final String? ossUrl;
+  final String? svgMarkup;
+  final String createdAt;
+
+  const GeneratedAssetModel({
+    required this.id,
+    this.documentId,
+    this.highlightId,
+    required this.assetType,
+    required this.renderFormat,
+    required this.title,
+    required this.prompt,
+    this.localPath,
+    this.ossUrl,
+    this.svgMarkup,
+    required this.createdAt,
+  });
+
+  factory GeneratedAssetModel.fromJson(Map<String, dynamic> j) {
+    return GeneratedAssetModel(
+      id: (j['id'] ?? '').toString(),
+      documentId: j['document_id'] as String?,
+      highlightId: j['highlight_id'] as String?,
+      assetType: (j['asset_type'] ?? 'diagram').toString(),
+      renderFormat: (j['render_format'] ?? 'bitmap').toString(),
+      title: (j['title'] ?? '').toString(),
+      prompt: (j['prompt'] ?? '').toString(),
+      localPath: j['local_path'] as String?,
+      ossUrl: j['oss_url'] as String?,
+      svgMarkup: j['svg_markup'] as String?,
+      createdAt: (j['created_at'] ?? '').toString(),
+    );
+  }
+}
+
+class AgentMessageModel {
+  final String id;
+  final String sessionId;
+  final String role; // user | assistant
+  final String content;
+  final List<AgentCitationModel> citations;
+  final List<AgentToolStepModel> toolSteps;
+  final List<GeneratedAssetModel> generatedAssets;
+  final String engineUsed;
+  final String createdAt;
+  final bool isError;
+
+  const AgentMessageModel({
+    required this.id,
+    required this.sessionId,
+    required this.role,
+    required this.content,
+    this.citations = const [],
+    this.toolSteps = const [],
+    this.generatedAssets = const [],
+    this.engineUsed = '',
+    this.createdAt = '',
+    this.isError = false,
+  });
+
+  factory AgentMessageModel.fromJson(Map<String, dynamic> j) {
+    return AgentMessageModel(
+      id: (j['id'] ?? '').toString(),
+      sessionId: (j['session_id'] ?? '').toString(),
+      role: (j['role'] ?? 'assistant').toString(),
+      content: (j['content'] ?? '').toString(),
+      citations: (j['citations'] as List<dynamic>?)
+              ?.map((e) =>
+                  AgentCitationModel.fromJson(e as Map<String, dynamic>))
+              .toList() ??
+          const [],
+      toolSteps: (j['tool_steps'] as List<dynamic>?)
+              ?.map((e) =>
+                  AgentToolStepModel.fromJson(e as Map<String, dynamic>))
+              .toList() ??
+          const [],
+      generatedAssets: (j['generated_assets'] as List<dynamic>?)
+              ?.map((e) =>
+                  GeneratedAssetModel.fromJson(e as Map<String, dynamic>))
+              .toList() ??
+          const [],
+      engineUsed: (j['engine_used'] ?? '').toString(),
+      createdAt: (j['created_at'] ?? '').toString(),
+    );
+  }
+}
+
+class AgentSessionModel {
+  final String id;
+  final String? boundDocId;
+  final String? boundDocTitle;
+  final String title;
+  final bool pinned;
+  final int messageCount;
+  final String createdAt;
+  final String updatedAt;
+
+  const AgentSessionModel({
+    required this.id,
+    this.boundDocId,
+    this.boundDocTitle,
+    required this.title,
+    this.pinned = false,
+    this.messageCount = 0,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  factory AgentSessionModel.fromJson(Map<String, dynamic> j) {
+    return AgentSessionModel(
+      id: (j['id'] ?? '').toString(),
+      boundDocId: j['bound_doc_id'] as String?,
+      boundDocTitle: j['bound_doc_title'] as String?,
+      title: (j['title'] ?? '新对话').toString(),
+      pinned: j['pinned'] == true,
+      messageCount: (j['message_count'] as num?)?.toInt() ?? 0,
+      createdAt: (j['created_at'] ?? '').toString(),
+      updatedAt: (j['updated_at'] ?? '').toString(),
+    );
+  }
+}
+
+class WorkTopicModel {
+  final String id;
+  final String title;
+  final String description;
+  final List<String> keywords;
+  final String sourceType; // manual | auto_codex | git_notes | mcp
+  final int priority;
+  final String status; // active | paused | archived
+  final String updatedAt;
+
+  const WorkTopicModel({
+    required this.id,
+    required this.title,
+    required this.description,
+    this.keywords = const [],
+    this.sourceType = 'manual',
+    this.priority = 3,
+    this.status = 'active',
+    required this.updatedAt,
+  });
+
+  factory WorkTopicModel.fromJson(Map<String, dynamic> j) {
+    return WorkTopicModel(
+      id: (j['id'] ?? '').toString(),
+      title: (j['title'] ?? '').toString(),
+      description: (j['description'] ?? '').toString(),
+      keywords: (j['keywords'] as List<dynamic>?)
+              ?.map((e) => e.toString())
+              .toList() ??
+          const [],
+      sourceType: (j['source_type'] ?? 'manual').toString(),
+      priority: (j['priority'] as num?)?.toInt() ?? 3,
+      status: (j['status'] ?? 'active').toString(),
+      updatedAt: (j['updated_at'] ?? '').toString(),
+    );
+  }
+}
+
+class BlockWorkAnnotationModel {
+  final int blockIndex;
+  final String topicId;
+  final String topicTitle;
+  final String badgeLabel;
+  final String insight;
+  final String quoteSnippet;
+
+  const BlockWorkAnnotationModel({
+    required this.blockIndex,
+    required this.topicId,
+    required this.topicTitle,
+    required this.badgeLabel,
+    required this.insight,
+    required this.quoteSnippet,
+  });
+
+  factory BlockWorkAnnotationModel.fromJson(Map<String, dynamic> j) {
+    return BlockWorkAnnotationModel(
+      blockIndex: (j['block_index'] as num?)?.toInt() ?? 0,
+      topicId: (j['topic_id'] ?? '').toString(),
+      topicTitle: (j['topic_title'] ?? '').toString(),
+      badgeLabel: (j['badge_label'] ?? '课题共鸣').toString(),
+      insight: (j['insight'] ?? '').toString(),
+      quoteSnippet: (j['quote_snippet'] ?? '').toString(),
+    );
+  }
+}
+
+class DocWorkInsightModel {
+  final String documentId;
+  final String profileHash;
+  final int relevanceScore;
+  final List<String> matchedTopics;
+  final String topSummary;
+  final String actionableTakeaway;
+  final List<BlockWorkAnnotationModel> blockAnnotations;
+  final String updatedAt;
+
+  const DocWorkInsightModel({
+    required this.documentId,
+    required this.profileHash,
+    required this.relevanceScore,
+    this.matchedTopics = const [],
+    required this.topSummary,
+    required this.actionableTakeaway,
+    this.blockAnnotations = const [],
+    required this.updatedAt,
+  });
+
+  factory DocWorkInsightModel.fromJson(Map<String, dynamic> j) {
+    return DocWorkInsightModel(
+      documentId: (j['document_id'] ?? '').toString(),
+      profileHash: (j['profile_hash'] ?? '').toString(),
+      relevanceScore: (j['relevance_score'] as num?)?.toInt() ?? 0,
+      matchedTopics: (j['matched_topics'] as List<dynamic>?)
+              ?.map((e) => e.toString())
+              .toList() ??
+          const [],
+      topSummary: (j['top_summary'] ?? '').toString(),
+      actionableTakeaway: (j['actionable_takeaway'] ?? '').toString(),
+      blockAnnotations: (j['block_annotations'] as List<dynamic>?)
+              ?.map((e) => BlockWorkAnnotationModel.fromJson(
+                  e as Map<String, dynamic>))
+              .toList() ??
+          const [],
+      updatedAt: (j['updated_at'] ?? '').toString(),
+    );
+  }
+}
+
+class WorkRecommendationModel {
+  final DocumentMeta document;
+  final String matchedTopicId;
+  final String matchedTopicTitle;
+  final int score;
+  final String reason;
+  final bool isExternalCandidate;
+  final String? externalUrl;
+
+  const WorkRecommendationModel({
+    required this.document,
+    required this.matchedTopicId,
+    required this.matchedTopicTitle,
+    required this.score,
+    required this.reason,
+    this.isExternalCandidate = false,
+    this.externalUrl,
+  });
+
+  factory WorkRecommendationModel.fromJson(Map<String, dynamic> j) {
+    return WorkRecommendationModel(
+      document:
+          DocumentMeta.fromJson((j['document'] as Map<String, dynamic>?) ?? {}),
+      matchedTopicId: (j['matched_topic_id'] ?? '').toString(),
+      matchedTopicTitle: (j['matched_topic_title'] ?? '').toString(),
+      score: (j['score'] as num?)?.toInt() ?? 0,
+      reason: (j['reason'] ?? '').toString(),
+      isExternalCandidate: j['is_external_candidate'] == true,
+      externalUrl: j['external_url'] as String?,
+    );
+  }
+}
+
+class QuestOptionModel {
+  final String id;
+  final String label;
+  final String feedback;
+
+  const QuestOptionModel({
+    required this.id,
+    required this.label,
+    this.feedback = '',
+  });
+
+  factory QuestOptionModel.fromJson(Map<String, dynamic> j) {
+    return QuestOptionModel(
+      id: (j['id'] ?? '').toString(),
+      label: (j['label'] ?? '').toString(),
+      feedback: (j['feedback'] ?? '').toString(),
+    );
+  }
+}
+
+class QuestQuestionModel {
+  final String id;
+  final String kind; // single_choice | trap_spotter | sequence_order | boss_feynman
+  final String prompt;
+  final List<QuestOptionModel> options;
+  final String? correctOptionId;
+  final List<String> correctOrder;
+  final List<String> rubricPoints;
+  final String explanation;
+  final int? sourceBlockIndex;
+  final String sourceQuote;
+  final String? relatedTopicTitle;
+
+  const QuestQuestionModel({
+    required this.id,
+    required this.kind,
+    required this.prompt,
+    this.options = const [],
+    this.correctOptionId,
+    this.correctOrder = const [],
+    this.rubricPoints = const [],
+    required this.explanation,
+    this.sourceBlockIndex,
+    this.sourceQuote = '',
+    this.relatedTopicTitle,
+  });
+
+  factory QuestQuestionModel.fromJson(Map<String, dynamic> j) {
+    return QuestQuestionModel(
+      id: (j['id'] ?? '').toString(),
+      kind: (j['kind'] ?? 'single_choice').toString(),
+      prompt: (j['prompt'] ?? '').toString(),
+      options: (j['options'] as List<dynamic>?)
+              ?.map((e) => QuestOptionModel.fromJson(e as Map<String, dynamic>))
+              .toList() ??
+          const [],
+      correctOptionId: j['correct_option_id'] as String?,
+      correctOrder: (j['correct_order'] as List<dynamic>?)
+              ?.map((e) => e.toString())
+              .toList() ??
+          const [],
+      rubricPoints: (j['rubric_points'] as List<dynamic>?)
+              ?.map((e) => e.toString())
+              .toList() ??
+          const [],
+      explanation: (j['explanation'] ?? '').toString(),
+      sourceBlockIndex: (j['source_block_index'] as num?)?.toInt(),
+      sourceQuote: (j['source_quote'] ?? '').toString(),
+      relatedTopicTitle: j['related_topic_title'] as String?,
+    );
+  }
+}
+
+class QuestStageModel {
+  final int stageIndex;
+  final String title;
+  final String subtitle;
+  final String stageType;
+  final List<QuestQuestionModel> questions;
+
+  const QuestStageModel({
+    required this.stageIndex,
+    required this.title,
+    required this.subtitle,
+    required this.stageType,
+    required this.questions,
+  });
+
+  factory QuestStageModel.fromJson(Map<String, dynamic> j) {
+    return QuestStageModel(
+      stageIndex: (j['stage_index'] as num?)?.toInt() ?? 0,
+      title: (j['title'] ?? '').toString(),
+      subtitle: (j['subtitle'] ?? '').toString(),
+      stageType: (j['stage_type'] ?? 'icebreaker').toString(),
+      questions: (j['questions'] as List<dynamic>?)
+              ?.map(
+                  (e) => QuestQuestionModel.fromJson(e as Map<String, dynamic>))
+              .toList() ??
+          const [],
+    );
+  }
+}
+
+class ArticleQuestModel {
+  final String id;
+  final String documentId;
+  final String mode; // native_rpg | codex_html5
+  final String title;
+  final String loreIntro;
+  final List<QuestStageModel> stages;
+  final String? sandboxHtml;
+  final String? sandboxOssUrl;
+  final String? coverImageUrl;
+  final String? badgeImageUrl;
+  final int bestScore;
+  final int maxScore;
+  final String? rarityUnlocked;
+  final String? completedAt;
+  final String updatedAt;
+
+  const ArticleQuestModel({
+    required this.id,
+    required this.documentId,
+    required this.mode,
+    required this.title,
+    required this.loreIntro,
+    this.stages = const [],
+    this.sandboxHtml,
+    this.sandboxOssUrl,
+    this.coverImageUrl,
+    this.badgeImageUrl,
+    this.bestScore = 0,
+    this.maxScore = 100,
+    this.rarityUnlocked,
+    this.completedAt,
+    required this.updatedAt,
+  });
+
+  factory ArticleQuestModel.fromJson(Map<String, dynamic> j) {
+    return ArticleQuestModel(
+      id: (j['id'] ?? '').toString(),
+      documentId: (j['document_id'] ?? '').toString(),
+      mode: (j['mode'] ?? 'native_rpg').toString(),
+      title: (j['title'] ?? '').toString(),
+      loreIntro: (j['lore_intro'] ?? '').toString(),
+      stages: (j['stages'] as List<dynamic>?)
+              ?.map((e) => QuestStageModel.fromJson(e as Map<String, dynamic>))
+              .toList() ??
+          const [],
+      sandboxHtml: j['sandbox_html'] as String?,
+      sandboxOssUrl: j['sandbox_oss_url'] as String?,
+      coverImageUrl: j['cover_image_url'] as String?,
+      badgeImageUrl: j['badge_image_url'] as String?,
+      bestScore: (j['best_score'] as num?)?.toInt() ?? 0,
+      maxScore: (j['max_score'] as num?)?.toInt() ?? 100,
+      rarityUnlocked: j['rarity_unlocked'] as String?,
+      completedAt: j['completed_at'] as String?,
+      updatedAt: (j['updated_at'] ?? '').toString(),
     );
   }
 }

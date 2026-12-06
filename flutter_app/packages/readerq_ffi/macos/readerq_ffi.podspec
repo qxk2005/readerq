@@ -15,19 +15,7 @@ Pod::Spec.new do |s|
   s.script_phase = {
     :name => 'Build ReaderQ Rust Core (macOS)',
     :execution_position => :before_compile,
-    :input_files => [
-      '$(PODS_TARGET_SRCROOT)/../../../rust/Cargo.toml',
-      '$(PODS_TARGET_SRCROOT)/../../../rust/Cargo.lock',
-      '$(PODS_TARGET_SRCROOT)/../../../rust/src/lib.rs',
-      '$(PODS_TARGET_SRCROOT)/../../../rust/src/db.rs',
-      '$(PODS_TARGET_SRCROOT)/../../../rust/src/sync_ai.rs',
-      '$(PODS_TARGET_SRCROOT)/../../../rust/src/oss_vault.rs',
-      '$(PODS_TARGET_SRCROOT)/../../../rust/src/models.rs',
-      '$(PODS_TARGET_SRCROOT)/../../../rust/src/html_ast.rs',
-      '$(PODS_TARGET_SRCROOT)/../../../rust/src/fsrs_zen.rs',
-      '$(PODS_TARGET_SRCROOT)/../../../rust/src/compression.rs',
-      '$(PODS_TARGET_SRCROOT)/../../../rust/src/tts_engine.rs'
-    ],
+    :always_out_of_date => '1',
     :output_files => ['$(BUILT_PRODUCTS_DIR)/readerq_rust/libreaderq_core_univ.a'],
     :script => <<-SCRIPT
       set -e

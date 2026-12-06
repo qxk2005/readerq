@@ -8,6 +8,8 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../models/reader_models.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
+import '../agent/unified_agent_hub.dart';
+import '../agent/work_radar_sheet.dart';
 import '../common/masterpiece_glass.dart';
 
 Map<String, String> _resolveCoverHeaders(String url) {
@@ -507,9 +509,18 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                             horizontalPad: horizontalPad,
                             compact: isNarrowPane,
                             hasActiveFilters: hasFilters,
+                            hasActiveTopics: (ref
+                                        .watch(activeWorkTopicCountProvider)
+                                        .valueOrNull ??
+                                    0) >
+                                0,
                             accentColor: palette.accent,
                             onCycleNextArtwork: cycleArtwork,
                             onOpenFilterSheet: _openHomeControlSheet,
+                            onOpenWorkTopics: () =>
+                                showWorkTopicsBoardDialog(context),
+                            onOpenAgentHub: () =>
+                                showGlobalAgentHubDialog(context),
                             onEnterAppreciationMode: () => setState(
                               () => _isAppreciatingArtwork = true,
                             ),
@@ -545,22 +556,43 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                                     ],
                                   ),
                                 ),
-                                const SizedBox(width: 12),
-                                  ShadButton.outline(
-                                    size: ShadButtonSize.sm,
-                                    icon: Icon(
-                                      LucideIcons.slidersHorizontal,
-                                      size: 14,
-                                      color: hasFilters
-                                          ? palette.accent
-                                          : palette.textSecondary,
-                                    ),
-                                    onPressed: _openHomeControlSheet,
-                                    child: Text('$columnCount 列 · 筛选'),
+                                const SizedBox(width: 8),
+                                IconButton(
+                                  tooltip: '研究与工作课题',
+                                  onPressed: () =>
+                                      showWorkTopicsBoardDialog(context),
+                                  icon: Icon(
+                                    LucideIcons.target,
+                                    size: 17,
+                                    color: palette.textSecondary,
                                   ),
-                                ],
-                              ),
+                                ),
+                                IconButton(
+                                  tooltip: '全库智能体问答',
+                                  onPressed: () =>
+                                      showGlobalAgentHubDialog(context),
+                                  icon: Icon(
+                                    LucideIcons.sparkles,
+                                    size: 17,
+                                    color: palette.textSecondary,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                ShadButton.outline(
+                                  size: ShadButtonSize.sm,
+                                  icon: Icon(
+                                    LucideIcons.slidersHorizontal,
+                                    size: 14,
+                                    color: hasFilters
+                                        ? palette.accent
+                                        : palette.textSecondary,
+                                  ),
+                                  onPressed: _openHomeControlSheet,
+                                  child: Text('$columnCount 列 · 筛选'),
+                                ),
+                              ],
                             ),
+                          ),
 
                         // Conditional slim active filter pill
                         if (hasFilters) ...[
@@ -647,6 +679,17 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                             ),
                           ),
                         ],
+                        WorkRadarHomeStrip(
+                          onOpenDocument: (doc) {
+                            if (widget.onOpenDocument != null) {
+                              widget.onOpenDocument!(doc);
+                            } else {
+                              ref
+                                  .read(activeDocumentProvider.notifier)
+                                  .selectDocument(doc.id);
+                            }
+                          },
+                        ),
                       ],
                     ),
                   ),

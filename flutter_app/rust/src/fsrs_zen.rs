@@ -324,6 +324,14 @@ pub fn build_default_zen_questions(conn: &Connection) -> Result<Vec<ZenQuestion>
             title: "此刻你的心境更倾向于哪种阅读波段？".to_string(),
             options: vec![
                 ZenQuestionOption {
+                    id: "m_work".to_string(),
+                    label: "🎯 课题研究攻坚".to_string(),
+                    subtitle: "精准打捞与你最近研究/工作课题高度契合的文章与遗珠".to_string(),
+                    focus_tag: None,
+                    explore_mode: Some("work_focus".to_string()),
+                    max_minutes: None,
+                },
+                ZenQuestionOption {
                     id: "m_unread".to_string(),
                     label: "开荒未知新知".to_string(),
                     subtitle: "清理收件箱积压，探索尚未涉足的精选文章".to_string(),
@@ -402,6 +410,44 @@ pub fn recommend_zen_cards(
         for r in rows {
             let (id, rt) = r?;
             ratings_map.insert(id, rt);
+        }
+    }
+
+    if explore_mode == "work_focus" {
+        if let Ok(work_recs) = crate::work_context::recommend_work_articles(conn, None, 5) {
+            if !work_recs.is_empty() {
+                let mut cards = Vec::with_capacity(work_recs.len());
+                for (idx, rec) in work_recs.into_iter().enumerate() {
+                    let rarity = match idx {
+                        0 => "SSR",
+                        1 | 2 => "SR",
+                        _ => "R",
+                    }
+                    .to_string();
+                    let doc = rec.document;
+                    let is_completed =
+                        doc.reading_progress >= 0.85 || ratings_map.contains_key(&doc.id);
+                    cards.push(ZenCard {
+                        card_id: format!("zen_work_{}_{}", doc.id, idx),
+                        document_id: doc.id.clone(),
+                        rarity,
+                        is_unread: doc.reading_progress < 0.12,
+                        is_inbox: doc.location == "new",
+                        is_completed,
+                        match_percentage: rec.score.clamp(68, 99),
+                        reason_title: format!("🎯 课题攻坚：{}", rec.matched_topic_title),
+                        detailed_reason: rec.reason,
+                        zen_summary: doc
+                            .summary
+                            .clone()
+                            .unwrap_or_else(|| "与你当前活跃研究与工作课题存在直接共鸣，点击开启深度阅读。".to_string()),
+                        zen_bullets: doc.tags.iter().take(3).cloned().collect(),
+                        user_rating: ratings_map.get(&doc.id).copied(),
+                        document: doc,
+                    });
+                }
+                return Ok(cards);
+            }
         }
     }
 

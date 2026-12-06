@@ -15,6 +15,7 @@ import '../../services/reader_haptics.dart';
 import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
+import '../agent/unified_agent_hub.dart';
 import '../common/masterpiece_glass.dart';
 import '../common/pane_split_handle.dart';
 import '../feeds/rss_feeds_view.dart';
@@ -618,6 +619,7 @@ class _AdaptiveWorkspaceShellState
   Future<void> _showCommandPalette() async {
     await showDialog<void>(
       context: context,
+      useSafeArea: false,
       builder: (ctx) => _CommandPaletteDialog(
         onAddUrl: _showSaveUrlDialog,
       ),
@@ -632,15 +634,26 @@ class _AdaptiveWorkspaceShellState
 
     await showDialog<void>(
       context: context,
+      useSafeArea: false,
       builder: (ctx) => MasterpieceGlassScope(
         enabled: settings.isWallpaperEnabled,
         glassOpacity: settings.wallpaperGlassOpacity,
         wallpaperMode: settings.wallpaperMode,
         child: StatefulBuilder(
-          builder: (ctx, setModalState) => Dialog(
-            backgroundColor: Colors.transparent,
-            elevation: 0,
-            child: ConstrainedBox(
+          builder: (ctx, setModalState) {
+            final duoSafe = ref
+                .read(duoShellStateProvider)
+                .modalHorizontalSafePadding(MediaQuery.of(ctx));
+            return Dialog(
+              backgroundColor: Colors.transparent,
+              elevation: 0,
+              insetPadding: EdgeInsets.fromLTRB(
+                20 + duoSafe.left,
+                24,
+                20 + duoSafe.right,
+                24,
+              ),
+              child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 460),
               child: FrostedGlassSurface(
                 palette: palette,
@@ -714,7 +727,8 @@ class _AdaptiveWorkspaceShellState
                 ),
               ),
             ),
-          ),
+            );
+          },
         ),
       ),
     );
@@ -759,6 +773,12 @@ class _AdaptiveWorkspaceShellState
               _showCommandPalette,
           const SingleActivator(LogicalKeyboardKey.keyK, control: true):
               _showCommandPalette,
+          const SingleActivator(LogicalKeyboardKey.keyA,
+                  meta: true, shift: true):
+              () => showGlobalAgentHubDialog(context),
+          const SingleActivator(LogicalKeyboardKey.keyA,
+                  control: true, shift: true):
+              () => showGlobalAgentHubDialog(context),
           const SingleActivator(LogicalKeyboardKey.keyN, meta: true):
               _showSaveUrlDialog,
           const SingleActivator(LogicalKeyboardKey.keyN, control: true):
@@ -954,6 +974,7 @@ class _AdaptiveWorkspaceShellState
           isPickerMode: duoPickerMode,
           isVideoFullscreen: isVideoFullscreen,
           isMoreSheetOpen: isMoreSheetOpen,
+          isModalOpen: modalDepth > 0 && !isMoreSheetOpen,
           canStepBack: canStepBack,
           hapticsEnabled: settings.hapticsEnabled,
           themeId: settings.theme,
@@ -2687,6 +2708,7 @@ class _FloatingTtsMiniBar extends ConsumerWidget {
       context: context,
       isScrollControlled: true,
       useSafeArea: false,
+      constraints: const BoxConstraints(maxWidth: double.infinity),
       backgroundColor: Colors.transparent,
       barrierColor: Colors.black.withValues(alpha: 0.28),
       builder: (sheetCtx) {
@@ -2694,7 +2716,9 @@ class _FloatingTtsMiniBar extends ConsumerWidget {
           builder: (sheetCtx, sheetRef, _) {
             final livePalette = sheetRef.watch(paletteProvider);
             final settings = sheetRef.watch(settingsProvider);
+            final duoState = sheetRef.watch(duoShellStateProvider);
             final mq = MediaQuery.of(sheetCtx);
+            final duoSafe = duoState.modalHorizontalSafePadding(mq);
             final bottomSafe =
                 mq.padding.bottom > 14.0 ? mq.padding.bottom : 14.0;
 
@@ -2712,8 +2736,10 @@ class _FloatingTtsMiniBar extends ConsumerWidget {
                   ('system_offline', '离线高阶', LucideIcons.smartphone),
                 ];
 
-                return Align(
-                  alignment: Alignment.bottomCenter,
+                return Padding(
+                  padding: duoSafe,
+                  child: Align(
+                    alignment: Alignment.bottomCenter,
                   child: ConstrainedBox(
                     constraints: BoxConstraints(
                       maxWidth: 560,
@@ -3002,6 +3028,7 @@ class _FloatingTtsMiniBar extends ConsumerWidget {
                       ),
                     ),
                   ),
+                ),
                 );
               },
             );
@@ -3172,7 +3199,28 @@ class _CommandPaletteDialogState extends ConsumerState<_CommandPaletteDialog> {
     final isMac = !kIsWeb && Platform.isMacOS;
     final modKey = isMac ? '⌘' : 'Ctrl+';
 
+    final parentContext = Navigator.of(context).context;
     final actions = <(String, String, IconData, VoidCallback)>[
+      if (_query.trim().isNotEmpty)
+        (
+          '向全库 RAG 智能体提问：「${_query.trim()}」',
+          'Enter',
+          LucideIcons.sparkles,
+          () {
+            final q = _query.trim();
+            Navigator.pop(context);
+            showGlobalAgentHubDialog(parentContext, initialPrompt: q);
+          }
+        ),
+      (
+        '唤起全库可溯源智能体 (Codex × Readwise MCP)',
+        '$modKey⇧A',
+        LucideIcons.bot,
+        () {
+          Navigator.pop(context);
+          showGlobalAgentHubDialog(parentContext);
+        }
+      ),
       (
         '收录新网页或视频 URL',
         '${modKey}N',
@@ -3248,6 +3296,9 @@ class _CommandPaletteDialogState extends ConsumerState<_CommandPaletteDialog> {
     }).toList();
 
     final settings = ref.watch(settingsProvider);
+    final duoSafe = ref
+        .watch(duoShellStateProvider)
+        .modalHorizontalSafePadding(MediaQuery.of(context));
     return MasterpieceGlassScope(
       enabled: settings.isWallpaperEnabled,
       glassOpacity: settings.wallpaperGlassOpacity,
@@ -3255,6 +3306,12 @@ class _CommandPaletteDialogState extends ConsumerState<_CommandPaletteDialog> {
       child: Dialog(
         backgroundColor: Colors.transparent,
         elevation: 0,
+        insetPadding: EdgeInsets.fromLTRB(
+          20 + duoSafe.left,
+          24,
+          20 + duoSafe.right,
+          24,
+        ),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 540, maxHeight: 440),
           child: FrostedGlassSurface(

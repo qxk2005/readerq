@@ -561,6 +561,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
   private var isPickerMode: Bool = false
   private var isVideoFullscreen: Bool = false
   private var isMoreSheetOpen: Bool = false
+  private var isModalOpen: Bool = false
   private var canStepBack: Bool = false
   private var hapticsEnabled: Bool = true
   private var themeId: String = "light"
@@ -815,6 +816,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     isPickerMode = (state["isPickerMode"] as? Bool) ?? false
     isVideoFullscreen = (state["isVideoFullscreen"] as? Bool) ?? false
     isMoreSheetOpen = (state["isMoreSheetOpen"] as? Bool) ?? false
+    isModalOpen = (state["isModalOpen"] as? Bool) ?? false
     canStepBack = (state["canStepBack"] as? Bool) ?? false
     hapticsEnabled = (state["hapticsEnabled"] as? Bool) ?? true
     themeId = (state["themeId"] as? String) ?? "light"
@@ -855,6 +857,9 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     if traitCollection.verticalBarEdge == .unspecified {
       // Portrait unfolded (`669x951`): hide native bottom tab bar so Flutter's full-height
       // left sidebar is the single unified navigation bar (TickTick-style, zero duplication).
+      return true
+    }
+    if isModalOpen {
       return true
     }
     let physicallyUnfolded = view.bounds.width > 0 ? (view.bounds.width >= 620.0) : isUnfoldedState
@@ -923,7 +928,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
   private func rebuildVerticalBarItems(force: Bool = false) {
     let verticalActive = traitCollection.verticalBarEdge != .unspecified
     let hideTabs = shouldHideBottomFiveTabs
-    let sig = "\(verticalActive)|\(isReading)|\(isUnfoldedState)|\(hideTabs)|\(leftPageCollapsed)|\(inspectorTab)|\(isTtsPlaying)|\(isSyncing)|\(viewMode)|\(hasBlog)|\(isVideo)|\(isPickerMode)|\(isVideoFullscreen)|\(isMoreSheetOpen)|\(canStepBack)|\(hapticsEnabled)|\(themeId)"
+    let sig = "\(verticalActive)|\(isReading)|\(isUnfoldedState)|\(hideTabs)|\(leftPageCollapsed)|\(inspectorTab)|\(isTtsPlaying)|\(isSyncing)|\(viewMode)|\(hasBlog)|\(isVideo)|\(isPickerMode)|\(isVideoFullscreen)|\(isMoreSheetOpen)|\(isModalOpen)|\(canStepBack)|\(hapticsEnabled)|\(themeId)"
     if !force && sig == lastBarItemsSignature {
       return
     }
@@ -947,6 +952,15 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
         actionName: "back"
       )
       backBtn.visibilityPriority = .high
+
+      // While a Flutter modal sheet or dialog is open (e.g. Highlight Create/Edit drawer),
+      // temporarily hide auxiliary right-side floating buttons (`+ / ⋯ / AI`) and keep ONLY `<` to dismiss!
+      if isModalOpen {
+        navItem.verticalBarCompressionBehavior = .automatic
+        navItem.leftBarButtonItems = [backBtn]
+        navItem.rightBarButtonItems = []
+        continue
+      }
 
       if isReading {
         // Only prefer tab bar when the 5-tab bar is actually meant to be visible (unfolded inner screen);

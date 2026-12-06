@@ -11,6 +11,8 @@ import '../../services/reader_haptics.dart';
 import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
+import '../agent/unified_agent_hub.dart' show pendingOpenQuestDocIdProvider;
+import '../agent/visual_studio_dialog.dart';
 import '../common/masterpiece_glass.dart';
 import '../video/video_studio_pane.dart';
 import 'duo_article_companion_cover.dart';
@@ -337,6 +339,49 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                                           duoReaderPickerModeProvider.notifier)
                                       .update((v) => !v);
                                   Navigator.of(context).pop();
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 7),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: _MoreGridTile(
+                                key: const ValueKey('more_grid_visual_studio'),
+                                icon: LucideIcons.imagePlus,
+                                title: '视觉图解工坊',
+                                palette: palette,
+                                onTap: () {
+                                  ReaderHaptics.lightTap();
+                                  Navigator.of(context).pop();
+                                  if (hostContext.mounted) {
+                                    unawaited(
+                                      showVisualStudioDialog(
+                                        hostContext,
+                                        documentId: meta.id,
+                                        documentTitle: meta.title,
+                                      ),
+                                    );
+                                  }
+                                },
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: _MoreGridTile(
+                                key: const ValueKey('more_grid_article_quest'),
+                                icon: LucideIcons.swords,
+                                title: '文章闯关挑战',
+                                palette: palette,
+                                onTap: () {
+                                  ReaderHaptics.lightTap();
+                                  Navigator.of(context).pop();
+                                  ref
+                                      .read(pendingOpenQuestDocIdProvider
+                                          .notifier)
+                                      .state = meta.id;
                                 },
                               ),
                             ),

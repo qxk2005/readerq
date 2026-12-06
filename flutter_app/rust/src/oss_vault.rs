@@ -1,5 +1,8 @@
 use crate::compression::{compress_text, decompress_text};
-use crate::models::{AppSettings, OssConfig, SubtitleSegment};
+use crate::models::{
+    AppSettings, ArticleQuest, DocWorkInsight, GeneratedAsset, OssConfig, SubtitleSegment,
+    WorkTopic,
+};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{anyhow, Context, Result};
@@ -431,6 +434,14 @@ const OSS_SYNCED_PREF_KEYS: &[&str] = &[
     "wallpaper_glass_opacity",
     "home_folded_columns",
     "home_unfolded_columns",
+    "agent_mode",
+    "codex_model",
+    "work_refresh_interval_hours",
+    "work_auto_reading_hints",
+    "image_provider",
+    "image_reuse_ai_config",
+    "image_base_url",
+    "image_model",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -443,6 +454,14 @@ pub struct CloudSyncProfile {
     pub prefs_updated_ms: i64,
     #[serde(default)]
     pub ui_preferences: HashMap<String, String>,
+    #[serde(default)]
+    pub work_topics: HashMap<String, WorkTopic>,
+    #[serde(default)]
+    pub doc_work_insights: HashMap<String, DocWorkInsight>,
+    #[serde(default)]
+    pub article_quests: HashMap<String, ArticleQuest>,
+    #[serde(default)]
+    pub generated_assets: HashMap<String, GeneratedAsset>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -548,6 +567,28 @@ pub fn export_local_cloud_profile(conn: &rusqlite::Connection) -> Result<CloudSy
         }
     }
 
+    // Export de-identified Work/Research Topics, Reading Insights, Quests & Generated Asset URLs
+    if let Ok(topics) = crate::agent_store::list_work_topics(conn, false) {
+        for t in topics {
+            profile.work_topics.insert(t.id.clone(), t);
+        }
+    }
+    if let Ok(insights) = crate::agent_store::export_recent_doc_work_insights(conn, 300) {
+        for ins in insights {
+            profile.doc_work_insights.insert(ins.document_id.clone(), ins);
+        }
+    }
+    if let Ok(quests) = crate::agent_store::export_all_quests_lightweight(conn) {
+        for q in quests {
+            profile.article_quests.insert(q.id.clone(), q);
+        }
+    }
+    if let Ok(assets) = crate::agent_store::export_syncable_assets(conn, 250) {
+        for a in assets {
+            profile.generated_assets.insert(a.id.clone(), a);
+        }
+    }
+
     Ok(profile)
 }
 
@@ -593,6 +634,66 @@ pub fn merge_cloud_profiles(local: &CloudSyncProfile, remote: &CloudSyncProfile)
     if remote.prefs_updated_ms > local.prefs_updated_ms && !remote.ui_preferences.is_empty() {
         merged.prefs_updated_ms = remote.prefs_updated_ms;
         merged.ui_preferences = remote.ui_preferences.clone();
+    }
+
+    // LWW merge for Work/Research Topics
+    for (tid, r_topic) in &remote.work_topics {
+        match merged.work_topics.get(tid) {
+            Some(l_topic) if l_topic.updated_at >= r_topic.updated_at => {}
+            _ => {
+                merged.work_topics.insert(tid.clone(), r_topic.clone());
+            }
+        }
+    }
+
+    // LWW merge for Document Work Insights
+    for (did, r_ins) in &remote.doc_work_insights {
+        match merged.doc_work_insights.get(did) {
+            Some(l_ins) if l_ins.updated_at >= r_ins.updated_at => {}
+            _ => {
+                merged.doc_work_insights.insert(did.clone(), r_ins.clone());
+            }
+        }
+    }
+
+    // Monotonic best_score + LWW merge for Article Quests
+    for (qid, r_quest) in &remote.article_quests {
+        match merged.article_quests.get_mut(qid) {
+            Some(l_quest) => {
+                let best = l_quest.best_score.max(r_quest.best_score);
+                let comp = l_quest
+                    .completed_at
+                    .clone()
+                    .or_else(|| r_quest.completed_at.clone());
+                if r_quest.updated_at > l_quest.updated_at {
+                    let keep_local_html = l_quest.sandbox_html.clone();
+                    *l_quest = r_quest.clone();
+                    if l_quest.sandbox_html.is_none() {
+                        l_quest.sandbox_html = keep_local_html;
+                    }
+                }
+                l_quest.best_score = best;
+                if l_quest.completed_at.is_none() {
+                    l_quest.completed_at = comp;
+                }
+            }
+            None => {
+                merged.article_quests.insert(qid.clone(), r_quest.clone());
+            }
+        }
+    }
+
+    // Union merge for Generated Assets
+    for (aid, r_asset) in &remote.generated_assets {
+        merged
+            .generated_assets
+            .entry(aid.clone())
+            .and_modify(|l_asset| {
+                if l_asset.oss_url.is_none() && r_asset.oss_url.is_some() {
+                    l_asset.oss_url = r_asset.oss_url.clone();
+                }
+            })
+            .or_insert_with(|| r_asset.clone());
     }
 
     merged
@@ -660,6 +761,19 @@ pub fn apply_merged_profile_to_db(
                 rusqlite::params![ms_str],
             )?;
         }
+    }
+
+    for topic in merged.work_topics.values() {
+        crate::agent_store::upsert_work_topic(&tx, topic)?;
+    }
+    for ins in merged.doc_work_insights.values() {
+        crate::agent_store::upsert_doc_work_insight(&tx, ins)?;
+    }
+    for quest in merged.article_quests.values() {
+        crate::agent_store::merge_remote_quest(&tx, quest)?;
+    }
+    for asset in merged.generated_assets.values() {
+        crate::agent_store::merge_remote_asset(&tx, asset)?;
     }
 
     tx.commit()?;

@@ -69,6 +69,8 @@
 	<false/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于在同一 Wi-Fi 或异地组网下极速直连您的桌面端 ReaderQ Codex 智能体网关</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

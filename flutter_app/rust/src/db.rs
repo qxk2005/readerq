@@ -281,6 +281,95 @@ fn init_schema(conn: &Connection) -> Result<()> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+
+        -- 8. Agentic ReaderQ Tables (Work/Research Topics, Reading Insights, Sessions, Quests & Assets)
+        CREATE TABLE IF NOT EXISTS work_topics (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            keywords_json TEXT NOT NULL DEFAULT '[]',
+            source_type TEXT NOT NULL DEFAULT 'manual',
+            priority INTEGER NOT NULL DEFAULT 3,
+            status TEXT NOT NULL DEFAULT 'active',
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_topics_status
+            ON work_topics(status, priority DESC, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS doc_work_insights (
+            document_id TEXT PRIMARY KEY,
+            profile_hash TEXT NOT NULL DEFAULT '',
+            relevance_score INTEGER NOT NULL DEFAULT 0,
+            matched_topics_json TEXT NOT NULL DEFAULT '[]',
+            top_summary TEXT NOT NULL DEFAULT '',
+            actionable_takeaway TEXT NOT NULL DEFAULT '',
+            block_annotations_json TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_sessions (
+            id TEXT PRIMARY KEY,
+            bound_doc_id TEXT,
+            bound_doc_title TEXT,
+            title TEXT NOT NULL DEFAULT '新对话',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_sessions_doc
+            ON agent_sessions(bound_doc_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_agent_sessions_updated
+            ON agent_sessions(pinned DESC, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS agent_messages (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL DEFAULT '',
+            citations_json TEXT NOT NULL DEFAULT '[]',
+            tool_steps_json TEXT NOT NULL DEFAULT '[]',
+            generated_assets_json TEXT NOT NULL DEFAULT '[]',
+            engine_used TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_messages_session
+            ON agent_messages(session_id, created_at ASC);
+
+        CREATE TABLE IF NOT EXISTS article_quests (
+            id TEXT PRIMARY KEY,
+            document_id TEXT NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'native_rpg',
+            title TEXT NOT NULL DEFAULT '',
+            lore_intro TEXT NOT NULL DEFAULT '',
+            stages_json TEXT NOT NULL DEFAULT '[]',
+            sandbox_html TEXT,
+            sandbox_oss_url TEXT,
+            cover_image_url TEXT,
+            badge_image_url TEXT,
+            best_score INTEGER NOT NULL DEFAULT 0,
+            max_score INTEGER NOT NULL DEFAULT 100,
+            rarity_unlocked TEXT,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_article_quests_doc
+            ON article_quests(document_id, mode);
+
+        CREATE TABLE IF NOT EXISTS generated_assets (
+            id TEXT PRIMARY KEY,
+            document_id TEXT,
+            highlight_id TEXT,
+            asset_type TEXT NOT NULL,
+            render_format TEXT NOT NULL DEFAULT 'bitmap',
+            title TEXT NOT NULL DEFAULT '',
+            prompt TEXT NOT NULL DEFAULT '',
+            local_path TEXT,
+            oss_url TEXT,
+            svg_markup TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_generated_assets_doc
+            ON generated_assets(document_id, created_at DESC);
         ",
     )?;
 
@@ -2066,6 +2155,68 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
             .and_then(|s| s.parse::<f64>().ok())
             .map(|v| v.clamp(0.16, 0.54))
             .unwrap_or(0.34),
+        agent_mode: map
+            .get("agent_mode")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "auto".to_string()),
+        codex_cli_path: map.get("codex_cli_path").cloned().filter(|s| !s.is_empty()),
+        codex_model: map.get("codex_model").cloned().filter(|s| !s.is_empty()),
+        desktop_gateway_enabled: map
+            .get("desktop_gateway_enabled")
+            .map(|s| s != "false")
+            .unwrap_or(true),
+        desktop_gateway_port: map
+            .get("desktop_gateway_port")
+            .and_then(|s| s.parse::<i64>().ok())
+            .map(|p| p.clamp(1024, 65535))
+            .unwrap_or(17890),
+        desktop_gateway_token: map
+            .get("desktop_gateway_token")
+            .cloned()
+            .filter(|s| !s.is_empty()),
+        mobile_gateway_url: map
+            .get("mobile_gateway_url")
+            .cloned()
+            .filter(|s| !s.is_empty()),
+        work_watch_dirs_json: map
+            .get("work_watch_dirs_json")
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "[]".to_string()),
+        work_scan_codex_history: map
+            .get("work_scan_codex_history")
+            .map(|s| s != "false")
+            .unwrap_or(true),
+        work_use_external_mcp: map
+            .get("work_use_external_mcp")
+            .map(|s| s != "false")
+            .unwrap_or(true),
+        work_refresh_interval_hours: map
+            .get("work_refresh_interval_hours")
+            .and_then(|s| s.parse::<i64>().ok())
+            .map(|h| h.clamp(1, 168))
+            .unwrap_or(6),
+        work_auto_reading_hints: map
+            .get("work_auto_reading_hints")
+            .map(|s| s != "false")
+            .unwrap_or(true),
+        image_provider: map
+            .get("image_provider")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "auto".to_string()),
+        image_reuse_ai_config: map
+            .get("image_reuse_ai_config")
+            .map(|s| s != "false")
+            .unwrap_or(true),
+        image_base_url: map.get("image_base_url").cloned().filter(|s| !s.is_empty()),
+        image_api_key: map.get("image_api_key").cloned().filter(|s| !s.is_empty()),
+        image_model: map
+            .get("image_model")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "gpt-image-1".to_string()),
     })
 }
 

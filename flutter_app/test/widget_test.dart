@@ -11,6 +11,7 @@ import 'package:readerq/services/reader_haptics.dart';
 import 'package:readerq/services/tts_audiobook_service.dart';
 import 'package:readerq/state/app_providers.dart';
 import 'package:readerq/theme/reader_theme.dart';
+import 'package:readerq/ui/agent/work_radar_sheet.dart';
 import 'package:readerq/ui/common/masterpiece_glass.dart';
 import 'package:readerq/ui/common/native_latex_math.dart';
 import 'package:readerq/ui/common/native_markdown_view.dart';
@@ -2752,6 +2753,276 @@ void main() {
 
     await ttsCtrl.stop();
     await tester.pump(const Duration(milliseconds: 200));
+  });
+
+  testWidgets(
+      'Agentic RAG inline rqcite provenance pills and TopicResonanceHeaderCard render & dispatch cleanly',
+      (tester) async {
+    String? tappedCiteUrl;
+    int? jumpedBlock;
+    final palette = ReaderPalette.of('light');
+
+    await tester.pumpWidget(
+      ProviderScope(
+        child: MaterialApp(
+          home: Scaffold(
+            body: ListView(
+              children: [
+                NativeMarkdownView(
+                  markdown:
+                      '多头注意力显著提升了长程表征能力 [📄1](rqcite://1)。\n\n[🌐库外补充](rqcite://external) 现代推理框架进一步结合了 PagedAttention。',
+                  palette: palette,
+                  onLinkTap: (url, _) => tappedCiteUrl = url,
+                ),
+                TopicResonanceHeaderCard(
+                  insight: const DocWorkInsightModel(
+                    documentId: 'doc_1',
+                    profileHash: 'abc123',
+                    relevanceScore: 91,
+                    matchedTopics: ['可溯源智能体研发'],
+                    topSummary: '本文提出的多阶段核验可直接增强你的 RAG 溯源准确率。',
+                    actionableTakeaway: '参考第 3 段实现客户端字符偏移复核。',
+                    blockAnnotations: [
+                      BlockWorkAnnotationModel(
+                        blockIndex: 2,
+                        topicId: 't1',
+                        topicTitle: '可溯源智能体研发',
+                        badgeLabel: '架构借鉴',
+                        insight: '零向量核验核心细节',
+                        quoteSnippet: '原句校验',
+                      ),
+                    ],
+                    updatedAt: '2026-12-06T12:00:00Z',
+                  ),
+                  palette: palette,
+                  onJumpToBlock: (bi) => jumpedBlock = bi,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('📄1'), findsOneWidget);
+    expect(find.text('🌐库外补充'), findsOneWidget);
+    expect(find.textContaining('关联度 91%'), findsOneWidget);
+    // Collapsed single-line micro-capsule by default!
+    expect(find.text('📍 第 3 段 · 架构借鉴'), findsNothing);
+
+    await tester.tap(find.text('📄1'));
+    await tester.pump();
+    expect(tappedCiteUrl, equals('rqcite://1'));
+
+    // Tap micro-capsule to expand details, then jump to block!
+    await tester.tap(find.textContaining('关联度 91%'));
+    await tester.pumpAndSettle();
+    expect(find.text('📍 第 3 段 · 架构借鉴'), findsOneWidget);
+
+    await tester.tap(find.text('📍 第 3 段 · 架构借鉴'));
+    await tester.pump();
+    expect(jumpedBlock, equals(2));
+  });
+
+  testWidgets(
+      'iPhone duo 466x678 outer screen renders WorkTopics Frosted Sheet at full 378pt safe width (zero double-SafeArea) with single-row 3-pill toolbar',
+      (tester) async {
+    tester.view.physicalSize = const Size(466, 678);
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.viewPadding = const FakeViewPadding(right: 76, bottom: 12);
+    tester.view.padding = const FakeViewPadding(right: 76, bottom: 12);
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      tester.view.resetViewPadding();
+      tester.view.resetPadding();
+    });
+
+    late BuildContext hostCtx;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          duoShellStateProvider.overrideWith(
+            (ref) => const DuoShellState(
+              isVerticalBarActive: true,
+              verticalBarEdge: 'trailing',
+              isUnfolded: false,
+              sceneWidth: 466,
+              sceneHeight: 678,
+            ),
+          ),
+        ],
+        child: MaterialApp(
+          home: Builder(
+            builder: (ctx) {
+              hostCtx = ctx;
+              return const Scaffold(body: SizedBox.expand());
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    showWorkTopicsBoardDialog(hostCtx);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+
+    final sheetRect =
+        tester.getRect(find.byKey(const ValueKey('work_topics_board_sheet')));
+    // Exact bounds: left = 8pt, right = 466 - 80 = 386pt -> width = 378pt (NEVER crushed to 266pt!)
+    expect(sheetRect.left, closeTo(8.0, 0.5));
+    expect(sheetRect.right, closeTo(386.0, 0.5));
+    expect(sheetRect.width, closeTo(378.0, 0.5));
+
+    // All 3 compact pills sit on the exact same horizontal row!
+    final y1 = tester.getCenter(find.text('新建课题')).dy;
+    final y2 = tester.getCenter(find.text('智能感知')).dy;
+    final y3 = tester.getCenter(find.text('库外寻源')).dy;
+    expect((y1 - y2).abs(), lessThan(1.0));
+    expect((y2 - y3).abs(), lessThan(1.0));
+  });
+
+  testWidgets(
+      'iPhone duo outer/inner screen keeps Highlight Create Sheet & 保存划线 >= 80pt clear of right vertical bar with keyboard open',
+      (tester) async {
+    tester.view.physicalSize = const Size(556, 804);
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.viewPadding = const FakeViewPadding(right: 76, bottom: 12);
+    tester.view.padding = FakeViewPadding.zero; // keyboard open zeroes padding
+    tester.view.viewInsets = const FakeViewPadding(bottom: 260);
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      tester.view.resetViewPadding();
+      tester.view.resetPadding();
+      tester.view.resetViewInsets();
+    });
+
+    const pText = '为什么 AI 不把前面的问题带给人？这是个通用交互设计痛点。';
+    final fullDoc = DocumentFull(
+      meta: DocumentMeta.fromJson({
+        'id': 'duo_safe_doc',
+        'title': 'iPhone duo 折叠屏划线避让回归测试',
+        'author': 'ReaderQ',
+        'category': 'article',
+        'location': 'new',
+        'word_count': 120,
+        'reading_progress': 0.1,
+        'highlights_count': 0,
+        'has_body': true,
+        'has_blog': false,
+        'has_subtitles': false,
+        'tags': const <String>[],
+      }),
+      plainText: pText,
+      blocks: const [
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: pText,
+          charStart: 0,
+          charEnd: pText.length,
+        ),
+      ],
+      blogBlocks: const [],
+      highlights: const [],
+    );
+
+    late WidgetRef capturedRef;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith((ref) async => const LibraryStats(
+                totalDocuments: 1,
+                totalHighlights: 0,
+                totalTags: 0,
+              )),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          duoShellStateProvider.overrideWith(
+            (ref) => const DuoShellState(
+              isVerticalBarActive: true,
+              verticalBarEdge: 'trailing',
+              isUnfolded: false,
+              sceneWidth: 556,
+              sceneHeight: 804,
+            ),
+          ),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, [fullDoc.meta]),
+          ),
+          activeDocumentProvider.overrideWith(
+            (ref) => _SeededActiveDocumentNotifier(
+              ref,
+              {'duo_safe_doc': fullDoc},
+            ),
+          ),
+        ],
+        child: Consumer(
+          builder: (context, ref, _) {
+            capturedRef = ref;
+            return const ReaderQApp();
+          },
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    capturedRef.read(workspaceFilterProvider.notifier).state =
+        const WorkspaceFilter(navTab: 'library', location: 'all');
+    await capturedRef
+        .read(activeDocumentProvider.notifier)
+        .selectDocument('duo_safe_doc');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Activate point-to-point picker mode and tap block twice to open Highlight Create Sheet
+    capturedRef.read(duoReaderPickerModeProvider.notifier).state = true;
+    await tester.pump();
+
+    final paraFinder = find.byWidgetPredicate(
+      (w) => w is RichText && w.text.toPlainText().contains('通用交互设计痛点'),
+    );
+    expect(paraFinder, findsOneWidget);
+    await tester.tap(paraFinder, warnIfMissed: false);
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.tap(paraFinder, warnIfMissed: false);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    final createSheet = find.byKey(const ValueKey('create_highlight_bottom_sheet'));
+    final saveBtn = find.byKey(const ValueKey('create_sheet_save_btn'));
+    expect(createSheet, findsOneWidget);
+    expect(saveBtn, findsOneWidget);
+
+    // Modal route depth > 0 -> tells AppDelegate.swift `isModalOpen: true` (hides + / ⋯ / AI面板, keeps only `<`)
+    expect(capturedRef.read(modalRouteDepthProvider), greaterThan(0));
+
+    // Both the sheet surface and `保存划线` button MUST keep >= 80pt clearance from the 556pt right edge!
+    final sheetRect = tester.getRect(createSheet);
+    final saveBtnRect = tester.getRect(saveBtn);
+    expect(sheetRect.right, lessThanOrEqualTo(556.0 - 80.0 + 0.01));
+    expect(saveBtnRect.right, lessThanOrEqualTo(556.0 - 80.0 + 0.01));
+    expect(sheetRect.left, greaterThanOrEqualTo(8.0 - 0.01));
+
+    // Verify 180° left-hand (`leading`) vertical bar symmetry as well
+    const leadingDuo = DuoShellState(
+      isVerticalBarActive: true,
+      verticalBarEdge: 'leading',
+      isUnfolded: false,
+      sceneWidth: 556,
+      sceneHeight: 804,
+    );
+    final leadingSafe = leadingDuo.modalHorizontalSafePadding(
+      const MediaQueryData(
+        size: Size(556, 804),
+        viewPadding: EdgeInsets.only(left: 76, bottom: 12),
+      ),
+    );
+    expect(leadingSafe.left, equals(80.0));
+    expect(leadingSafe.right, equals(8.0));
   });
 }
 

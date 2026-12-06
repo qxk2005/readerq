@@ -8,8 +8,10 @@ import 'package:super_sliver_list/super_sliver_list.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/reader_models.dart';
+import '../../services/ios_duo_shell_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
+import '../agent/unified_agent_hub.dart';
 import '../common/masterpiece_glass.dart';
 import '../common/native_markdown_view.dart';
 import '../common/tag_capsule_editor.dart';
@@ -18,18 +20,6 @@ import 'duo_article_companion_cover.dart';
 /// Shared trigger allowing text-selection "AI 解释" in `NativeReadingPane`
 /// to dispatch a contextual prompt directly into GhostReader AI.
 final pendingGhostReaderPromptProvider = StateProvider<String?>((ref) => null);
-
-class _ChatTurn {
-  final String role; // 'user' | 'assistant'
-  final String content;
-  final bool isError;
-
-  const _ChatTurn({
-    required this.role,
-    required this.content,
-    this.isError = false,
-  });
-}
 
 /// 3-in-1 Contextual Inspector Panel:
 /// - `'info'`: Full document metadata, progress, URL launcher, summary & notes
@@ -69,34 +59,10 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
   bool _isLoadingGlobalHls = false;
   bool _hasMoreGlobalHls = true;
 
-  // GhostReader AI chat state
-  final TextEditingController _aiInputCtrl = TextEditingController();
-  final ScrollController _aiScrollCtrl = ScrollController();
-  final List<_ChatTurn> _chatMessages = [];
-  bool _isStreamingAi = false;
-  String _streamingAiText = '';
-  void Function()? _cancelAiStream;
-  StreamSubscription<Map<String, dynamic>>? _aiStreamSub;
-
   static const List<({String id, String label, IconData icon})> _tabs = [
     (id: 'info', label: '文章信息', icon: LucideIcons.info),
     (id: 'notebook', label: '划线笔记', icon: LucideIcons.notebookPen),
-    (id: 'ai', label: 'AI 导师', icon: LucideIcons.bot),
-  ];
-
-  static const List<({String label, String prompt})> _quickPrompts = [
-    (
-      label: '提炼核心论点',
-      prompt: '请用简洁清晰的结构提炼这篇文章的核心论点、关键证据链以及最重要的 3 个结论。',
-    ),
-    (
-      label: '通俗解释难点',
-      prompt: '请找出本文中最硬核或最容易费解的概念与逻辑难点，并用通俗易懂的类比逐一拆解。',
-    ),
-    (
-      label: '批判性审视',
-      prompt: '请站在批判性思维视角审视本文：作者有哪些隐含前提、潜在局限或值得进一步追问的反例？',
-    ),
+    (id: 'ai', label: '智能体', icon: LucideIcons.sparkles),
   ];
 
   @override
@@ -136,15 +102,12 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
 
   @override
   void dispose() {
-    _abortAiStream();
     _hlDebounce?.cancel();
     _hlFlashTimer?.cancel();
     _hlScrollCtrl.removeListener(_onHighlightListScroll);
     _hlListCtrl.dispose();
     _hlScrollCtrl.dispose();
     _hlSearchCtrl.dispose();
-    _aiInputCtrl.dispose();
-    _aiScrollCtrl.dispose();
     super.dispose();
   }
 
@@ -199,20 +162,9 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
   bool _isValidTab(String tab) =>
       tab == 'info' || tab == 'notebook' || tab == 'ai';
 
-  void _abortAiStream() {
-    _cancelAiStream?.call();
-    _cancelAiStream = null;
-    _aiStreamSub?.cancel();
-    _aiStreamSub = null;
-  }
-
   void _handleDocSwitched(String? nextDocId) {
-    _abortAiStream();
     setState(() {
       _boundDocId = nextDocId;
-      _chatMessages.clear();
-      _isStreamingAi = false;
-      _streamingAiText = '';
     });
     if (nextDocId == null || _forceGlobalNotebook) {
       _fetchGlobalHighlights(reset: true);
@@ -222,9 +174,9 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
   void _consumePendingAiPromptIfAny() {
     final pending = ref.read(pendingGhostReaderPromptProvider);
     if (pending != null && pending.trim().isNotEmpty) {
-      ref.read(pendingGhostReaderPromptProvider.notifier).state = null;
-      setState(() => _activeTab = 'ai');
-      _sendAiQuestion(pending);
+      if (_activeTab != 'ai') {
+        setState(() => _activeTab = 'ai');
+      }
     }
   }
 
@@ -280,104 +232,6 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
     }
   }
 
-  Future<void> _sendAiQuestion([String? overrideQuestion]) async {
-    final question = (overrideQuestion ?? _aiInputCtrl.text).trim();
-    if (question.isEmpty || _isStreamingAi) return;
-
-    final docId = ref.read(activeDocumentProvider).selectedId ?? '';
-    if (overrideQuestion == null) {
-      _aiInputCtrl.clear();
-    }
-
-    final historyPayload = _chatMessages
-        .where((m) => !m.isError)
-        .map((m) => {'role': m.role, 'content': m.content})
-        .toList();
-
-    _abortAiStream();
-    setState(() {
-      _chatMessages.add(_ChatTurn(role: 'user', content: question));
-      _isStreamingAi = true;
-      _streamingAiText = '';
-    });
-    _scrollToChatBottom();
-
-    try {
-      final task = ReaderQCoreBridge.instance.invokeStream('stream_ai_chat', {
-        'id': docId,
-        'question': question,
-        'history': historyPayload,
-      });
-      _cancelAiStream = task.cancel;
-
-      _aiStreamSub = task.events.listen((evt) {
-        if (!mounted || _boundDocId != docId) return;
-        if (evt['event'] == 'chunk') {
-          setState(() {
-            _streamingAiText = (evt['text'] ?? '').toString();
-          });
-          _scrollToChatBottom();
-        }
-      });
-
-      final res = await task.result as Map<String, dynamic>?;
-      if (!mounted || _boundDocId != docId) return;
-      final finalAnswer =
-          (res?['answer']?.toString() ?? _streamingAiText).trim();
-      setState(() {
-        if (finalAnswer.isNotEmpty) {
-          _chatMessages.add(_ChatTurn(role: 'assistant', content: finalAnswer));
-        }
-        _isStreamingAi = false;
-        _streamingAiText = '';
-      });
-      _scrollToChatBottom();
-    } catch (e) {
-      if (!mounted || _boundDocId != docId) return;
-      setState(() {
-        if (_streamingAiText.trim().isNotEmpty) {
-          _chatMessages.add(
-            _ChatTurn(role: 'assistant', content: _streamingAiText.trim()),
-          );
-        } else {
-          _chatMessages.add(
-            _ChatTurn(
-              role: 'assistant',
-              content: '请求 AI 导师失败：$e',
-              isError: true,
-            ),
-          );
-        }
-        _isStreamingAi = false;
-        _streamingAiText = '';
-      });
-      _scrollToChatBottom();
-    }
-  }
-
-  void _stopAiGeneration() {
-    _abortAiStream();
-    if (!mounted) return;
-    setState(() {
-      if (_streamingAiText.trim().isNotEmpty) {
-        _chatMessages.add(
-          _ChatTurn(role: 'assistant', content: _streamingAiText.trim()),
-        );
-      }
-      _isStreamingAi = false;
-      _streamingAiText = '';
-    });
-  }
-
-  void _scrollToChatBottom() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_aiScrollCtrl.hasClients) {
-        final max = _aiScrollCtrl.position.maxScrollExtent;
-        _aiScrollCtrl.jumpTo(max);
-      }
-    });
-  }
-
   Future<void> _openHighlightEditDialog(
     HighlightItem hl,
     ReaderPalette palette,
@@ -403,10 +257,16 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
     final saved = await showShadDialog<bool>(
       context: context,
       builder: (ctx) {
-        final maxBodyH = MediaQuery.of(ctx).size.height * 0.54;
+        final mq = MediaQuery.of(ctx);
+        final duoSafe = ref
+            .read(duoShellStateProvider)
+            .insideSafeAreaHorizontalPadding(mq);
+        final maxBodyH = mq.size.height * 0.54;
         return StatefulBuilder(
           builder: (ctx, setDialogState) {
-            return ShadDialog(
+            return Padding(
+              padding: duoSafe,
+              child: ShadDialog(
               title: const Text('编辑划线与批注'),
               description: Text(
                 hl.text,
@@ -510,6 +370,7 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
                     ],
                   ),
                 ),
+              ),
               ),
             );
           },
@@ -769,7 +630,12 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
             Expanded(
               child: switch (_activeTab) {
                 'info' => _buildInfoTab(doc, palette),
-                'ai' => _buildGhostReaderTab(doc, palette),
+                'ai' => UnifiedAgentHub(
+                    isSheet: widget.isSheet,
+                    onNavigateAway: widget.isSheet
+                        ? () => Navigator.of(context).maybePop()
+                        : widget.onClose,
+                  ),
                 _ => _buildNotebookTab(doc, palette),
               },
             ),
@@ -1445,225 +1311,6 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
       ],
     );
   }
-
-  // ===========================================================================
-  // TAB 3: GHOSTREADER AI ('ai')
-  // ===========================================================================
-  Widget _buildGhostReaderTab(DocumentFull? doc, ReaderPalette palette) {
-    final glassActive =
-        MasterpieceGlassScope.isActive(context) && !widget.isSheet;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        // Context Header Banner
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          color: glassActive
-              ? palette.surface.withValues(alpha: 0.45)
-              : palette.surface,
-          child: Row(
-            children: [
-              Icon(LucideIcons.sparkles, size: 14, color: palette.accent),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  doc != null
-                      ? '上下文已绑定：《${doc.meta.title}》'
-                      : '自由知识问答（打开文章后自动绑定全文上下文）',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
-                    color: palette.textSecondary,
-                  ),
-                ),
-              ),
-              if (_chatMessages.isNotEmpty)
-                Tooltip(
-                  message: '清空当前对话',
-                  child: InkWell(
-                    onTap: () {
-                      _abortAiStream();
-                      setState(() {
-                        _chatMessages.clear();
-                        _isStreamingAi = false;
-                        _streamingAiText = '';
-                      });
-                    },
-                    borderRadius: BorderRadius.circular(5),
-                    child: Padding(
-                      padding: const EdgeInsets.all(4),
-                      child: Icon(
-                        LucideIcons.rotateCcw,
-                        size: 13,
-                        color: palette.textMuted,
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
-        Divider(height: 1, thickness: 1, color: palette.border),
-
-        // Quick Prompt Chips
-        Padding(
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
-          child: Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: _quickPrompts.map((qp) {
-              return InkWell(
-                onTap: _isStreamingAi ? null : () => _sendAiQuestion(qp.prompt),
-                borderRadius: BorderRadius.circular(999),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: palette.accentSoft,
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(
-                      color: palette.accent.withValues(alpha: 0.35),
-                    ),
-                  ),
-                  child: Text(
-                    qp.label,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                      color: palette.accent,
-                    ),
-                  ),
-                ),
-              );
-            }).toList(),
-          ),
-        ),
-
-        // Chat Message Stream
-        Expanded(
-          child: (_chatMessages.isEmpty && !_isStreamingAi)
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          width: 44,
-                          height: 44,
-                          decoration: BoxDecoration(
-                            color: palette.accentSoft,
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: Icon(
-                            LucideIcons.bot,
-                            size: 22,
-                            color: palette.accent,
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        Text(
-                          'GhostReader AI 阅读导师',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
-                            color: palette.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          '点击上方快捷指令，或在下方输入任何关于本文的问题，我将紧扣原文为你深度解答。',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: 12,
-                            height: 1.45,
-                            color: palette.textMuted,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                )
-              : ListView.separated(
-                  controller: _aiScrollCtrl,
-                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 14),
-                  itemCount: _chatMessages.length + (_isStreamingAi ? 1 : 0),
-                  separatorBuilder: (_, __) => const SizedBox(height: 10),
-                  itemBuilder: (context, idx) {
-                    if (idx == _chatMessages.length) {
-                      return _AiMessageBubble(
-                        turn: _ChatTurn(
-                          role: 'assistant',
-                          content: _streamingAiText.isEmpty
-                              ? '正在深入思考并检索上下文...'
-                              : _streamingAiText,
-                        ),
-                        isStreaming: true,
-                        palette: palette,
-                      );
-                    }
-                    return _AiMessageBubble(
-                      turn: _chatMessages[idx],
-                      isStreaming: false,
-                      palette: palette,
-                    );
-                  },
-                ),
-        ),
-
-        // Input Composer
-        Container(
-          padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
-          decoration: BoxDecoration(
-            color: glassActive
-                ? palette.surface.withValues(alpha: 0.52)
-                : palette.surface,
-            border: Border(top: BorderSide(color: palette.border)),
-          ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Expanded(
-                child: ShadInput(
-                  controller: _aiInputCtrl,
-                  minLines: 1,
-                  maxLines: 4,
-                  textInputAction: TextInputAction.send,
-                  onSubmitted: (_) => _sendAiQuestion(),
-                  placeholder: Text(
-                    '向 GhostReader 提问...',
-                    style: TextStyle(fontSize: 12.5, color: palette.textMuted),
-                  ),
-                  style: TextStyle(fontSize: 13, color: palette.textPrimary),
-                ),
-              ),
-              const SizedBox(width: 8),
-              if (_isStreamingAi)
-                ShadButton.destructive(
-                  width: 38,
-                  height: 38,
-                  padding: EdgeInsets.zero,
-                  onPressed: _stopAiGeneration,
-                  child: const Icon(LucideIcons.square, size: 14),
-                )
-              else
-                ShadButton(
-                  width: 38,
-                  height: 38,
-                  padding: EdgeInsets.zero,
-                  onPressed: _sendAiQuestion,
-                  child: const Icon(LucideIcons.send, size: 15),
-                ),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
 }
 
 class _InfoMetaRow extends StatelessWidget {
@@ -2094,154 +1741,6 @@ class _CardIconAction extends StatelessWidget {
           ),
         ),
       ),
-    );
-  }
-}
-
-class _AiMessageBubble extends StatefulWidget {
-  final _ChatTurn turn;
-  final bool isStreaming;
-  final ReaderPalette palette;
-
-  const _AiMessageBubble({
-    required this.turn,
-    required this.isStreaming,
-    required this.palette,
-  });
-
-  @override
-  State<_AiMessageBubble> createState() => _AiMessageBubbleState();
-}
-
-class _AiMessageBubbleState extends State<_AiMessageBubble> {
-  bool _copied = false;
-
-  void _copyContent() {
-    Clipboard.setData(ClipboardData(text: widget.turn.content));
-    setState(() => _copied = true);
-    Future<void>.delayed(const Duration(milliseconds: 1500), () {
-      if (mounted) setState(() => _copied = false);
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final turn = widget.turn;
-    final palette = widget.palette;
-    final isUser = turn.role == 'user';
-
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final maxBubbleW = isUser
-            ? (constraints.maxWidth * 0.86).clamp(180.0, 460.0)
-            : constraints.maxWidth;
-
-        return Align(
-          alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
-          child: Container(
-            width: isUser ? null : double.infinity,
-            constraints: BoxConstraints(maxWidth: maxBubbleW),
-            padding: EdgeInsets.symmetric(
-              horizontal: isUser ? 12 : 14,
-              vertical: isUser ? 9 : 11,
-            ),
-            decoration: BoxDecoration(
-              color: isUser
-                  ? palette.accent
-                  : (turn.isError
-                      ? palette.danger.withValues(alpha: 0.12)
-                      : palette.surface),
-              borderRadius: BorderRadius.circular(11),
-              border: isUser
-                  ? null
-                  : Border.all(
-                      color: turn.isError ? palette.danger : palette.border,
-                    ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (isUser || turn.isError)
-                  SelectableText(
-                    turn.content,
-                    style: TextStyle(
-                      fontSize: 13,
-                      height: 1.52,
-                      color: isUser ? palette.onAccent : palette.danger,
-                    ),
-                  )
-                else
-                  NativeMarkdownView(
-                    markdown: turn.content,
-                    palette: palette,
-                    baseFontSize: 13.5,
-                    lineHeight: 1.56,
-                  ),
-                if (widget.isStreaming) ...[
-                  const SizedBox(height: 8),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      SizedBox(
-                        width: 11,
-                        height: 11,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 1.8,
-                          color: palette.accent,
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        '流式生成中...',
-                        style:
-                            TextStyle(fontSize: 11, color: palette.textMuted),
-                      ),
-                    ],
-                  ),
-                ] else if (!isUser &&
-                    !turn.isError &&
-                    turn.content.trim().isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(6),
-                      onTap: _copyContent,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              _copied ? LucideIcons.check : LucideIcons.copy,
-                              size: 11.5,
-                              color:
-                                  _copied ? palette.accent : palette.textMuted,
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              _copied ? '已复制' : '复制回答',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: _copied
-                                    ? palette.accent
-                                    : palette.textMuted,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        );
-      },
     );
   }
 }

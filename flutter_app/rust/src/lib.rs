@@ -1,3 +1,8 @@
+pub mod agent_codex;
+pub mod agent_image;
+pub mod agent_quest;
+pub mod agent_rag;
+pub mod agent_store;
 pub mod compression;
 pub mod db;
 pub mod fsrs_zen;
@@ -6,6 +11,7 @@ pub mod models;
 pub mod oss_vault;
 pub mod sync_ai;
 pub mod tts_engine;
+pub mod work_context;
 
 use anyhow::{anyhow, Result};
 use db::{
@@ -96,6 +102,10 @@ pub extern "C" fn rq_init(db_path_ptr: *const c_char) -> *mut c_char {
         *DB_PATH
             .write()
             .map_err(|_| anyhow!("DB path write lock error"))? = Some(pb.clone());
+        let pb_bg = pb.clone();
+        TOKIO_RT.spawn(async move {
+            let _ = agent_codex::ensure_desktop_gateway_state(&pb_bg).await;
+        });
         Ok(json!({
             "db_path": pb.display().to_string(),
             "stats": stats
@@ -257,6 +267,63 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                 .unwrap_or("https://api.openai.com/v1");
             return with_read_conn(db_path, |conn| {
                 Ok(ok_json(sync_ai::read_cached_ai_models(conn, base_url)?))
+            });
+        }
+        "list_work_topics" => {
+            let active_only = payload
+                .get("active_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(agent_store::list_work_topics(conn, active_only)?))
+            });
+        }
+        "list_agent_sessions" => {
+            let doc_id = payload.get("bound_doc_id").and_then(|v| v.as_str());
+            let limit = payload.get("limit").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(agent_store::list_agent_sessions(conn, doc_id, limit)?))
+            });
+        }
+        "list_agent_messages" => {
+            let session_id = payload
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(agent_store::list_agent_messages(conn, session_id)?))
+            });
+        }
+        "get_doc_work_insight" => {
+            let doc_id = payload
+                .get("document_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(agent_store::get_doc_work_insight(conn, doc_id)?))
+            });
+        }
+        "get_article_quests" => {
+            let doc_id = payload
+                .get("document_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(agent_store::get_article_quests_for_doc(conn, doc_id)?))
+            });
+        }
+        "list_generated_assets" => {
+            let doc_id = payload.get("document_id").and_then(|v| v.as_str());
+            let limit = payload.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(agent_store::list_generated_assets(conn, doc_id, limit)?))
+            });
+        }
+        "recommend_work_articles" => {
+            let loc = payload.get("location").and_then(|v| v.as_str());
+            let limit = payload.get("limit").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(work_context::recommend_work_articles(conn, loc, limit)?))
             });
         }
         _ => {}
@@ -662,7 +729,114 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
         "save_settings" => {
             let map: HashMap<String, String> = serde_json::from_value(payload)?;
             save_settings_map(&conn, &map)?;
+            let pb_bg = db_path.to_path_buf();
+            TOKIO_RT.spawn(async move {
+                let _ = agent_codex::ensure_desktop_gateway_state(&pb_bg).await;
+            });
             Ok(ok_json(get_settings(&conn)?))
+        }
+        "upsert_work_topic" => {
+            let now = chrono::Utc::now().to_rfc3339();
+            let id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("topic_{}", chrono::Utc::now().timestamp_micros()));
+            let title = payload
+                .get("title")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("请输入课题标题"))?
+                .trim()
+                .to_string();
+            let description = payload
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let keywords: Vec<String> = payload
+                .get("keywords")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let source_type = payload
+                .get("source_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("manual")
+                .to_string();
+            let priority = payload.get("priority").and_then(|v| v.as_i64()).unwrap_or(4);
+            let status = payload
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("active")
+                .to_string();
+            let topic = models::WorkTopic {
+                id,
+                title,
+                description,
+                keywords,
+                source_type,
+                priority,
+                status,
+                updated_at: now,
+            };
+            agent_store::upsert_work_topic(&conn, &topic)?;
+            Ok(ok_json(agent_store::list_work_topics(&conn, false)?))
+        }
+        "delete_work_topic" => {
+            let id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing topic id"))?;
+            agent_store::delete_work_topic(&conn, id)?;
+            Ok(ok_json(agent_store::list_work_topics(&conn, false)?))
+        }
+        "delete_agent_session" => {
+            let sid = payload
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing session_id"))?;
+            agent_store::delete_agent_session(&conn, sid)?;
+            Ok(ok_json(true))
+        }
+        "toggle_pin_agent_session" => {
+            let sid = payload
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing session_id"))?;
+            let pinned = payload.get("pinned").and_then(|v| v.as_bool()).unwrap_or(true);
+            agent_store::toggle_pin_agent_session(&conn, sid, pinned)?;
+            Ok(ok_json(true))
+        }
+        "record_quest_score" => {
+            let qid = payload
+                .get("quest_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing quest_id"))?;
+            let score = payload.get("score").and_then(|v| v.as_i64()).unwrap_or(0);
+            let rarity = payload.get("rarity").and_then(|v| v.as_str());
+            let badge_url = payload.get("badge_url").and_then(|v| v.as_str());
+            agent_store::record_quest_score(&conn, qid, score, rarity, badge_url)?;
+            Ok(ok_json(true))
+        }
+        "set_document_image_url" => {
+            let id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing document id"))?;
+            let img_url = payload
+                .get("image_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            conn.execute(
+                "UPDATE documents_meta SET image_url = ?2 WHERE id = ?1",
+                params![id, img_url],
+            )?;
+            Ok(ok_json(true))
+        }
+        "enqueue_quest_mistake_fsrs" => {
+            let res = agent_quest::enqueue_quest_mistake_to_fsrs(&mut conn, &payload)?;
+            Ok(ok_json(res))
         }
         "migrate_legacy_db" => {
             let legacy_path = payload
@@ -1376,6 +1550,64 @@ async fn dispatch_async(
                 &conn, official, None, 15,
             )?)?)
         }
+        "probe_codex_environment" => agent_codex::probe_codex_environment(&db_path).await,
+        "test_mac_codex_bridge" => agent_codex::test_mac_codex_bridge(&db_path).await,
+        "setup_readwise_mcp" => {
+            let launch_login = payload
+                .get("launch_oauth_login")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            agent_codex::setup_readwise_mcp_in_codex(&db_path, launch_login).await
+        }
+        "ensure_desktop_gateway" => agent_codex::ensure_desktop_gateway_state(&db_path).await,
+        "stream_agent_rag" => {
+            agent_rag::stream_agent_rag_turn(&db_path, &payload, cancel, |evt| {
+                callback(request_id, 0, to_c_char(evt.to_string()));
+            })
+            .await
+        }
+        "generate_visual_asset" => {
+            let asset = agent_image::generate_visual_asset(&db_path, &payload, cancel).await?;
+            Ok(serde_json::to_value(asset)?)
+        }
+        "refresh_work_profile" => {
+            let force = payload.get("force").and_then(|v| v.as_bool()).unwrap_or(true);
+            let topics = work_context::refresh_work_research_profile(&db_path, force, cancel, |evt| {
+                callback(request_id, 0, to_c_char(evt.to_string()));
+            })
+            .await?;
+            Ok(serde_json::to_value(topics)?)
+        }
+        "analyze_doc_work_insights" => {
+            let doc_id = payload
+                .get("document_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing document_id"))?;
+            let force = payload.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ins = work_context::analyze_document_work_insights(&db_path, doc_id, force, cancel, |evt| {
+                callback(request_id, 0, to_c_char(evt.to_string()));
+            })
+            .await?;
+            Ok(serde_json::to_value(ins)?)
+        }
+        "discover_external_work_articles" => {
+            let topic_id = payload.get("topic_id").and_then(|v| v.as_str());
+            let items = work_context::discover_external_work_articles(&db_path, topic_id, cancel, |evt| {
+                callback(request_id, 0, to_c_char(evt.to_string()));
+            })
+            .await?;
+            Ok(serde_json::to_value(items)?)
+        }
+        "generate_article_quest" => {
+            let quest = agent_quest::generate_article_quest(&db_path, &payload, cancel, |evt| {
+                callback(request_id, 0, to_c_char(evt.to_string()));
+            })
+            .await?;
+            Ok(serde_json::to_value(quest)?)
+        }
+        "evaluate_boss_feynman" => {
+            agent_quest::evaluate_boss_feynman_answer(&db_path, &payload, cancel).await
+        }
         _ => Err(anyhow!("Unknown async method: {method}")),
     }
 }
@@ -1641,6 +1873,97 @@ mod tests {
             "Pending local archive must not be overwritten by stale cloud pull"
         );
         assert!((after_stale.meta.reading_progress - 0.78).abs() < 0.002);
+
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn test_agentic_work_radar_quest_fsrs_and_svg_pipeline() {
+        let tmp_db = std::env::temp_dir().join(format!(
+            "readerq_agentic_suite_{}.db",
+            rand::random::<u64>()
+        ));
+        let mut conn = db::open_db(&tmp_db).unwrap();
+
+        // 1. Seed 2 articles (one matching WorkTopic, one unrelated)
+        db::upsert_documents_batch(
+            &mut conn,
+            &[
+                db::DocumentInput {
+                    id: "doc_mcp_rag".to_string(),
+                    title: Some("构建基于 MCP 协议的可溯源智能体架构".to_string()),
+                    summary: Some("深入探讨 Model Context Protocol 与零向量 RAG 原句核验机制。".to_string()),
+                    html_content: Some(
+                        "<article><p>传统向量检索面临分块丢失语境的痛点。</p><p>通过官方 MCP 服务端检索配合客户端原句偏移核验，可以实现零包体膨胀与精准溯源。</p></article>"
+                            .to_string(),
+                    ),
+                    location: Some("new".to_string()),
+                    tags: vec!["MCP".to_string(), "Agent".to_string()],
+                    ..Default::default()
+                },
+                db::DocumentInput {
+                    id: "doc_cooking".to_string(),
+                    title: Some("意大利手工面制作指南".to_string()),
+                    summary: Some("面粉水合比例与发酵技巧。".to_string()),
+                    location: Some("new".to_string()),
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+
+        // 2. Create active Work/Research Topic
+        let topic = models::WorkTopic {
+            id: "topic_mcp".to_string(),
+            title: "可溯源 MCP 智能体研发".to_string(),
+            description: "攻关 Codex 智能体与 Readwise MCP 零向量检索溯源".to_string(),
+            keywords: vec!["MCP".to_string(), "溯源".to_string(), "Agent".to_string()],
+            source_type: "manual".to_string(),
+            priority: 5,
+            status: "active".to_string(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+        agent_store::upsert_work_topic(&conn, &topic).unwrap();
+
+        // 3. Verify 0ms recommendation & ZenRead `work_focus` rank `doc_mcp_rag` and exclude `doc_cooking`
+        let recs = work_context::recommend_work_articles(&conn, None, 5).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].document.id, "doc_mcp_rag");
+        assert!(recs[0].score >= 50);
+
+        let zen_cards = fsrs_zen::recommend_zen_cards(&conn, "work_focus", None, None).unwrap();
+        assert_eq!(zen_cards.len(), 1);
+        assert_eq!(zen_cards[0].document_id, "doc_mcp_rag");
+
+        // 4. Verify Quest mistake -> FSRS spaced repetition closed loop
+        let enq = agent_quest::enqueue_quest_mistake_to_fsrs(
+            &mut conn,
+            &json!({
+                "document_id": "doc_mcp_rag",
+                "quote": "通过官方 MCP 服务端检索配合客户端原句偏移核验，可以实现零包体膨胀与精准溯源。",
+                "explanation": "MCP 无需本地维护沉重的向量索引。",
+                "question_prompt": "零向量架构的核心优势是什么？",
+                "block_index": 1
+            }),
+        )
+        .unwrap();
+        assert_eq!(enq.get("enqueued").and_then(|v| v.as_bool()), Some(true));
+        let hls = db::get_aligned_highlights_for_document(&conn, "doc_mcp_rag").unwrap();
+        assert_eq!(hls.len(), 1);
+        assert_eq!(hls[0].fsrs_reps, 1);
+        assert!(hls[0].location_start.unwrap_or(0) > 0);
+
+        // 5. Verify Crisp CJK SVG Quote Poster generation & OSS CloudSyncProfile merge
+        let svg = agent_image::build_editorial_quote_card_svg(
+            "构建基于 MCP 协议的可溯源智能体架构",
+            "句句可溯源是知识管理工具的生命线。",
+            "ReaderQ 2.0 架构笔记",
+        );
+        assert!(svg.starts_with("<svg"));
+        assert!(svg.contains("句句可溯源是知识管理工具的生命线"));
+
+        let prof = oss_vault::export_local_cloud_profile(&conn).unwrap();
+        assert!(prof.work_topics.contains_key("topic_mcp"));
 
         let _ = std::fs::remove_file(&tmp_db);
     }

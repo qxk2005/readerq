@@ -4,6 +4,7 @@ import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:readerq_ffi/readerq_ffi.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../models/reader_models.dart';
@@ -93,6 +94,29 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
   final TextEditingController _streamSearchCtrl = TextEditingController();
   final ScrollController _streamScrollCtrl = ScrollController();
   final Set<String> _collapsedGroups = <String>{};
+  bool _onlyWorkMatched = false;
+  List<DocumentMeta> _workMatchedFeedDocs = const [];
+
+  Future<void> _toggleWorkMatchedRss() async {
+    final next = !_onlyWorkMatched;
+    setState(() => _onlyWorkMatched = next);
+    if (next && ReaderQCoreBridge.instance.isInitialized) {
+      try {
+        final raw = await ReaderQCoreBridge.instance.call(
+          'recommend_work_articles',
+          {'location': 'feed', 'limit': 50},
+        ) as List<dynamic>;
+        if (!mounted) return;
+        setState(() {
+          _workMatchedFeedDocs = raw
+              .map((e) => WorkRecommendationModel.fromJson(
+                      e as Map<String, dynamic>)
+                  .document)
+              .toList();
+        });
+      } catch (_) {}
+    }
+  }
 
   @override
   void dispose() {
@@ -370,21 +394,42 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
                     ],
                   ),
                 ),
-                const Spacer(),
-                _QuickMiniChip(
-                  label: '仅未读',
-                  active: rssState.unreadOnly,
-                  palette: palette,
-                  onTap: () => ref
-                      .read(rssWorkspaceProvider.notifier)
-                      .setUnreadOnly(!rssState.unreadOnly),
-                ),
-                const SizedBox(width: 6),
-                _RefreshIconPill(
-                  isBusy: rssState.isScanningCloud,
-                  palette: palette,
-                  onTap: () =>
-                      ref.read(rssWorkspaceProvider.notifier).refreshLatest(),
+                const SizedBox(width: 4),
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _QuickMiniChip(
+                            label: '课题',
+                            active: _onlyWorkMatched,
+                            palette: palette,
+                            onTap: _toggleWorkMatchedRss,
+                          ),
+                          const SizedBox(width: 4),
+                          _QuickMiniChip(
+                            label: '仅未读',
+                            active: rssState.unreadOnly,
+                            palette: palette,
+                            onTap: () => ref
+                                .read(rssWorkspaceProvider.notifier)
+                                .setUnreadOnly(!rssState.unreadOnly),
+                          ),
+                          const SizedBox(width: 4),
+                          _RefreshIconPill(
+                            isBusy: rssState.isScanningCloud,
+                            palette: palette,
+                            onTap: () => ref
+                                .read(rssWorkspaceProvider.notifier)
+                                .refreshLatest(),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -1096,6 +1141,13 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
                         const SizedBox(width: 8),
                       ],
                       _QuickMiniChip(
+                        label: '课题相关',
+                        active: _onlyWorkMatched,
+                        palette: palette,
+                        onTap: _toggleWorkMatchedRss,
+                      ),
+                      const SizedBox(width: 6),
+                      _QuickMiniChip(
                         label: '仅未读',
                         active: rssState.unreadOnly,
                         palette: palette,
@@ -1332,11 +1384,16 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
                           isCompact ? 12 : 14,
                           streamBottomInset,
                         ),
-                        itemCount: rssState.items.length +
-                            (rssState.isLoadingMore ? 1 : 0),
+                        itemCount: (_onlyWorkMatched
+                                ? _workMatchedFeedDocs.length
+                                : rssState.items.length) +
+                            (!_onlyWorkMatched && rssState.isLoadingMore ? 1 : 0),
                         separatorBuilder: (_, __) => const SizedBox(height: 10),
                         itemBuilder: (context, index) {
-                          if (index >= rssState.items.length) {
+                          final effectiveItems = _onlyWorkMatched
+                              ? _workMatchedFeedDocs
+                              : rssState.items;
+                          if (index >= effectiveItems.length) {
                             return Padding(
                               padding: const EdgeInsets.symmetric(vertical: 14),
                               child: Center(
@@ -1351,7 +1408,7 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
                               ),
                             );
                           }
-                          final doc = rssState.items[index];
+                          final doc = effectiveItems[index];
                           return _RssStreamArticleCard(
                             doc: doc,
                             selected: doc.id == selectedDocId,

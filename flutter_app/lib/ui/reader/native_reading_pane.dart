@@ -25,6 +25,10 @@ import '../../services/reader_haptics.dart';
 import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
+import '../agent/unified_agent_hub.dart' show pendingOpenQuestDocIdProvider;
+import '../agent/visual_studio_dialog.dart';
+import '../agent/work_radar_sheet.dart';
+import '../quest/article_quest_dialog.dart';
 import '../common/masterpiece_glass.dart';
 import '../video/video_studio_pane.dart';
 import 'inspector_panels.dart';
@@ -76,6 +80,11 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   int? _flashingBlogBlockIndex;
   Timer? _flashClearTimer;
   int _lastHandledJumpTick = 0;
+
+  // Work & Research Context Lens state
+  DocWorkInsightModel? _workInsight;
+  bool _isAnalyzingWorkInsight = false;
+  String? _workInsightDocId;
 
   // Typography Popover
   final ShadPopoverController _typoPopoverController = ShadPopoverController();
@@ -270,6 +279,18 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     _activeSelectionText = '';
     _flashingBlockIndex = null;
     _flashingBlogBlockIndex = null;
+    if (nextId != _workInsightDocId) {
+      _workInsightDocId = nextId;
+      _workInsight = null;
+      _isAnalyzingWorkInsight = false;
+      if (doc != null && doc.blocks.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            _loadOrAnalyzeWorkInsight(doc, force: false);
+          }
+        });
+      }
+    }
     final cachedLive = nextId != null ? _liveScrollRatioByDocId[nextId] : null;
     final initProg =
         (cachedLive ?? doc?.meta.readingProgress ?? 0.0).clamp(0.0, 1.0);
@@ -303,6 +324,58 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     } else if (_readerScrollController.hasClients) {
       _readerScrollController.jumpTo(0);
     }
+  }
+
+  Future<void> _loadOrAnalyzeWorkInsight(
+    DocumentFull doc, {
+    required bool force,
+  }) async {
+    if (!ReaderQCoreBridge.instance.isInitialized) return;
+    final docId = doc.meta.id;
+    try {
+      if (!force) {
+        final cachedRaw = await ReaderQCoreBridge.instance.call(
+          'get_doc_work_insight',
+          {'document_id': docId},
+        ) as Map<String, dynamic>?;
+        if (!mounted || _currentDocId != docId) return;
+        if (cachedRaw != null) {
+          final parsed = DocWorkInsightModel.fromJson(cachedRaw);
+          if (parsed.relevanceScore >= 20) {
+            setState(() => _workInsight = parsed);
+            return;
+          }
+        }
+        if (!ref.read(settingsProvider).workAutoReadingHints) return;
+      }
+
+      setState(() => _isAnalyzingWorkInsight = true);
+      final task = ReaderQCoreBridge.instance.invokeStream(
+        'analyze_doc_work_insights',
+        {'document_id': docId, 'force': force},
+      );
+      final res = await task.result as Map<String, dynamic>?;
+      if (!mounted || _currentDocId != docId) return;
+      setState(() {
+        _isAnalyzingWorkInsight = false;
+        _workInsight =
+            res != null ? DocWorkInsightModel.fromJson(res) : null;
+      });
+    } catch (_) {
+      if (mounted && _currentDocId == docId) {
+        setState(() => _isAnalyzingWorkInsight = false);
+      }
+    }
+  }
+
+  void _jumpToReaderBlockIndex(DocumentFull doc, int blockIdx) {
+    if (blockIdx < 0 || blockIdx >= doc.blocks.length) return;
+    _handlePendingJumpOffset(doc, doc.blocks[blockIdx].charStart);
+    setState(() => _flashingBlockIndex = blockIdx);
+    _flashClearTimer?.cancel();
+    _flashClearTimer = Timer(const Duration(milliseconds: 2000), () {
+      if (mounted) setState(() => _flashingBlockIndex = null);
+    });
   }
 
   DocumentHighlightAnchorMap _resolveHighlightAnchors(DocumentFull doc) {
@@ -874,6 +947,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       context: context,
       isScrollControlled: true,
       useSafeArea: false,
+      constraints: const BoxConstraints(maxWidth: double.infinity),
       backgroundColor: Colors.transparent,
       barrierColor: Colors.black.withValues(alpha: 0.28),
       builder: (sheetCtx) {
@@ -881,8 +955,10 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
           builder: (sheetCtx, setSheetState) {
             final palette = ref.read(paletteProvider);
             final settings = ref.read(settingsProvider);
+            final duoState = ref.read(duoShellStateProvider);
             final mq = MediaQuery.of(sheetCtx);
             final kbBottom = mq.viewInsets.bottom;
+            final duoSafe = duoState.modalHorizontalSafePadding(mq);
             final bottomSafe = math.max(mq.padding.bottom, 12.0);
             final maxSheetH =
                 (mq.size.height - kbBottom - mq.padding.top - 24.0)
@@ -892,7 +968,11 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                 : (hasEmbeddedImage ? '创建图文摘录与批注' : '创建精读划线与批注');
 
             return Padding(
-              padding: EdgeInsets.only(bottom: kbBottom),
+              padding: EdgeInsets.only(
+                left: duoSafe.left,
+                right: duoSafe.right,
+                bottom: kbBottom,
+              ),
               child: Align(
                 alignment: Alignment.bottomCenter,
                 child: ConstrainedBox(
@@ -1345,6 +1425,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       context: context,
       isScrollControlled: true,
       useSafeArea: false,
+      constraints: const BoxConstraints(maxWidth: double.infinity),
       backgroundColor: Colors.transparent,
       barrierColor: Colors.black.withValues(alpha: 0.28),
       builder: (sheetCtx) {
@@ -1352,8 +1433,10 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
           builder: (sheetCtx, setSheetState) {
             final palette = ref.read(paletteProvider);
             final settings = ref.read(settingsProvider);
+            final duoState = ref.read(duoShellStateProvider);
             final mq = MediaQuery.of(sheetCtx);
             final kbBottom = mq.viewInsets.bottom;
+            final duoSafe = duoState.modalHorizontalSafePadding(mq);
             final bottomSafe = math.max(mq.padding.bottom, 12.0);
             final maxSheetH =
                 (mq.size.height - kbBottom - mq.padding.top - 24.0)
@@ -1363,7 +1446,11 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             final hasMdImage = enrichedMd.contains('![');
 
             return Padding(
-              padding: EdgeInsets.only(bottom: kbBottom),
+              padding: EdgeInsets.only(
+                left: duoSafe.left,
+                right: duoSafe.right,
+                bottom: kbBottom,
+              ),
               child: Align(
                 alignment: Alignment.bottomCenter,
                 child: ConstrainedBox(
@@ -1855,6 +1942,20 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         });
       }
     });
+    ref.listen<String?>(pendingOpenQuestDocIdProvider, (_, nextQuestDocId) {
+      if (mounted &&
+          nextQuestDocId != null &&
+          doc != null &&
+          doc.meta.id == nextQuestDocId) {
+        ref.read(pendingOpenQuestDocIdProvider.notifier).state = null;
+        showArticleQuestDialog(
+          context,
+          documentId: doc.meta.id,
+          documentTitle: doc.meta.title,
+          onJumpToSourceBlock: (bi) => _jumpToReaderBlockIndex(doc, bi),
+        );
+      }
+    });
 
     final pendingJumpReq = ref.watch(pendingJumpHighlightRequestProvider);
     if (doc != null && pendingJumpReq != null) {
@@ -2207,6 +2308,31 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                         },
                       ),
                     ],
+                    const SizedBox(width: 6),
+                    _QuickHeaderCapsuleChip(
+                      icon: LucideIcons.radar,
+                      label: _isAnalyzingWorkInsight ? '感知中' : '课题透镜',
+                      active: _workInsight != null &&
+                          _workInsight!.relevanceScore >= 20,
+                      palette: palette,
+                      pillFill: pillFill,
+                      onTap: () => _loadOrAnalyzeWorkInsight(doc, force: true),
+                    ),
+                    const SizedBox(width: 6),
+                    _QuickHeaderCapsuleChip(
+                      icon: LucideIcons.swords,
+                      label: '闯关',
+                      active: false,
+                      palette: palette,
+                      pillFill: pillFill,
+                      onTap: () => showArticleQuestDialog(
+                        context,
+                        documentId: doc.meta.id,
+                        documentTitle: doc.meta.title,
+                        onJumpToSourceBlock: (bi) =>
+                            _jumpToReaderBlockIndex(doc, bi),
+                      ),
+                    ),
                     const SizedBox(width: 6),
                     _QuickHeaderCapsuleChip(
                       icon: LucideIcons.archive,
@@ -2855,12 +2981,24 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                       widget.hideTopToolbar ? 18 : 24,
                       18,
                     ),
-                    child: _ArticleEditorialHeader(
-                      doc: doc,
-                      isLoadingNetworkBody: activeState.isLoadingBody,
-                      palette: palette,
-                      settings: settings,
-                      inlineHeaderStrip: null,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _ArticleEditorialHeader(
+                          doc: doc,
+                          isLoadingNetworkBody: activeState.isLoadingBody,
+                          palette: palette,
+                          settings: settings,
+                          inlineHeaderStrip: null,
+                        ),
+                        if (_workInsight != null)
+                          TopicResonanceHeaderCard(
+                            insight: _workInsight!,
+                            palette: palette,
+                            onJumpToBlock: (bi) =>
+                                _jumpToReaderBlockIndex(doc, bi),
+                          ),
+                      ],
                     ),
                   ),
                 ),
@@ -2892,6 +3030,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             final isPickerAnchor =
                 _isPickerMode && _pickerStartBlockIdx == blockIdx;
             final isFlashing = _flashingBlockIndex == blockIdx;
+            final workAnn = _workInsight?.blockAnnotations
+                .where((a) => a.blockIndex == blockIdx)
+                .firstOrNull;
 
             return ValueListenableBuilder<TtsPlaybackState>(
               valueListenable: ttsCtrl,
@@ -2907,88 +3048,101 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                         BoxConstraints(maxWidth: settings.contentWidth),
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 24),
-                      child: GestureDetector(
-                        behavior: _isPickerMode
-                            ? HitTestBehavior.opaque
-                            : HitTestBehavior.deferToChild,
-                        onTap: _isPickerMode
-                            ? () => _handlePickerBlockTap(doc, blockIdx)
-                            : null,
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 220),
-                          margin: const EdgeInsets.only(bottom: 14),
-                          padding: (isPickerAnchor ||
-                                  isFlashing ||
-                                  isTtsSpeakingBlock)
-                              ? const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 6,
-                                )
-                              : EdgeInsets.zero,
-                          decoration: BoxDecoration(
-                            color: isPickerAnchor
-                                ? palette.accentSoft
-                                : (isFlashing
-                                    ? palette.highlightBg('yellow')
-                                    : (isTtsSpeakingBlock
-                                        ? palette.accentSoft
-                                            .withValues(alpha: 0.45)
-                                        : Colors.transparent)),
-                            borderRadius: BorderRadius.circular(8),
-                            border: isPickerAnchor
-                                ? Border.all(color: palette.accent, width: 1.5)
-                                : (isTtsSpeakingBlock
-                                    ? Border(
-                                        left: BorderSide(
-                                          color: palette.accent,
-                                          width: 3,
-                                        ),
-                                      )
-                                    : null),
-                          ),
-                          child: IgnorePointer(
-                            ignoring: _isPickerMode,
-                            child: _AstBlockRenderer(
-                              key: ValueKey(
-                                'ast_${doc.meta.id}_${blockIdx}_${anchorMap.signatureForBlock(blockIdx, block, doc.highlights.where((h) => !h.isAiBlogHighlight).toList(), _uploadingImageSrcs)}',
-                              ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (workAnn != null)
+                            BlockMarginWorkCapsule(
+                              annotation: workAnn,
                               block: block,
-                              blockIndex: blockIdx,
-                              anchorMap: anchorMap,
-                              highlights: doc.highlights
-                                  .where((h) => !h.isAiBlogHighlight)
-                                  .toList(),
-                              uploadingImageSrcs: _uploadingImageSrcs,
-                              sourceUrl: doc.meta.sourceUrl ?? doc.meta.url,
                               palette: palette,
-                              settings: settings,
-                              onTapExistingHighlight: (hl) {
-                                _showHighlightQuickSheet(
-                                  doc: doc,
-                                  initialHighlight: hl,
-                                );
-                              },
-                              onZoomImage: (imgBlock, headers) {
-                                _showImageZoomDialog(
-                                  doc: doc,
-                                  imageBlock: imgBlock,
-                                  headers: headers,
+                            ),
+                          GestureDetector(
+                            behavior: _isPickerMode
+                                ? HitTestBehavior.opaque
+                                : HitTestBehavior.deferToChild,
+                            onTap: _isPickerMode
+                                ? () => _handlePickerBlockTap(doc, blockIdx)
+                                : null,
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 220),
+                              margin: const EdgeInsets.only(bottom: 14),
+                              padding: (isPickerAnchor ||
+                                      isFlashing ||
+                                      isTtsSpeakingBlock)
+                                  ? const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 6,
+                                    )
+                                  : EdgeInsets.zero,
+                              decoration: BoxDecoration(
+                                color: isPickerAnchor
+                                    ? palette.accentSoft
+                                    : (isFlashing
+                                        ? palette.highlightBg('yellow')
+                                        : (isTtsSpeakingBlock
+                                            ? palette.accentSoft
+                                                .withValues(alpha: 0.45)
+                                            : Colors.transparent)),
+                                borderRadius: BorderRadius.circular(8),
+                                border: isPickerAnchor
+                                    ? Border.all(
+                                        color: palette.accent, width: 1.5)
+                                    : (isTtsSpeakingBlock
+                                        ? Border(
+                                            left: BorderSide(
+                                              color: palette.accent,
+                                              width: 3,
+                                            ),
+                                          )
+                                        : null),
+                              ),
+                              child: IgnorePointer(
+                                ignoring: _isPickerMode,
+                                child: _AstBlockRenderer(
+                                  key: ValueKey(
+                                    'ast_${doc.meta.id}_${blockIdx}_${anchorMap.signatureForBlock(blockIdx, block, doc.highlights.where((h) => !h.isAiBlogHighlight).toList(), _uploadingImageSrcs)}',
+                                  ),
+                                  block: block,
+                                  blockIndex: blockIdx,
+                                  anchorMap: anchorMap,
+                                  highlights: doc.highlights
+                                      .where((h) => !h.isAiBlogHighlight)
+                                      .toList(),
+                                  uploadingImageSrcs: _uploadingImageSrcs,
+                                  sourceUrl:
+                                      doc.meta.sourceUrl ?? doc.meta.url,
                                   palette: palette,
-                                );
-                              },
-                              onUploadAndHighlightImage: (imgBlock) {
-                                _uploadImageToOssAndHighlight(
-                                  doc: doc,
-                                  imageBlock: imgBlock,
-                                );
-                              },
-                              onSeekVideoTimestamp: doc.meta.isVideo
-                                  ? (secs) =>
-                                      _seekVideoForDoc(doc.meta.id, secs)
-                                  : null,
+                                  settings: settings,
+                                  onTapExistingHighlight: (hl) {
+                                    _showHighlightQuickSheet(
+                                      doc: doc,
+                                      initialHighlight: hl,
+                                    );
+                                  },
+                                  onZoomImage: (imgBlock, headers) {
+                                    _showImageZoomDialog(
+                                      doc: doc,
+                                      imageBlock: imgBlock,
+                                      headers: headers,
+                                      palette: palette,
+                                    );
+                                  },
+                                  onUploadAndHighlightImage: (imgBlock) {
+                                    _uploadImageToOssAndHighlight(
+                                      doc: doc,
+                                      imageBlock: imgBlock,
+                                    );
+                                  },
+                                  onSeekVideoTimestamp: doc.meta.isVideo
+                                      ? (secs) =>
+                                          _seekVideoForDoc(doc.meta.id, secs)
+                                      : null,
+                                ),
+                              ),
                             ),
                           ),
-                        ),
+                        ],
                       ),
                     ),
                   ),
@@ -3051,6 +3205,17 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             selectableRegionState.hideToolbar();
             selectableRegionState.clearSelection();
             _askGhostReaderAboutSelection(context, text);
+          },
+          onGenerateVisual: () {
+            final text = _activeSelectionText;
+            selectableRegionState.hideToolbar();
+            selectableRegionState.clearSelection();
+            showVisualStudioDialog(
+              context,
+              documentId: doc.meta.id,
+              documentTitle: doc.meta.title,
+              selectedQuote: text,
+            );
           },
           onCopy: () {
             final text = _activeSelectionText;
@@ -3548,6 +3713,17 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             selectableRegionState.hideToolbar();
             selectableRegionState.clearSelection();
             _askGhostReaderAboutSelection(context, text);
+          },
+          onGenerateVisual: () {
+            final text = _activeSelectionText;
+            selectableRegionState.hideToolbar();
+            selectableRegionState.clearSelection();
+            showVisualStudioDialog(
+              context,
+              documentId: doc.meta.id,
+              documentTitle: doc.meta.title,
+              selectedQuote: text,
+            );
           },
           onCopy: () {
             final text = _activeSelectionText;
@@ -5506,6 +5682,7 @@ class _ReaderSelectionToolbar extends StatelessWidget {
   final void Function(String colorId) onQuickColor;
   final VoidCallback onAnnotateHighlight;
   final VoidCallback onAskAi;
+  final VoidCallback? onGenerateVisual;
   final VoidCallback onCopy;
 
   const _ReaderSelectionToolbar({
@@ -5516,6 +5693,7 @@ class _ReaderSelectionToolbar extends StatelessWidget {
     required this.onQuickColor,
     required this.onAnnotateHighlight,
     required this.onAskAi,
+    this.onGenerateVisual,
     required this.onCopy,
   });
 
@@ -5578,6 +5756,13 @@ class _ReaderSelectionToolbar extends StatelessWidget {
                 color: palette.accent,
                 onTap: onAskAi,
               ),
+              if (onGenerateVisual != null)
+                _MenuTextAction(
+                  icon: LucideIcons.imagePlus,
+                  label: '图解/海报',
+                  color: const Color(0xFF059669),
+                  onTap: onGenerateVisual!,
+                ),
               _MenuTextAction(
                 icon: LucideIcons.copy,
                 label: '复制',

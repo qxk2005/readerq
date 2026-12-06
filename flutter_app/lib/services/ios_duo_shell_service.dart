@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 /// Live hardware & UIKit `UIVerticalBarEdge` state for iPhone duo (`iPhone19,4`, iOS 27.1+).
@@ -41,6 +42,37 @@ class DuoShellState {
 
   bool get isTrailing => verticalBarEdge == 'trailing';
   bool get isLeading => verticalBarEdge == 'leading';
+
+  /// Enforces an `80pt` horizontal clearance on the active iOS 27 Vertical Bar edge
+  /// for routes with `useSafeArea: false` (e.g. `showModalBottomSheet` / `showDialog(useSafeArea: false)`).
+  EdgeInsets modalHorizontalSafePadding(MediaQueryData mq) {
+    final leftInset = isVerticalBarActive && isLeading
+        ? (mq.viewPadding.left > 80.0 ? mq.viewPadding.left : 80.0)
+        : (isVerticalBarActive && isTrailing
+            ? (mq.viewPadding.left > 8.0 ? mq.viewPadding.left : 8.0)
+            : mq.viewPadding.left);
+    final rightInset = isVerticalBarActive && isTrailing
+        ? (mq.viewPadding.right > 80.0 ? mq.viewPadding.right : 80.0)
+        : (isVerticalBarActive && isLeading
+            ? (mq.viewPadding.right > 8.0 ? mq.viewPadding.right : 8.0)
+            : mq.viewPadding.right);
+    return EdgeInsets.only(left: leftInset, right: rightInset);
+  }
+
+  /// Safe horizontal padding for widgets ALREADY wrapped inside Flutter's `SafeArea` (such as `showShadDialog`).
+  /// Prevents double-subtracting `76 + 80 = 156pt` when keyboard is closed, while still enforcing `80pt`
+  /// when iOS soft keyboard zeroes `MediaQuery.padding` and leaves `viewPadding` unconsumed.
+  EdgeInsets insideSafeAreaHorizontalPadding(MediaQueryData mq) {
+    if (!isVerticalBarActive) return EdgeInsets.zero;
+    double left = 0.0;
+    double right = 0.0;
+    if (isLeading) {
+      left = mq.viewPadding.left > 20.0 ? 80.0 : 4.0;
+    } else if (isTrailing) {
+      right = mq.viewPadding.right > 20.0 ? 80.0 : 4.0;
+    }
+    return EdgeInsets.only(left: left, right: right);
+  }
 
   DuoShellState copyWith({
     bool? isVerticalBarActive,
@@ -203,6 +235,7 @@ class IosDuoShellService {
     required bool isPickerMode,
     required bool isVideoFullscreen,
     required bool isMoreSheetOpen,
+    bool isModalOpen = false,
     required bool canStepBack,
     required bool hapticsEnabled,
     required String themeId,
@@ -227,6 +260,7 @@ class IosDuoShellService {
       'isPickerMode': isPickerMode,
       'isVideoFullscreen': isVideoFullscreen,
       'isMoreSheetOpen': isMoreSheetOpen,
+      'isModalOpen': isModalOpen,
       'canStepBack': canStepBack,
       'hapticsEnabled': hapticsEnabled,
       'themeId': themeId,

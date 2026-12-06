@@ -127,6 +127,13 @@ final coreBootstrapProvider = FutureProvider<Map<String, dynamic>>((ref) async {
       }
     }
   }
+  if (!kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux)) {
+    try {
+      await ReaderQCoreBridge.instance
+          .invokeStream('ensure_desktop_gateway')
+          .result;
+    } catch (_) {}
+  }
   return initInfo;
 });
 

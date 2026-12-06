@@ -1,0 +1,2169 @@
+use crate::agent_store::list_work_topics;
+use crate::db::{
+    get_document_full, get_settings, open_db, query_documents, query_highlights, save_settings_map,
+};
+use crate::models::{AgentToolStep, AppSettings, ArticleBlock, DocumentQuery, OssConfig};
+use crate::oss_vault::{
+    build_ai_http_client, build_http_client, oss_config_from_settings, oss_delete_object,
+    oss_get_bytes, oss_put_bytes,
+};
+use crate::sync_ai::{
+    fetch_and_cache_single_doc_body, resolve_chat_completions_endpoint, stream_openai_completion,
+};
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use anyhow::{anyhow, Context, Result};
+use once_cell::sync::Lazy;
+use rand::RngCore;
+use reqwest::Client;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Returns a dedicated isolated directory where Codex is allowed to emit generated artifacts
+/// (HTML5 sandbox games, SVG diagrams, temporary output files) while keeping the rest of the user's
+/// filesystem strictly read-only.
+pub fn agent_sandbox_dir(db_path: &Path) -> Result<PathBuf> {
+    let base = db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("readerq_agent_sandbox");
+    std::fs::create_dir_all(&base)?;
+    Ok(base)
+}
+
+/// Build an augmented PATH for macOS/Linux GUI app bundles (Finder/Launchpad launches strip `/opt/homebrew/bin`).
+pub fn augmented_desktop_path() -> String {
+    let current = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut extras = vec![
+        "/opt/homebrew/bin".to_string(),
+        "/opt/homebrew/sbin".to_string(),
+        "/usr/local/bin".to_string(),
+        "/usr/bin".to_string(),
+        "/bin".to_string(),
+    ];
+    if !home.is_empty() {
+        extras.push(format!("{home}/.cargo/bin"));
+        extras.push(format!("{home}/.local/bin"));
+        extras.push(format!("{home}/.nvm/current/bin"));
+        extras.push(format!("{home}/.volta/bin"));
+        extras.push(format!("{home}/.bun/bin"));
+    }
+    for seg in current.split(':') {
+        if !seg.is_empty() && !extras.iter().any(|e| e == seg) {
+            extras.push(seg.to_string());
+        }
+    }
+    extras.join(":")
+}
+
+pub fn resolve_codex_binary(settings: &AppSettings) -> Option<PathBuf> {
+    if let Some(ref custom) = settings.codex_cli_path {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_default();
+        let mut candidates = vec![
+            PathBuf::from("/opt/homebrew/bin/codex"),
+            PathBuf::from("/usr/local/bin/codex"),
+        ];
+        if !home.is_empty() {
+            candidates.push(PathBuf::from(format!("{home}/.cargo/bin/codex")));
+            candidates.push(PathBuf::from(format!("{home}/.local/bin/codex")));
+            candidates.push(PathBuf::from(format!("{home}/.npm-global/bin/codex")));
+            #[cfg(target_os = "windows")]
+            {
+                if let Ok(appdata) = std::env::var("APPDATA") {
+                    candidates.push(PathBuf::from(format!("{appdata}\\npm\\codex.cmd")));
+                    candidates.push(PathBuf::from(format!("{appdata}\\npm\\codex.exe")));
+                }
+            }
+        }
+        for c in candidates {
+            if c.exists() {
+                return Some(c);
+            }
+        }
+        // Check PATH segments
+        let sep = if cfg!(target_os = "windows") { ';' } else { ':' };
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in path_var.split(sep) {
+                if dir.is_empty() {
+                    continue;
+                }
+                let bin_name = if cfg!(target_os = "windows") {
+                    "codex.cmd"
+                } else {
+                    "codex"
+                };
+                let p = Path::new(dir).join(bin_name);
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Inspects local Codex CLI availability, version, configured MCP servers, and Readwise MCP status.
+pub async fn probe_codex_environment(db_path: &Path) -> Result<Value> {
+    let settings = {
+        let conn = open_db(db_path)?;
+        get_settings(&conn)?
+    };
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let beacon = fetch_mac_beacon_fast(&settings).await;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (beacon_urls, beacon_token, oss_relay_online, mac_last_seen_secs) =
+            if let Some(ref b) = beacon {
+                let ts = b
+                    .get("updated_at_ms")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let age_ms = (now_ms - ts).max(0);
+                let codex_ok = b
+                    .get("codex_ready")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let urls: Vec<String> = b
+                    .get("lan_urls")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let tok = b
+                    .get("token")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                (urls, tok, codex_ok && age_ms <= 55_000, Some(age_ms / 1000))
+            } else {
+                (Vec::new(), None, false, None)
+            };
+
+        // Persist newly discovered LAN URL & token locally so offline/fast boots have them cached immediately
+        if !beacon_urls.is_empty() || beacon_token.is_some() {
+            let mut updates = HashMap::new();
+            if settings
+                .mobile_gateway_url
+                .as_deref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            {
+                if let Some(u) = beacon_urls.first() {
+                    updates.insert("mobile_gateway_url".to_string(), u.clone());
+                }
+            }
+            if settings
+                .desktop_gateway_token
+                .as_deref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            {
+                if let Some(ref t) = beacon_token {
+                    updates.insert("desktop_gateway_token".to_string(), t.clone());
+                }
+            }
+            if !updates.is_empty() {
+                if let Ok(conn) = open_db(db_path) {
+                    let _ = save_settings_map(&conn, &updates);
+                }
+            }
+        }
+
+        let mut candidates = Vec::new();
+        if let Some(u) = settings
+            .mobile_gateway_url
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            candidates.push(u);
+        }
+        for u in &beacon_urls {
+            if !candidates.contains(u) {
+                candidates.push(u.clone());
+            }
+        }
+
+        let mut gw_reachable = false;
+        let mut active_lan_url: Option<String> = candidates.first().cloned();
+        if !candidates.is_empty() {
+            if let Ok(fast_client) = Client::builder()
+                .connect_timeout(Duration::from_millis(1100))
+                .timeout(Duration::from_millis(1500))
+                .build()
+            {
+                for cand in &candidates {
+                    let probe_url = format!("{}/health", cand.trim_end_matches('/'));
+                    if let Ok(resp) = fast_client.get(&probe_url).send().await {
+                        if resp.status().is_success() {
+                            gw_reachable = true;
+                            active_lan_url = Some(cand.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        return Ok(json!({
+            "is_desktop": false,
+            "codex_available": false,
+            "mobile_gateway_configured": !candidates.is_empty() || oss_config_from_settings(&settings).is_ok(),
+            "mobile_gateway_reachable": gw_reachable,
+            "oss_relay_online": oss_relay_online,
+            "discovered_lan_url": active_lan_url,
+            "mac_last_seen_secs": mac_last_seen_secs,
+            "builtin_ai_ready": settings.openai_api_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false),
+            "readwise_mcp_registered": false,
+            "mcp_servers": [],
+        }));
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let Some(bin) = resolve_codex_binary(&settings) else {
+            return Ok(json!({
+                "is_desktop": true,
+                "codex_available": false,
+                "codex_path": null,
+                "version": null,
+                "readwise_mcp_registered": false,
+                "mcp_servers": [],
+                "builtin_ai_ready": settings.openai_api_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false),
+                "gateway_running": is_desktop_gateway_running(),
+            }));
+        };
+
+        let env_path = augmented_desktop_path();
+        let ver_out = tokio::process::Command::new(&bin)
+            .arg("--version")
+            .env("PATH", &env_path)
+            .output()
+            .await
+            .ok();
+        let version = ver_out
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "codex-cli".to_string());
+
+        let mcp_out = tokio::process::Command::new(&bin)
+            .args(["mcp", "list"])
+            .env("PATH", &env_path)
+            .output()
+            .await
+            .ok();
+        let raw_mcp = mcp_out
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+
+        let mut mcp_servers = Vec::new();
+        let mut readwise_registered = false;
+        for line in raw_mcp.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("Name ") || trimmed.starts_with("---") {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split_whitespace().collect();
+            if let Some(&first) = cols.first() {
+                let lower = trimmed.to_lowercase();
+                if first.eq_ignore_ascii_case("readwise") || lower.contains("mcp2.readwise.io") {
+                    readwise_registered = true;
+                }
+                let status = if lower.contains("enabled") {
+                    "enabled"
+                } else if lower.contains("disabled") {
+                    "disabled"
+                } else {
+                    "configured"
+                };
+                mcp_servers.push(json!({
+                    "name": first,
+                    "status": status,
+                }));
+            }
+        }
+
+        let port = settings.desktop_gateway_port.clamp(1024, 65535);
+        let lan_urls = detect_local_ipv4_urls(port);
+        Ok(json!({
+            "is_desktop": true,
+            "codex_available": true,
+            "codex_path": bin.display().to_string(),
+            "version": version,
+            "readwise_mcp_registered": readwise_registered,
+            "mcp_servers": mcp_servers,
+            "builtin_ai_ready": settings.openai_api_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false),
+            "gateway_running": is_desktop_gateway_running(),
+            "gateway_lan_urls": lan_urls,
+            "oss_relay_configured": oss_config_from_settings(&settings).is_ok(),
+        }))
+    }
+}
+
+/// One-click helper to register `https://mcp2.readwise.io/mcp` in Codex CLI and optionally trigger OAuth browser login.
+pub async fn setup_readwise_mcp_in_codex(db_path: &Path, launch_oauth_login: bool) -> Result<Value> {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = (db_path, launch_oauth_login);
+        return Err(anyhow!("移动端无需安装本机 Codex MCP，已自动使用云端/网关通道"));
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let settings = {
+            let conn = open_db(db_path)?;
+            get_settings(&conn)?
+        };
+        let bin = resolve_codex_binary(&settings)
+            .ok_or_else(|| anyhow!("未检测到本机 codex 命令，请先安装 Codex CLI 或在设置中指定路径"))?;
+        let env_path = augmented_desktop_path();
+
+        // Check if already registered
+        let list_out = tokio::process::Command::new(&bin)
+            .args(["mcp", "list"])
+            .env("PATH", &env_path)
+            .output()
+            .await?;
+        let list_txt = String::from_utf8_lossy(&list_out.stdout);
+        let already = list_txt.to_lowercase().contains("mcp2.readwise.io")
+            || list_txt
+                .lines()
+                .any(|l| l.split_whitespace().next() == Some("readwise"));
+
+        if !already {
+            let add_out = tokio::process::Command::new(&bin)
+                .args([
+                    "mcp",
+                    "add",
+                    "readwise",
+                    "--url",
+                    "https://mcp2.readwise.io/mcp",
+                ])
+                .env("PATH", &env_path)
+                .output()
+                .await
+                .context("执行 codex mcp add 失败")?;
+            if !add_out.status.success() {
+                let err_txt = String::from_utf8_lossy(&add_out.stderr);
+                return Err(anyhow!("注册 Readwise MCP 失败: {err_txt}"));
+            }
+        }
+
+        let mut login_launched = false;
+        if launch_oauth_login {
+            // Spawn `codex mcp login readwise` detached so it opens the system browser OAuth consent page without hanging FFI
+            let _ = tokio::process::Command::new(&bin)
+                .args(["mcp", "login", "readwise"])
+                .env("PATH", &env_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            login_launched = true;
+        }
+
+        let updated_probe = probe_codex_environment(db_path).await?;
+        Ok(json!({
+            "registered": true,
+            "login_launched": login_launched,
+            "probe": updated_probe,
+        }))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentExecutionOutput {
+    pub text: String,
+    pub tool_steps: Vec<AgentToolStep>,
+    pub engine_used: String,
+}
+
+/// Runs a prompt through the local Codex CLI in strict sandboxed non-interactive JSONL streaming mode.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub async fn run_codex_exec_stream<F>(
+    db_path: &Path,
+    settings: &AppSettings,
+    prompt: &str,
+    allow_sandbox_write: bool,
+    output_schema_json: Option<&Value>,
+    cancel: Arc<AtomicBool>,
+    mut on_event: F,
+) -> Result<AgentExecutionOutput>
+where
+    F: FnMut(Value),
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let bin = resolve_codex_binary(settings)
+        .ok_or_else(|| anyhow!("未找到本机 Codex CLI 可执行文件"))?;
+    let sandbox_dir = agent_sandbox_dir(db_path)?;
+    let req_tag = chrono::Utc::now().timestamp_micros();
+    let out_msg_file = sandbox_dir.join(format!("codex_last_{req_tag}.txt"));
+    let schema_file = if let Some(schema) = output_schema_json {
+        let p = sandbox_dir.join(format!("codex_schema_{req_tag}.json"));
+        std::fs::write(&p, serde_json::to_string_pretty(schema)?)?;
+        Some(p)
+    } else {
+        None
+    };
+
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.arg("exec")
+        .arg("--ephemeral")
+        .arg("--skip-git-repo-check")
+        .arg("--ignore-user-config")
+        .arg("--json")
+        .arg("-C")
+        .arg(&sandbox_dir)
+        .arg("-s")
+        .arg(if allow_sandbox_write {
+            "workspace-write"
+        } else {
+            "read-only"
+        })
+        .arg("-o")
+        .arg(&out_msg_file);
+
+    if is_readwise_mcp_in_codex_config() {
+        cmd.arg("-c")
+            .arg("mcp_servers.readwise.url=\"https://mcp2.readwise.io/mcp\"");
+    }
+
+    if let Some(effective_model) = resolve_effective_codex_model(settings) {
+        cmd.arg("-m").arg(effective_model);
+    }
+    if let Some(ref sf) = schema_file {
+        cmd.arg("--output-schema").arg(sf);
+    }
+    // Read prompt from stdin (`-`) so arbitrarily large article contexts never hit OS ARG_MAX limits!
+    cmd.arg("-");
+
+    cmd.env("PATH", augmented_desktop_path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd.spawn().context("启动 Codex 智能体进程失败")?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let prompt_bytes = prompt.as_bytes().to_vec();
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&prompt_bytes).await;
+            let _ = stdin.shutdown().await;
+        });
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("无法读取 Codex 标准输出流"))?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let mut tool_steps: Vec<AgentToolStep> = Vec::new();
+    let mut accumulated_text = String::new();
+    let mut fatal_turn_error: Option<String> = None;
+    let started_at = Instant::now();
+
+    let init_step = AgentToolStep {
+        step_id: "codex_boot".to_string(),
+        tool_name: "codex_cli".to_string(),
+        label: format!(
+            "已唤醒本机 Codex 智能体（{}沙盒）",
+            if allow_sandbox_write {
+                "专属目录可写"
+            } else {
+                "严格只读"
+            }
+        ),
+        status: "running".to_string(),
+        detail: bin.display().to_string(),
+        duration_ms: None,
+    };
+    tool_steps.push(init_step.clone());
+    on_event(json!({ "event": "tool_step", "step": init_step }));
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill().await;
+            let _ = std::fs::remove_file(&out_msg_file);
+            if let Some(sf) = schema_file {
+                let _ = std::fs::remove_file(sf);
+            }
+            return Err(anyhow!("智能体任务已取消"));
+        }
+
+        let next_line = tokio::select! {
+            res = lines.next_line() => res,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(180)) => {
+                continue;
+            }
+        };
+
+        let Some(line) = next_line? else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if let Ok(evt) = serde_json::from_str::<Value>(trimmed) {
+            let evt_type = evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match evt_type {
+                "item.started" | "item.updated" | "item.completed" => {
+                    if let Some(item) = evt.get("item") {
+                        let item_id = item
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("step")
+                            .to_string();
+                        let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        let is_done = evt_type == "item.completed";
+
+                        match item_type {
+                            "mcp_tool_call" => {
+                                let server = item
+                                    .get("server")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("mcp");
+                                let tool = item
+                                    .get("tool")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("call");
+                                let step = AgentToolStep {
+                                    step_id: item_id.clone(),
+                                    tool_name: format!("{server}.{tool}"),
+                                    label: format!("调用 MCP 工具：{server} · {tool}"),
+                                    status: if is_done {
+                                        "done".to_string()
+                                    } else {
+                                        "running".to_string()
+                                    },
+                                    detail: item
+                                        .get("arguments")
+                                        .map(|a| a.to_string().chars().take(160).collect())
+                                        .unwrap_or_default(),
+                                    duration_ms: if is_done {
+                                        Some(started_at.elapsed().as_millis() as i64)
+                                    } else {
+                                        None
+                                    },
+                                };
+                                upsert_step_in_vec(&mut tool_steps, step.clone());
+                                on_event(json!({ "event": "tool_step", "step": step }));
+                            }
+                            "command_execution" => {
+                                let cmd_str = item
+                                    .get("command")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let step = AgentToolStep {
+                                    step_id: item_id.clone(),
+                                    tool_name: "sandbox_cmd".to_string(),
+                                    label: "执行只读环境探查与检索".to_string(),
+                                    status: if is_done {
+                                        "done".to_string()
+                                    } else {
+                                        "running".to_string()
+                                    },
+                                    detail: cmd_str.chars().take(140).collect(),
+                                    duration_ms: if is_done {
+                                        Some(started_at.elapsed().as_millis() as i64)
+                                    } else {
+                                        None
+                                    },
+                                };
+                                upsert_step_in_vec(&mut tool_steps, step.clone());
+                                on_event(json!({ "event": "tool_step", "step": step }));
+                            }
+                            "web_search" => {
+                                let q = item.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                                let step = AgentToolStep {
+                                    step_id: item_id.clone(),
+                                    tool_name: "web_search".to_string(),
+                                    label: format!("联网检索前沿资料：{q}"),
+                                    status: if is_done {
+                                        "done".to_string()
+                                    } else {
+                                        "running".to_string()
+                                    },
+                                    detail: q.to_string(),
+                                    duration_ms: None,
+                                };
+                                upsert_step_in_vec(&mut tool_steps, step.clone());
+                                on_event(json!({ "event": "tool_step", "step": step }));
+                            }
+                            "reasoning" => {
+                                let summary = item
+                                    .get("text")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("正在深度推理分析…");
+                                let step = AgentToolStep {
+                                    step_id: item_id.clone(),
+                                    tool_name: "reasoning".to_string(),
+                                    label: "智能体推理规划".to_string(),
+                                    status: if is_done {
+                                        "done".to_string()
+                                    } else {
+                                        "running".to_string()
+                                    },
+                                    detail: summary.chars().take(180).collect(),
+                                    duration_ms: None,
+                                };
+                                upsert_step_in_vec(&mut tool_steps, step.clone());
+                                on_event(json!({ "event": "tool_step", "step": step }));
+                            }
+                            "agent_message" => {
+                                if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
+                                    if !txt.is_empty() {
+                                        accumulated_text = txt.to_string();
+                                        on_event(json!({
+                                            "event": "chunk",
+                                            "text": accumulated_text,
+                                        }));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "turn.failed" | "error" => {
+                    let err_msg = evt
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| evt.get("message").and_then(|v| v.as_str()))
+                        .unwrap_or("Codex 执行返回错误")
+                        .to_string();
+                    fatal_turn_error = Some(err_msg);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let status = child.wait().await?;
+    let ok_turn = status.success() && fatal_turn_error.is_none();
+    if let Some(boot) = tool_steps.iter_mut().find(|s| s.step_id == "codex_boot") {
+        boot.status = if ok_turn {
+            "done".to_string()
+        } else {
+            "error".to_string()
+        };
+        boot.duration_ms = Some(started_at.elapsed().as_millis() as i64);
+        on_event(json!({ "event": "tool_step", "step": boot.clone() }));
+    }
+
+    if out_msg_file.exists() {
+        if let Ok(last_txt) = std::fs::read_to_string(&out_msg_file) {
+            if !last_txt.trim().is_empty() {
+                accumulated_text = last_txt;
+                on_event(json!({ "event": "chunk", "text": accumulated_text }));
+            }
+        }
+        let _ = std::fs::remove_file(&out_msg_file);
+    }
+    if let Some(sf) = schema_file {
+        let _ = std::fs::remove_file(sf);
+    }
+
+    if accumulated_text.trim().is_empty() {
+        let reason = fatal_turn_error
+            .unwrap_or_else(|| format!("进程退出码 {:?}", status.code()));
+        return Err(anyhow!("Codex 智能体执行未产出有效结果: {reason}"));
+    }
+
+    Ok(AgentExecutionOutput {
+        text: accumulated_text,
+        tool_steps,
+        engine_used: "codex_cli".to_string(),
+    })
+}
+
+fn upsert_step_in_vec(steps: &mut Vec<AgentToolStep>, step: AgentToolStep) {
+    if let Some(existing) = steps.iter_mut().find(|s| s.step_id == step.step_id) {
+        *existing = step;
+    } else {
+        steps.push(step);
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn codex_home_dir() -> Option<PathBuf> {
+    if let Ok(ch) = std::env::var("CODEX_HOME") {
+        let p = PathBuf::from(ch.trim());
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()?;
+    let p = PathBuf::from(home).join(".codex");
+    if p.exists() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn is_readwise_mcp_in_codex_config() -> bool {
+    let Some(dir) = codex_home_dir() else {
+        return false;
+    };
+    let cfg = dir.join("config.toml");
+    let Ok(raw) = std::fs::read_to_string(cfg) else {
+        return false;
+    };
+    let lower = raw.to_lowercase();
+    lower.contains("mcp2.readwise.io") || lower.contains("[mcp_servers.readwise]")
+}
+
+/// Automatically resolves a valid model slug from `~/.codex/models_cache.json` when the user's
+/// `config.toml` references an unavailable slug (e.g. switching between corporate & personal ChatGPT accounts).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn resolve_effective_codex_model(settings: &AppSettings) -> Option<String> {
+    if let Some(ref custom) = settings.codex_model {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() && trimmed != "auto" {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    let dir = codex_home_dir()?;
+    let mut cfg_model: Option<String> = None;
+    if let Ok(raw_cfg) = std::fs::read_to_string(dir.join("config.toml")) {
+        for line in raw_cfg.lines() {
+            let t = line.trim();
+            if t.starts_with('[') {
+                break;
+            }
+            if let Some(rest) = t.strip_prefix("model") {
+                let rest = rest.trim_start();
+                if let Some(val) = rest.strip_prefix('=') {
+                    let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !cleaned.is_empty() {
+                        cfg_model = Some(cleaned.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let cache_path = dir.join("models_cache.json");
+    if let Ok(raw_cache) = std::fs::read_to_string(cache_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw_cache) {
+            if let Some(arr) = val.get("models").and_then(|m| m.as_array()) {
+                let slugs: Vec<String> = arr
+                    .iter()
+                    .filter_map(|m| {
+                        m.get("slug")
+                            .or_else(|| m.get("id"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect();
+
+                if !slugs.is_empty() {
+                    if let Some(ref cm) = cfg_model {
+                        if slugs.iter().any(|s| s == cm) {
+                            return Some(cm.clone());
+                        }
+                    }
+                    // Prefer primary flagship/fast chat-coding slugs over `reserve` or `auto-review`
+                    for preferred in &slugs {
+                        let low = preferred.to_lowercase();
+                        if !low.contains("reserve") && !low.contains("review") {
+                            return Some(preferred.clone());
+                        }
+                    }
+                    return slugs.into_iter().next();
+                }
+            }
+        }
+    }
+
+    cfg_model
+}
+
+// ============================================================================
+// Built-in Cross-Platform Rust Tool-Calling Agent (Mobile & Fallback Engine)
+// ============================================================================
+
+pub async fn run_builtin_tool_agent_stream<F>(
+    db_path: &Path,
+    settings: &AppSettings,
+    system_prompt: &str,
+    user_prompt: &str,
+    history: Vec<Value>,
+    cancel: Arc<AtomicBool>,
+    mut on_event: F,
+) -> Result<AgentExecutionOutput>
+where
+    F: FnMut(Value),
+{
+    let api_key = settings
+        .openai_api_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow!("未检测到可用的 Codex CLI 或 AI API Key，请先在「设置 → AI 与智能体」中完成配置"))?;
+    let base_url = settings
+        .openai_base_url
+        .as_deref()
+        .unwrap_or("https://api.openai.com/v1");
+    let model = settings.openai_model.as_deref().unwrap_or("gpt-4o-mini");
+
+    let ai_client = build_ai_http_client()?;
+    let http_client = build_http_client()?;
+    let mut tool_steps = Vec::new();
+
+    let tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "search_knowledge_base",
+                "description": "在用户的本地 SQLite 全文索引、划线笔记以及 Readwise 云端知识库中检索与关键词相关的文章和原句摘录（无向量，精准词法与云端检索）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "搜索关键词（支持中英文词组）" },
+                        "limit": { "type": "integer", "description": "返回最大条数，默认 8" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_document_blocks",
+                "description": "读取指定文章 ID 的带编号段落块（block_index）与划线详情，若本地未缓存正文会自动从 Readwise 云端实时拉取，用于生成精确的段落级溯源引用。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "document_id": { "type": "string", "description": "目标文档 ID" },
+                        "keyword_focus": { "type": "string", "description": "可选：聚焦匹配的关键词以优先提取相关段落" }
+                    },
+                    "required": ["document_id"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_work_research_topics",
+                "description": "读取用户当前活跃的研究与工作课题看板列表。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
+        }
+    ]);
+
+    let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
+    messages.extend(history);
+    messages.push(json!({ "role": "user", "content": user_prompt }));
+
+    let endpoint = resolve_chat_completions_endpoint(base_url);
+
+    // Up to 3 autonomous tool-calling hops before final streaming synthesis
+    for round in 0..3 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("智能体任务已取消"));
+        }
+        let body = json!({
+            "model": model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": "auto",
+            "temperature": 0.3,
+        });
+
+        let resp = ai_client
+            .post(&endpoint)
+            .bearer_auth(api_key)
+            .json(&body)
+            .send()
+            .await;
+
+        let Ok(r) = resp else {
+            break;
+        };
+        if !r.status().is_success() {
+            // Endpoint might not support OpenAI `tools` (e.g., certain reasoning proxies) -> fall straight through to streaming!
+            break;
+        }
+        let Ok(val) = r.json::<Value>().await else {
+            break;
+        };
+        let Some(choice_msg) = val
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+        else {
+            break;
+        };
+
+        let Some(tool_calls) = choice_msg
+            .get("tool_calls")
+            .and_then(|tc| tc.as_array())
+            .filter(|arr| !arr.is_empty())
+        else {
+            // Model chose to answer directly without further tool calls!
+            if let Some(direct_txt) = choice_msg.get("content").and_then(|c| c.as_str()) {
+                if !direct_txt.trim().is_empty() && round > 0 {
+                    on_event(json!({ "event": "chunk", "text": direct_txt }));
+                    return Ok(AgentExecutionOutput {
+                        text: direct_txt.to_string(),
+                        tool_steps,
+                        engine_used: "rust_builtin".to_string(),
+                    });
+                }
+            }
+            break;
+        };
+
+        messages.push(choice_msg.clone());
+
+        for (idx, tc) in tool_calls.iter().enumerate() {
+            let tc_id = tc
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("call_0")
+                .to_string();
+            let fn_name = tc
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let args_str = tc
+                .get("function")
+                .and_then(|f| f.get("arguments"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("{}");
+            let args_val: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+
+            let step_id = format!("builtin_{round}_{idx}");
+            let step_label = match fn_name {
+                "search_knowledge_base" => format!(
+                    "检索知识库与 Readwise：{}",
+                    args_val.get("query").and_then(|v| v.as_str()).unwrap_or("")
+                ),
+                "read_document_blocks" => "深潜读取文章段落块与划线锚点".to_string(),
+                "get_work_research_topics" => "读取当前研究与工作课题画像".to_string(),
+                _ => format!("执行工具：{fn_name}"),
+            };
+
+            let running_step = AgentToolStep {
+                step_id: step_id.clone(),
+                tool_name: fn_name.to_string(),
+                label: step_label.clone(),
+                status: "running".to_string(),
+                detail: args_str.chars().take(120).collect(),
+                duration_ms: None,
+            };
+            upsert_step_in_vec(&mut tool_steps, running_step.clone());
+            on_event(json!({ "event": "tool_step", "step": running_step }));
+
+            let step_start = Instant::now();
+            let tool_result =
+                execute_builtin_tool(db_path, settings, &http_client, fn_name, &args_val)
+                    .await
+                    .unwrap_or_else(|e| json!({ "error": e.to_string() }));
+
+            let done_step = AgentToolStep {
+                step_id,
+                tool_name: fn_name.to_string(),
+                label: step_label,
+                status: "done".to_string(),
+                detail: args_str.chars().take(120).collect(),
+                duration_ms: Some(step_start.elapsed().as_millis() as i64),
+            };
+            upsert_step_in_vec(&mut tool_steps, done_step.clone());
+            on_event(json!({ "event": "tool_step", "step": done_step }));
+
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": tc_id,
+                "content": tool_result.to_string(),
+            }));
+        }
+    }
+
+    // Stream final synthesized response
+    let final_text = stream_openai_completion(
+        &ai_client,
+        base_url,
+        api_key,
+        model,
+        messages,
+        6144,
+        cancel,
+        |partial| {
+            on_event(json!({ "event": "chunk", "text": partial }));
+        },
+    )
+    .await?;
+
+    Ok(AgentExecutionOutput {
+        text: final_text,
+        tool_steps,
+        engine_used: "rust_builtin".to_string(),
+    })
+}
+
+async fn execute_builtin_tool(
+    db_path: &Path,
+    settings: &AppSettings,
+    http_client: &Client,
+    fn_name: &str,
+    args: &Value,
+) -> Result<Value> {
+    match fn_name {
+        "search_knowledge_base" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(8).clamp(1, 20);
+            let (docs, hls) = {
+                let conn = open_db(db_path)?;
+                let d = query_documents(
+                    &conn,
+                    &DocumentQuery {
+                        search: Some(query.to_string()),
+                        limit: Some(limit),
+                        ..Default::default()
+                    },
+                )?;
+                let h = query_highlights(&conn, Some(query), None, limit, 0)?;
+                (d, h)
+            };
+
+            let doc_items: Vec<Value> = docs
+                .into_iter()
+                .map(|d| {
+                    json!({
+                        "document_id": d.id,
+                        "title": d.title,
+                        "author": d.author,
+                        "summary": d.summary,
+                        "location": d.location,
+                        "has_local_body": d.has_body,
+                        "tags": d.tags,
+                    })
+                })
+                .collect();
+
+            let hl_items: Vec<Value> = hls
+                .into_iter()
+                .map(|h| {
+                    json!({
+                        "highlight_id": h.id,
+                        "document_id": h.document_id,
+                        "document_title": h.document_title,
+                        "quote": h.text,
+                        "note": h.note,
+                    })
+                })
+                .collect();
+
+            Ok(json!({
+                "matched_documents": doc_items,
+                "matched_highlights": hl_items,
+            }))
+        }
+        "read_document_blocks" => {
+            let doc_id = args
+                .get("document_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let focus = args
+                .get("keyword_focus")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            if doc_id.is_empty() {
+                return Err(anyhow!("缺少 document_id"));
+            }
+
+            let needs_remote = {
+                let conn = open_db(db_path)?;
+                get_document_full(&conn, doc_id)?
+                    .map(|f| f.blocks.is_empty())
+                    .unwrap_or(true)
+            };
+            if needs_remote {
+                if let Some(ref token) = settings.readwise_token {
+                    let _ = fetch_and_cache_single_doc_body(db_path, http_client, token, doc_id).await;
+                }
+            }
+
+            let conn = open_db(db_path)?;
+            let Some(full) = get_document_full(&conn, doc_id)? else {
+                return Ok(json!({ "error": "未找到该文档" }));
+            };
+
+            let mut selected_blocks = Vec::new();
+            for (idx, blk) in full.blocks.iter().enumerate() {
+                let txt = extract_block_text(blk);
+                if txt.trim().is_empty() {
+                    continue;
+                }
+                if !focus.is_empty() && selected_blocks.len() >= 12 {
+                    if !txt.to_lowercase().contains(&focus) {
+                        continue;
+                    }
+                }
+                if selected_blocks.len() < 32 {
+                    selected_blocks.push(json!({
+                        "block_index": idx,
+                        "text": txt.chars().take(420).collect::<String>(),
+                    }));
+                }
+            }
+
+            let hls: Vec<Value> = full
+                .highlights
+                .iter()
+                .take(15)
+                .map(|h| {
+                    json!({
+                        "highlight_id": h.id,
+                        "quote": h.text,
+                        "note": h.note,
+                    })
+                })
+                .collect();
+
+            Ok(json!({
+                "document_id": full.meta.id,
+                "title": full.meta.title,
+                "author": full.meta.author,
+                "blocks": selected_blocks,
+                "highlights": hls,
+            }))
+        }
+        "get_work_research_topics" => {
+            let conn = open_db(db_path)?;
+            let topics = list_work_topics(&conn, true)?;
+            Ok(serde_json::to_value(topics)?)
+        }
+        _ => Ok(json!({ "error": "未知工具" })),
+    }
+}
+
+pub fn extract_block_text(blk: &ArticleBlock) -> &str {
+    match blk {
+        ArticleBlock::Heading { text, .. } => text,
+        ArticleBlock::Paragraph { text, .. } => text,
+        ArticleBlock::Blockquote { text, .. } => text,
+        ArticleBlock::ListItem { text, .. } => text,
+        ArticleBlock::CodeBlock { code, .. } => code,
+        ArticleBlock::MathBlock { latex, .. } => latex,
+        ArticleBlock::Image { alt, .. } => alt,
+        ArticleBlock::Table { .. } | ArticleBlock::Divider => "",
+    }
+}
+
+// ============================================================================
+// Unified Dual-Mode Orchestrator + Desktop LAN/Tailscale Gateway + Aliyun OSS Encrypted Relay
+// ============================================================================
+
+fn derive_relay_cipher(oss_cfg: &OssConfig) -> Result<Aes256Gcm> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"readerq_agent_relay_v1:");
+    hasher.update(oss_cfg.access_key_secret.as_bytes());
+    let key_bytes = hasher.finalize();
+    Aes256Gcm::new_from_slice(&key_bytes).map_err(|_| anyhow!("Relay cipher key init failed"))
+}
+
+fn relay_encrypt_json(oss_cfg: &OssConfig, payload: &Value) -> Result<Vec<u8>> {
+    let cipher = derive_relay_cipher(oss_cfg)?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let plain = serde_json::to_vec(payload)?;
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), plain.as_ref())
+        .map_err(|_| anyhow!("Relay AES-256-GCM encryption failed"))?;
+    let mut out = Vec::with_capacity(12 + ct.len());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+fn relay_decrypt_json(oss_cfg: &OssConfig, blob: &[u8]) -> Result<Value> {
+    if blob.len() < 28 {
+        return Err(anyhow!("Relay ciphertext too short"));
+    }
+    let cipher = derive_relay_cipher(oss_cfg)?;
+    let (nonce_bytes, ct) = blob.split_at(12);
+    let plain = cipher
+        .decrypt(Nonce::from_slice(nonce_bytes), ct)
+        .map_err(|_| anyhow!("Relay AES-256-GCM decryption failed"))?;
+    Ok(serde_json::from_slice(&plain)?)
+}
+
+fn relay_key(oss_cfg: &OssConfig, leaf: &str) -> String {
+    format!(
+        "{}/agent_relay/{}",
+        oss_cfg.path_prefix.trim_matches('/'),
+        leaf.trim_start_matches('/')
+    )
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub fn detect_local_ipv4_urls(port: i64) -> Vec<String> {
+    let mut urls = Vec::new();
+    // 1. Check Tailscale virtual IPv4 (`100.64..127.x`) if installed so cross-network Tailscale works seamlessly too
+    for ts_bin in ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"] {
+        if let Ok(out) = std::process::Command::new(ts_bin).args(["ip", "-4"]).output() {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let ip = line.trim();
+                    if !ip.is_empty() && ip.contains('.') {
+                        let u = format!("http://{ip}:{port}");
+                        if !urls.contains(&u) {
+                            urls.push(u);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Zero-packet OS routing table query for primary LAN IPv4 (0.02ms, works across macOS/Windows/Linux)
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("223.5.5.5:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                let ip = addr.ip().to_string();
+                if !ip.starts_with("127.") && ip != "0.0.0.0" {
+                    let u = format!("http://{ip}:{port}");
+                    // Put LAN IP first for sub-5ms home/office Wi-Fi direct routing!
+                    urls.insert(0, u);
+                }
+            }
+        }
+    }
+    urls.dedup();
+    urls
+}
+
+async fn fetch_mac_beacon_fast(settings: &AppSettings) -> Option<Value> {
+    let cfg = oss_config_from_settings(settings).ok()?;
+    let fast_client = Client::builder()
+        .connect_timeout(Duration::from_millis(1600))
+        .timeout(Duration::from_millis(2400))
+        .build()
+        .ok()?;
+    let raw = oss_get_bytes(&fast_client, &cfg, &relay_key(&cfg, "mac_beacon.enc"))
+        .await
+        .ok()??;
+    relay_decrypt_json(&cfg, &raw).ok()
+}
+
+pub async fn test_mac_codex_bridge(db_path: &Path) -> Result<Value> {
+    let settings = {
+        let conn = open_db(db_path)?;
+        get_settings(&conn)?
+    };
+    let beacon = fetch_mac_beacon_fast(&settings).await;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let mut candidates = Vec::new();
+    if let Some(u) = settings
+        .mobile_gateway_url
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        candidates.push(u);
+    }
+    let mut oss_online = false;
+    let mut beacon_age_secs = None;
+    if let Some(ref b) = beacon {
+        let ts = b.get("updated_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+        let age_ms = (now_ms - ts).max(0);
+        beacon_age_secs = Some(age_ms / 1000);
+        oss_online = b.get("codex_ready").and_then(|v| v.as_bool()).unwrap_or(true) && age_ms <= 55_000;
+        if let Some(arr) = b.get("lan_urls").and_then(|v| v.as_array()) {
+            for x in arr {
+                if let Some(s) = x.as_str() {
+                    let st = s.trim().to_string();
+                    if !st.is_empty() && !candidates.contains(&st) {
+                        candidates.push(st);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(fast_client) = Client::builder()
+        .connect_timeout(Duration::from_millis(1200))
+        .timeout(Duration::from_millis(1800))
+        .build()
+    {
+        for cand in &candidates {
+            let t0 = Instant::now();
+            let probe_url = format!("{}/health", cand.trim_end_matches('/'));
+            if let Ok(resp) = fast_client.get(&probe_url).send().await {
+                if resp.status().is_success() {
+                    return Ok(json!({
+                        "ok": true,
+                        "channel": "lan_direct",
+                        "latency_ms": t0.elapsed().as_millis() as i64,
+                        "url": cand,
+                        "oss_relay_online": oss_online,
+                    }));
+                }
+            }
+        }
+    }
+
+    if oss_online {
+        return Ok(json!({
+            "ok": true,
+            "channel": "oss_relay",
+            "beacon_age_secs": beacon_age_secs,
+            "oss_relay_online": true,
+        }));
+    }
+
+    Ok(json!({
+        "ok": false,
+        "channel": "offline_fallback",
+        "beacon_age_secs": beacon_age_secs,
+        "oss_relay_online": false,
+    }))
+}
+
+static GATEWAY_SHUTDOWN: Lazy<Mutex<Option<(i64, Arc<AtomicBool>)>>> =
+    Lazy::new(|| Mutex::new(None));
+
+pub fn is_desktop_gateway_running() -> bool {
+    GATEWAY_SHUTDOWN
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(_, flag)| !flag.load(Ordering::Relaxed)))
+        .unwrap_or(false)
+}
+
+pub async fn ensure_desktop_gateway_state(db_path: &Path) -> Result<Value> {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = db_path;
+        return Ok(json!({ "running": false }));
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let mut settings = {
+            let conn = open_db(db_path)?;
+            get_settings(&conn)?
+        };
+
+        if !settings.desktop_gateway_enabled {
+            if let Ok(mut guard) = GATEWAY_SHUTDOWN.lock() {
+                if let Some((_, stop_flag)) = guard.take() {
+                    stop_flag.store(true, Ordering::Relaxed);
+                }
+            }
+            return Ok(json!({ "running": false }));
+        }
+
+        let port = settings.desktop_gateway_port.clamp(1024, 65535);
+        let lan_urls = detect_local_ipv4_urls(port);
+
+        // Zero-typing auto-provisioning: auto-generate random token & populate primary LAN URL if missing!
+        let mut auto_updates = HashMap::new();
+        let token = match settings
+            .desktop_gateway_token
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(t) => t,
+            None => {
+                let mut rnd = [0u8; 12];
+                rand::thread_rng().fill_bytes(&mut rnd);
+                let gen_tok = format!("rqgw_{}", hex::encode(rnd));
+                auto_updates.insert("desktop_gateway_token".to_string(), gen_tok.clone());
+                settings.desktop_gateway_token = Some(gen_tok.clone());
+                gen_tok
+            }
+        };
+        if let Some(first_lan) = lan_urls.first() {
+            let cur_mobile = settings.mobile_gateway_url.as_deref().unwrap_or("").trim();
+            if cur_mobile.is_empty() {
+                auto_updates.insert("mobile_gateway_url".to_string(), first_lan.clone());
+                settings.mobile_gateway_url = Some(first_lan.clone());
+            }
+        }
+        if !auto_updates.is_empty() {
+            if let Ok(conn) = open_db(db_path) {
+                let _ = save_settings_map(&conn, &auto_updates);
+            }
+        }
+
+        // Always refresh encrypted OSS beacon immediately when settings change!
+        let _ = publish_desktop_oss_beacon(&settings, port, &token).await;
+
+        if let Ok(guard) = GATEWAY_SHUTDOWN.lock() {
+            if let Some((cur_port, ref flag)) = *guard {
+                if cur_port == port && !flag.load(Ordering::Relaxed) {
+                    return Ok(json!({ "running": true, "port": port, "lan_urls": lan_urls }));
+                }
+            }
+        }
+
+        // Stop previous listener & relay worker if port changed
+        if let Ok(mut guard) = GATEWAY_SHUTDOWN.lock() {
+            if let Some((_, old_flag)) = guard.take() {
+                old_flag.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+            .await
+            .with_context(|| format!("无法监听桌面智能体网关端口 {port}"))?;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = GATEWAY_SHUTDOWN.lock() {
+            *guard = Some((port, stop_flag.clone()));
+        }
+
+        // 1. Spawn LAN/Tailscale TCP HTTP Server
+        let db_tcp = db_path.to_path_buf();
+        let stop_tcp = stop_flag.clone();
+        tokio::spawn(async move {
+            loop {
+                if stop_tcp.load(Ordering::Relaxed) {
+                    break;
+                }
+                let accept_res = tokio::select! {
+                    r = listener.accept() => r,
+                    _ = tokio::time::sleep(Duration::from_millis(400)) => continue,
+                };
+                let Ok((mut socket, _)) = accept_res else {
+                    continue;
+                };
+                let db_req = db_tcp.clone();
+                tokio::spawn(async move {
+                    let _ = handle_gateway_http_conn(&mut socket, &db_req).await;
+                });
+            }
+        });
+
+        // 2. Spawn Aliyun OSS Encrypted Beacon & 5G Outdoor Relay Worker
+        let db_relay = db_path.to_path_buf();
+        let stop_relay = stop_flag.clone();
+        tokio::spawn(async move {
+            run_desktop_oss_relay_loop(db_relay, port, stop_relay).await;
+        });
+
+        Ok(json!({ "running": true, "port": port, "lan_urls": lan_urls }))
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn publish_desktop_oss_beacon(settings: &AppSettings, port: i64, token: &str) -> Result<()> {
+    let cfg = oss_config_from_settings(settings)?;
+    let client = build_http_client()?;
+    let lan_urls = detect_local_ipv4_urls(port);
+    let beacon = json!({
+        "updated_at_ms": chrono::Utc::now().timestamp_millis(),
+        "lan_urls": lan_urls,
+        "token": token,
+        "codex_ready": resolve_codex_binary(settings).is_some(),
+    });
+    let enc = relay_encrypt_json(&cfg, &beacon)?;
+    oss_put_bytes(
+        &client,
+        &cfg,
+        &relay_key(&cfg, "mac_beacon.enc"),
+        "application/octet-stream",
+        enc,
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn run_desktop_oss_relay_loop(db_path: PathBuf, port: i64, stop_flag: Arc<AtomicBool>) {
+    let mut last_beacon = Instant::now() - Duration::from_secs(60);
+    let Ok(client) = build_http_client() else {
+        return;
+    };
+
+    loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let settings_opt = open_db(&db_path).and_then(|c| get_settings(&c)).ok();
+        if let Some(settings) = settings_opt {
+            if !settings.desktop_gateway_enabled {
+                break;
+            }
+            if let Ok(cfg) = oss_config_from_settings(&settings) {
+                let tok = settings
+                    .desktop_gateway_token
+                    .clone()
+                    .unwrap_or_default();
+                if last_beacon.elapsed() >= Duration::from_secs(24) {
+                    let _ = publish_desktop_oss_beacon(&settings, port, &tok).await;
+                    last_beacon = Instant::now();
+                }
+
+                // Check encrypted pending_queue.enc for 5G mobile relay tasks
+                if resolve_codex_binary(&settings).is_some() {
+                    let q_key = relay_key(&cfg, "pending_queue.enc");
+                    if let Ok(Some(q_blob)) = oss_get_bytes(&client, &cfg, &q_key).await {
+                        if let Ok(q_val) = relay_decrypt_json(&cfg, &q_blob) {
+                            if let Some(arr) = q_val.as_array() {
+                                let now_ms = chrono::Utc::now().timestamp_millis();
+                                let mut fresh_ids: Vec<Value> = arr
+                                    .iter()
+                                    .filter(|item| {
+                                        let ts = item
+                                            .get("created_at_ms")
+                                            .and_then(|v| v.as_i64())
+                                            .unwrap_or(0);
+                                        now_ms - ts < 90_000
+                                    })
+                                    .cloned()
+                                    .collect();
+
+                                if !fresh_ids.is_empty() {
+                                    let claimed = fresh_ids.remove(0);
+                                    if let Ok(rem_enc) =
+                                        relay_encrypt_json(&cfg, &Value::Array(fresh_ids))
+                                    {
+                                        let _ = oss_put_bytes(
+                                            &client,
+                                            &cfg,
+                                            &q_key,
+                                            "application/octet-stream",
+                                            rem_enc,
+                                        )
+                                        .await;
+                                    }
+                                    if let Some(req_id) =
+                                        claimed.get("req_id").and_then(|v| v.as_str())
+                                    {
+                                        let db_job = db_path.clone();
+                                        let cfg_job = cfg.clone();
+                                        let settings_job = settings.clone();
+                                        let req_id_owned = req_id.to_string();
+                                        tokio::spawn(async move {
+                                            let _ = execute_claimed_oss_relay_job(
+                                                &db_job,
+                                                &settings_job,
+                                                &cfg_job,
+                                                &req_id_owned,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn execute_claimed_oss_relay_job(
+    db_path: &Path,
+    settings: &AppSettings,
+    cfg: &OssConfig,
+    req_id: &str,
+) -> Result<()> {
+    let client = build_http_client()?;
+    let req_key = relay_key(cfg, &format!("req_{req_id}.enc"));
+    let resp_key = relay_key(cfg, &format!("resp_{req_id}.enc"));
+
+    let Some(req_blob) = oss_get_bytes(&client, cfg, &req_key).await? else {
+        return Ok(());
+    };
+    let req_json = relay_decrypt_json(cfg, &req_blob)?;
+    let prompt = req_json
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let allow_write = req_json
+        .get("allow_sandbox_write")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    // Acknowledge pickup immediately so mobile knows Mac is awake and actively executing!
+    let ack = relay_encrypt_json(
+        cfg,
+        &json!({
+            "status": "running",
+            "tool_steps": [{
+                "step_id": "oss_relay_ack",
+                "tool_name": "oss_relay",
+                "label": "☁️ 家中 Mac Codex 已接单，正在深度推理…",
+                "status": "running",
+                "detail": "",
+            }],
+        }),
+    )?;
+    let _ = oss_put_bytes(&client, cfg, &resp_key, "application/octet-stream", ack).await;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let exec_res = run_codex_exec_stream(db_path, settings, &prompt, allow_write, None, cancel, |_| {}).await;
+    let final_payload = match exec_res {
+        Ok(out) => json!({
+            "status": "done",
+            "ok": true,
+            "text": out.text,
+            "tool_steps": out.tool_steps,
+        }),
+        Err(e) => json!({
+            "status": "error",
+            "ok": false,
+            "error": e.to_string(),
+        }),
+    };
+    let final_enc = relay_encrypt_json(cfg, &final_payload)?;
+    let _ = oss_put_bytes(&client, cfg, &resp_key, "application/octet-stream", final_enc).await;
+    let _ = oss_delete_object(&client, cfg, &req_key).await;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn handle_gateway_http_conn(
+    socket: &mut tokio::net::TcpStream,
+    db_path: &Path,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut raw_bytes: Vec<u8> = Vec::with_capacity(16384);
+    let mut chunk = [0u8; 16384];
+    let mut header_end_opt: Option<usize> = None;
+    let mut expected_total_len: Option<usize> = None;
+
+    loop {
+        let n = socket.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        raw_bytes.extend_from_slice(&chunk[..n]);
+
+        if header_end_opt.is_none() {
+            if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end_opt = Some(pos);
+                let head_str = String::from_utf8_lossy(&raw_bytes[..pos]);
+                let mut content_len = 0usize;
+                for line in head_str.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+                expected_total_len = Some(pos + 4 + content_len);
+            }
+        }
+
+        if let Some(total) = expected_total_len {
+            if raw_bytes.len() >= total || raw_bytes.len() > 2 * 1024 * 1024 {
+                break;
+            }
+        } else if raw_bytes.len() > 65536 {
+            break;
+        }
+    }
+
+    if raw_bytes.is_empty() {
+        return Ok(());
+    }
+    let header_end = header_end_opt.unwrap_or(raw_bytes.len());
+    let head = String::from_utf8_lossy(&raw_bytes[..header_end]);
+    let mut lines = head.lines();
+    let req_line = lines.next().unwrap_or("");
+
+    if req_line.starts_with("GET /health") {
+        let resp_body = json!({ "ok": true, "service": "readerq_codex_gateway" }).to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        socket.write_all(resp.as_bytes()).await?;
+        return Ok(());
+    }
+
+    let settings = {
+        let conn = open_db(db_path)?;
+        get_settings(&conn)?
+    };
+    if let Some(ref expected_tok) = settings
+        .desktop_gateway_token
+        .as_ref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let expected_hdr = format!("Bearer {}", expected_tok.trim());
+        let authorized = lines.any(|l| {
+            let lower = l.to_lowercase();
+            lower.starts_with("authorization:")
+                && l.splitn(2, ':')
+                    .nth(1)
+                    .map(|v| v.trim() == expected_hdr)
+                    .unwrap_or(false)
+        });
+        if !authorized {
+            let body = json!({ "ok": false, "error": "Unauthorized gateway token" }).to_string();
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await?;
+            return Ok(());
+        }
+    }
+
+    if req_line.starts_with("POST /v1/agent/run") {
+        let body_start = (header_end + 4).min(raw_bytes.len());
+        let body_json: Value =
+            serde_json::from_slice(&raw_bytes[body_start..]).unwrap_or_else(|_| json!({}));
+        let prompt = body_json
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let allow_write = body_json
+            .get("allow_sandbox_write")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let exec_res =
+            run_codex_exec_stream(db_path, &settings, prompt, allow_write, None, cancel, |_| {})
+                .await;
+        let out_body = match exec_res {
+            Ok(out) => json!({
+                "ok": true,
+                "text": out.text,
+                "tool_steps": out.tool_steps,
+                "engine_used": "desktop_gateway",
+            })
+            .to_string(),
+            Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            out_body.len(),
+            out_body
+        );
+        socket.write_all(resp.as_bytes()).await?;
+    }
+
+    Ok(())
+}
+
+async fn call_lan_gateway_url(
+    gw_url: &str,
+    token: Option<&str>,
+    prompt: &str,
+    allow_sandbox_write: bool,
+) -> Result<AgentExecutionOutput> {
+    // Fast 1.4s TCP connect timeout so 5G cellular never hangs waiting for a home LAN IP!
+    let client = Client::builder()
+        .connect_timeout(Duration::from_millis(1400))
+        .read_timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(300))
+        .build()?;
+    let endpoint = format!("{}/v1/agent/run", gw_url.trim_end_matches('/'));
+    let mut req = client.post(&endpoint).json(&json!({
+        "prompt": prompt,
+        "allow_sandbox_write": allow_sandbox_write,
+    }));
+    if let Some(tok) = token.filter(|s| !s.trim().is_empty()) {
+        req = req.bearer_auth(tok.trim());
+    }
+    let resp = req.send().await.context("局域网直连未响应")?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("桌面端网关响应异常: HTTP {}", resp.status()));
+    }
+    let val: Value = resp.json().await?;
+    if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let err = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("网关执行失败");
+        return Err(anyhow!("{err}"));
+    }
+    let text = val
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let steps: Vec<AgentToolStep> = val
+        .get("tool_steps")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    Ok(AgentExecutionOutput {
+        text,
+        tool_steps: steps,
+        engine_used: "desktop_gateway".to_string(),
+    })
+}
+
+async fn call_oss_encrypted_relay<F>(
+    settings: &AppSettings,
+    prompt: &str,
+    allow_sandbox_write: bool,
+    cancel: Arc<AtomicBool>,
+    mut on_event: F,
+) -> Result<AgentExecutionOutput>
+where
+    F: FnMut(Value),
+{
+    let cfg = oss_config_from_settings(settings)?;
+    let client = build_http_client()?;
+    let mut rnd = [0u8; 6];
+    rand::thread_rng().fill_bytes(&mut rnd);
+    let req_id = format!("{}_{}", chrono::Utc::now().timestamp_millis(), hex::encode(rnd));
+    let req_key = relay_key(&cfg, &format!("req_{req_id}.enc"));
+    let resp_key = relay_key(&cfg, &format!("resp_{req_id}.enc"));
+    let q_key = relay_key(&cfg, "pending_queue.enc");
+
+    let req_enc = relay_encrypt_json(
+        &cfg,
+        &json!({
+            "req_id": req_id,
+            "prompt": prompt,
+            "allow_sandbox_write": allow_sandbox_write,
+            "created_at_ms": chrono::Utc::now().timestamp_millis(),
+        }),
+    )?;
+    oss_put_bytes(&client, &cfg, &req_key, "application/octet-stream", req_enc).await?;
+
+    // Append to encrypted pending_queue.enc
+    let mut queue_arr: Vec<Value> = match oss_get_bytes(&client, &cfg, &q_key).await? {
+        Some(blob) => relay_decrypt_json(&cfg, &blob)
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    queue_arr.retain(|item| {
+        now_ms - item.get("created_at_ms").and_then(|v| v.as_i64()).unwrap_or(0) < 90_000
+    });
+    queue_arr.push(json!({
+        "req_id": req_id,
+        "created_at_ms": now_ms,
+    }));
+    let q_enc = relay_encrypt_json(&cfg, &Value::Array(queue_arr))?;
+    oss_put_bytes(&client, &cfg, &q_key, "application/octet-stream", q_enc).await?;
+
+    on_event(json!({
+        "event": "tool_step",
+        "step": AgentToolStep {
+            step_id: "oss_relay_send".to_string(),
+            tool_name: "oss_relay".to_string(),
+            label: "☁️ 5G 异地加密中继：已派发至家中 Mac Codex…".to_string(),
+            status: "running".to_string(),
+            detail: "".to_string(),
+            duration_ms: None,
+        }
+    }));
+
+    let started = Instant::now();
+    let mut mac_acknowledged = false;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = oss_delete_object(&client, &cfg, &req_key).await;
+            let _ = oss_delete_object(&client, &cfg, &resp_key).await;
+            return Err(anyhow!("智能体任务已取消"));
+        }
+
+        // Fast 7.5s pickup watchdog if Mac just went to sleep after its last heartbeat!
+        if !mac_acknowledged && started.elapsed() > Duration::from_millis(7500) {
+            let _ = oss_delete_object(&client, &cfg, &req_key).await;
+            return Err(anyhow!("家中 Mac 刚进入休眠未响应中继，已切换内置引擎"));
+        }
+        if started.elapsed() > Duration::from_secs(240) {
+            let _ = oss_delete_object(&client, &cfg, &resp_key).await;
+            return Err(anyhow!("异地 Codex 中继执行超时"));
+        }
+
+        tokio::time::sleep(Duration::from_millis(900)).await;
+
+        if let Ok(Some(resp_blob)) = oss_get_bytes(&client, &cfg, &resp_key).await {
+            if let Ok(resp_json) = relay_decrypt_json(&cfg, &resp_blob) {
+                let status = resp_json
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if status == "running" {
+                    mac_acknowledged = true;
+                    on_event(json!({
+                        "event": "tool_step",
+                        "step": AgentToolStep {
+                            step_id: "oss_relay_send".to_string(),
+                            tool_name: "oss_relay".to_string(),
+                            label: "☁️ 家中 Mac Codex 正在深度推理与检索…".to_string(),
+                            status: "running".to_string(),
+                            detail: "".to_string(),
+                            duration_ms: None,
+                        }
+                    }));
+                } else if status == "done" {
+                    let _ = oss_delete_object(&client, &cfg, &resp_key).await;
+                    let text = resp_json
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let steps: Vec<AgentToolStep> = resp_json
+                        .get("tool_steps")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    on_event(json!({
+                        "event": "tool_step",
+                        "step": AgentToolStep {
+                            step_id: "oss_relay_send".to_string(),
+                            tool_name: "oss_relay".to_string(),
+                            label: "☁️ 已由家中 Mac Codex 完成推理并加密回传".to_string(),
+                            status: "done".to_string(),
+                            detail: "".to_string(),
+                            duration_ms: Some(started.elapsed().as_millis() as i64),
+                        }
+                    }));
+                    for s in &steps {
+                        on_event(json!({ "event": "tool_step", "step": s }));
+                    }
+                    on_event(json!({ "event": "chunk", "text": text }));
+                    return Ok(AgentExecutionOutput {
+                        text,
+                        tool_steps: steps,
+                        engine_used: "oss_relay_codex".to_string(),
+                    });
+                } else if status == "error" {
+                    let _ = oss_delete_object(&client, &cfg, &resp_key).await;
+                    let err_msg = resp_json
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Mac Codex 中继执行失败");
+                    return Err(anyhow!("{err_msg}"));
+                }
+            }
+        }
+    }
+}
+
+/// Primary entry point for all ReaderQ Agent tasks:
+/// Automatically dispatches to Desktop Codex CLI -> Mobile LAN Direct -> 5G Aliyun OSS Encrypted Relay -> Built-in Rust Tool Agent!
+pub async fn run_smart_agent<F>(
+    db_path: &Path,
+    settings: &AppSettings,
+    system_prompt: &str,
+    user_prompt: &str,
+    codex_composite_prompt: &str,
+    history: Vec<Value>,
+    allow_sandbox_write: bool,
+    output_schema_json: Option<&Value>,
+    cancel: Arc<AtomicBool>,
+    mut on_event: F,
+) -> Result<AgentExecutionOutput>
+where
+    F: FnMut(Value),
+{
+    let mode = settings.agent_mode.as_str();
+
+    // 1. Desktop: Try local Codex CLI first unless `builtin_only`
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if mode != "builtin_only" {
+        if resolve_codex_binary(settings).is_some() {
+            match run_codex_exec_stream(
+                db_path,
+                settings,
+                codex_composite_prompt,
+                allow_sandbox_write,
+                output_schema_json,
+                cancel.clone(),
+                &mut on_event,
+            )
+            .await
+            {
+                Ok(out) => return Ok(out),
+                Err(e) => {
+                    if mode == "codex_only" || cancel.load(Ordering::Relaxed) {
+                        return Err(e);
+                    }
+                    on_event(json!({
+                        "event": "tool_step",
+                        "step": AgentToolStep {
+                            step_id: "codex_fallback".to_string(),
+                            tool_name: "fallback".to_string(),
+                            label: "本机 Codex 暂不可用，已平滑切换至内置智能体引擎".to_string(),
+                            status: "done".to_string(),
+                            detail: e.to_string(),
+                            duration_ms: None,
+                        }
+                    }));
+                }
+            }
+        } else if mode == "codex_only" {
+            return Err(anyhow!("当前设置为「仅使用本机 Codex」，但未检测到 codex 可执行文件"));
+        }
+    }
+
+    // 2. Mobile (`iOS` / `Android`): Auto-discover Mac LAN Direct (<5ms) OR 5G Aliyun OSS Encrypted Relay!
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    if mode != "builtin_only" {
+        let beacon = fetch_mac_beacon_fast(settings).await;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        let mut lan_candidates: Vec<String> = Vec::new();
+        if let Some(u) = settings
+            .mobile_gateway_url
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            lan_candidates.push(u);
+        }
+        let mut eff_token = settings
+            .desktop_gateway_token
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut mac_oss_online = false;
+
+        if let Some(ref b) = beacon {
+            let ts = b.get("updated_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+            let codex_ok = b.get("codex_ready").and_then(|v| v.as_bool()).unwrap_or(true);
+            mac_oss_online = codex_ok && (now_ms - ts) <= 55_000;
+            if let Some(tok) = b
+                .get("token")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                eff_token = Some(tok);
+            }
+            if let Some(arr) = b.get("lan_urls").and_then(|v| v.as_array()) {
+                for x in arr {
+                    if let Some(s) = x.as_str() {
+                        let st = s.trim().to_string();
+                        if !st.is_empty() && !lan_candidates.contains(&st) {
+                            lan_candidates.push(st);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2a. Try sub-5ms LAN / Tailscale Direct first (1.4s fast connect timeout)
+        let mut last_bridge_err: Option<anyhow::Error> = None;
+        for cand in &lan_candidates {
+            match call_lan_gateway_url(
+                cand,
+                eff_token.as_deref(),
+                codex_composite_prompt,
+                allow_sandbox_write,
+            )
+            .await
+            {
+                Ok(out) => {
+                    on_event(json!({
+                        "event": "tool_step",
+                        "step": AgentToolStep {
+                            step_id: "lan_direct".to_string(),
+                            tool_name: "lan_gateway".to_string(),
+                            label: "⚡ 已通过同网直连由 Mac Codex 完成推理".to_string(),
+                            status: "done".to_string(),
+                            detail: cand.clone(),
+                            duration_ms: None,
+                        }
+                    }));
+                    for s in &out.tool_steps {
+                        on_event(json!({ "event": "tool_step", "step": s }));
+                    }
+                    on_event(json!({ "event": "chunk", "text": out.text }));
+                    return Ok(out);
+                }
+                Err(e) => {
+                    last_bridge_err = Some(e);
+                }
+            }
+        }
+
+        // 2b. If LAN not reachable (e.g. outdoor 5G!) AND Mac OSS beacon is fresh (<55s), use Aliyun OSS Encrypted Relay!
+        if mac_oss_online {
+            match call_oss_encrypted_relay(
+                settings,
+                codex_composite_prompt,
+                allow_sandbox_write,
+                cancel.clone(),
+                &mut on_event,
+            )
+            .await
+            {
+                Ok(out) => return Ok(out),
+                Err(e) => {
+                    last_bridge_err = Some(e);
+                }
+            }
+        }
+
+        if mode == "codex_only" {
+            return Err(last_bridge_err.unwrap_or_else(|| {
+                anyhow!("家中 Mac 当前处于合盖休眠或离线状态，无法调用远程 Codex（建议切换为「双模自适应」以在 Mac 离线时自动启用内置引擎）")
+            }));
+        }
+    }
+
+    // 3. Universal Fallback: Built-in Rust Multi-Step Tool-Calling Agent
+    let _ = output_schema_json;
+    run_builtin_tool_agent_stream(
+        db_path,
+        settings,
+        system_prompt,
+        user_prompt,
+        history,
+        cancel,
+        on_event,
+    )
+    .await
+}

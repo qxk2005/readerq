@@ -3,8 +3,11 @@ import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/reader_models.dart';
+import '../../services/ios_duo_shell_service.dart';
+import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 
 /// Metadata for a curated public-domain world masterpiece or user-imported artwork.
@@ -534,10 +537,13 @@ class MasterpieceExhibitionHeader extends StatelessWidget {
   final double horizontalPad;
   final bool compact;
   final bool hasActiveFilters;
+  final bool hasActiveTopics;
   final Color accentColor;
   final VoidCallback onCycleNextArtwork;
   final VoidCallback onOpenFilterSheet;
   final VoidCallback onEnterAppreciationMode;
+  final VoidCallback? onOpenWorkTopics;
+  final VoidCallback? onOpenAgentHub;
 
   const MasterpieceExhibitionHeader({
     super.key,
@@ -545,10 +551,13 @@ class MasterpieceExhibitionHeader extends StatelessWidget {
     required this.horizontalPad,
     required this.compact,
     required this.hasActiveFilters,
+    this.hasActiveTopics = false,
     required this.accentColor,
     required this.onCycleNextArtwork,
     required this.onOpenFilterSheet,
     required this.onEnterAppreciationMode,
+    this.onOpenWorkTopics,
+    this.onOpenAgentHub,
   });
 
   static const List<String> _weekdayZh = [
@@ -626,16 +635,34 @@ class MasterpieceExhibitionHeader extends StatelessWidget {
                     ],
                   ),
                 ),
-                // Two ultra-discreet 34pt circular frosted micro-buttons (never cover portrait center!)
+                // Discreet 34pt circular frosted micro-buttons (never cover portrait center!)
                 Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    if (onOpenWorkTopics != null) ...[
+                      _CircularMuseumIconButton(
+                        icon: Icons.track_changes_rounded,
+                        tooltip: '研究与工作课题看板',
+                        showActiveDot: hasActiveTopics,
+                        dotColor: accentColor,
+                        onTap: onOpenWorkTopics!,
+                      ),
+                      const SizedBox(width: 7),
+                    ],
+                    if (onOpenAgentHub != null) ...[
+                      _CircularMuseumIconButton(
+                        icon: Icons.auto_awesome_outlined,
+                        tooltip: '全库 RAG 智能体问答',
+                        onTap: onOpenAgentHub!,
+                      ),
+                      const SizedBox(width: 7),
+                    ],
                     _CircularMuseumIconButton(
                       icon: Icons.palette_outlined,
                       tooltip: '切换下一幅世界名画',
                       onTap: onCycleNextArtwork,
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 7),
                     _CircularMuseumIconButton(
                       icon: Icons.tune_rounded,
                       tooltip: '筛选、分类、标签与馆藏统计',
@@ -1023,4 +1050,103 @@ class _HorizontalEdgeFadeMaskState extends State<HorizontalEdgeFadeMask> {
       child: trackedChild,
     );
   }
+}
+
+/// Signature ReaderQ Liquid Glass Bottom Sheet (`毛玻璃底部半屏抽屉`) shared across
+/// `iPhone duo` (with exact single-pass `80pt` vertical bar avoidance), mobile phones, iPad, and desktop.
+Future<T?> showReaderQFrostedBottomSheet<T>({
+  required BuildContext context,
+  required Widget Function(BuildContext sheetContext) builder,
+  double maxWidth = 640,
+  double maxHeightFraction = 0.84,
+  bool showDragHandle = true,
+  bool includeBottomSafePadding = true,
+  Key? surfaceKey,
+}) {
+  return showModalBottomSheet<T>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: false,
+    constraints: const BoxConstraints(maxWidth: double.infinity),
+    backgroundColor: Colors.transparent,
+    barrierColor: Colors.black.withValues(alpha: 0.28),
+    builder: (sheetCtx) {
+      return Consumer(
+        builder: (sheetCtx, ref, _) {
+          final palette = ref.watch(paletteProvider);
+          final settings = ref.watch(settingsProvider);
+          final duoState = ref.watch(duoShellStateProvider);
+          final mq = MediaQuery.of(sheetCtx);
+          final kbBottom = mq.viewInsets.bottom;
+          final duoSafe = duoState.modalHorizontalSafePadding(mq);
+          final bottomSafe =
+              mq.padding.bottom > 12.0 ? mq.padding.bottom : 12.0;
+          final topClearance = mq.viewPadding.top > 12.0
+              ? mq.viewPadding.top + 8.0
+              : 20.0;
+          final maxSheetH = (mq.size.height - kbBottom - topClearance)
+              .clamp(240.0, mq.size.height * maxHeightFraction);
+
+          return Padding(
+            padding: EdgeInsets.only(
+              left: duoSafe.left,
+              right: duoSafe.right,
+              bottom: kbBottom,
+            ),
+            child: Align(
+              alignment: Alignment.bottomCenter,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: maxWidth,
+                  maxHeight: maxSheetH,
+                ),
+                child: MasterpieceGlassScope(
+                  enabled: settings.isWallpaperEnabled,
+                  glassOpacity:
+                      settings.readerGlassOpacity.clamp(0.82, 0.95),
+                  wallpaperMode: settings.wallpaperMode,
+                  child: FrostedGlassSurface(
+                    key: surfaceKey,
+                    palette: palette,
+                    blurSigma: 30,
+                    opacityBoost: 0.09,
+                    borderRadius: const BorderRadius.vertical(
+                      top: Radius.circular(24),
+                    ),
+                    padding: EdgeInsets.only(
+                      bottom: includeBottomSafePadding ? bottomSafe : 0,
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (showDragHandle)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 10, bottom: 4),
+                            child: Center(
+                              child: Container(
+                                width: 38,
+                                height: 4.5,
+                                decoration: BoxDecoration(
+                                  color: palette.textMuted
+                                      .withValues(alpha: 0.36),
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                              ),
+                            ),
+                          ),
+                        Flexible(
+                          child: builder(sheetCtx),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      );
+    },
+  );
 }
