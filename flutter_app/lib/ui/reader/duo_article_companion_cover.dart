@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -497,7 +500,7 @@ class _DuoArticleCompanionPaneState
               borderRadius: BorderRadius.circular(16),
               child: meta.isVideo
                   ? VideoCinemaPlayerCard(doc: doc)
-                  : (coverUrl.isNotEmpty
+                  : (coverUrl.startsWith('http')
                       ? ConstrainedBox(
                           constraints: const BoxConstraints(
                             minHeight: 150,
@@ -512,7 +515,21 @@ class _DuoArticleCompanionPaneState
                                 _buildTypographicJacket(meta, palette),
                           ),
                         )
-                      : _buildTypographicJacket(meta, palette)),
+                      : (!kIsWeb &&
+                              coverUrl.isNotEmpty &&
+                              File(coverUrl).existsSync()
+                          ? ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minHeight: 150,
+                                maxHeight: 215,
+                              ),
+                              child: Image.file(
+                                File(coverUrl),
+                                fit: BoxFit.cover,
+                                width: double.infinity,
+                              ),
+                            )
+                          : _buildTypographicJacket(meta, palette))),
             ),
 
             const SizedBox(height: 14),

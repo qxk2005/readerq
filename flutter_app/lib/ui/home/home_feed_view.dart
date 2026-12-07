@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -852,7 +855,7 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                                         width: heroCardW,
                                         child: _AppleHeroPosterCard(
                                           key: ValueKey(
-                                              'hero_${doc.id}_${doc.highlightsCount}_${doc.hasBlog}'),
+                                              'hero_${doc.id}_${doc.highlightsCount}_${doc.hasBlog}_${doc.imageUrl ?? ""}'),
                                           doc: doc,
                                           colorSpec:
                                               _ApplePosterColorSpec.resolve(
@@ -1142,6 +1145,13 @@ class _AppleHeroPosterCard extends StatelessWidget {
                               spec: colorSpec,
                             ),
                           )
+                        else if (!kIsWeb &&
+                            rawCover.isNotEmpty &&
+                            File(rawCover).existsSync())
+                          Image.file(
+                            File(rawCover),
+                            fit: BoxFit.cover,
+                          )
                         else
                           _ApplePosterArtFallback(
                             doc: doc,
@@ -1338,6 +1348,13 @@ class _AppleGridStoryCard extends StatelessWidget {
                               doc: doc,
                               palette: palette,
                             ),
+                          )
+                        else if (!kIsWeb &&
+                            rawCover.isNotEmpty &&
+                            File(rawCover).existsSync())
+                          Image.file(
+                            File(rawCover),
+                            fit: BoxFit.cover,
                           )
                         else
                           _MinimalGridArtFallback(

@@ -828,11 +828,17 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                 .get("image_url")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            conn.execute(
-                "UPDATE documents_meta SET image_url = ?2 WHERE id = ?1",
-                params![id, img_url],
-            )?;
-            Ok(ok_json(true))
+            let restore = payload
+                .get("restore_default")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (saved, locked) =
+                db::apply_document_custom_cover(&mut conn, id, Some(img_url), restore)?;
+            Ok(ok_json(json!({
+                "ok": true,
+                "image_url": saved,
+                "is_custom_cover": locked,
+            })))
         }
         "enqueue_quest_mistake_fsrs" => {
             let res = agent_quest::enqueue_quest_mistake_to_fsrs(&mut conn, &payload)?;
@@ -1550,7 +1556,13 @@ async fn dispatch_async(
                 &conn, official, None, 15,
             )?)?)
         }
-        "probe_codex_environment" => agent_codex::probe_codex_environment(&db_path).await,
+        "probe_codex_environment" => {
+            let force_auto = payload
+                .get("auto_detect_binary")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            agent_codex::probe_codex_environment_ex(&db_path, force_auto).await
+        }
         "test_mac_codex_bridge" => agent_codex::test_mac_codex_bridge(&db_path).await,
         "setup_readwise_mcp" => {
             let launch_login = payload
@@ -1567,9 +1579,14 @@ async fn dispatch_async(
             .await
         }
         "generate_visual_asset" => {
-            let asset = agent_image::generate_visual_asset(&db_path, &payload, cancel).await?;
+            let asset = agent_image::generate_visual_asset(&db_path, &payload, cancel, |evt| {
+                callback(request_id, 0, to_c_char(evt.to_string()));
+            })
+            .await?;
             Ok(serde_json::to_value(asset)?)
         }
+        "ensure_visual_asset_png" => agent_image::ensure_visual_asset_png(&db_path, &payload).await,
+        "set_document_cover_asset" => agent_image::set_document_cover_asset(&db_path, &payload).await,
         "refresh_work_profile" => {
             let force = payload.get("force").and_then(|v| v.as_bool()).unwrap_or(true);
             let topics = work_context::refresh_work_research_profile(&db_path, force, cancel, |evt| {

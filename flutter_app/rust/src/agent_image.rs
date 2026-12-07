@@ -1,52 +1,299 @@
 use crate::agent_codex::agent_sandbox_dir;
-use crate::agent_store::insert_generated_asset;
-use crate::db::{get_settings, open_db};
-use crate::models::{AppSettings, GeneratedAsset};
-use crate::oss_vault::{build_ai_http_client, build_http_client, oss_config_from_settings, oss_put_bytes};
+use crate::agent_store::{
+    create_or_touch_agent_session, insert_agent_message, insert_generated_asset,
+};
+use crate::db::{get_document_full, get_settings, open_db};
+use crate::models::{AgentMessage, AgentToolStep, AppSettings, GeneratedAsset};
+use crate::oss_vault::{
+    build_ai_http_client, build_http_client, export_local_cloud_profile, heal_oss_url_with_settings,
+    oss_config_from_settings, oss_put_bytes, sync_profile_with_oss,
+};
 use crate::sync_ai::stream_openai_completion;
 use anyhow::{anyhow, Result};
 use base64::Engine;
 use chrono::Utc;
 use reqwest::Client;
+use rusqlite::params;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Instant;
 
-/// Decides whether the requested visual asset is best rendered as a zero-garble crisp CJK Vector SVG
-/// (`"svg"`) or an AI diffusion bitmap (`"bitmap"`).
-pub fn choose_render_format(settings: &AppSettings, asset_type: &str, prompt: &str) -> String {
-    if settings.image_provider == "svg_vector_only" {
-        return "svg".to_string();
-    }
-    if settings.image_provider != "auto" {
-        // Explicit bitmap provider selected, except `quote_card` which always benefits from crisp typography unless overridden
-        if asset_type == "quote_card" {
-            return "svg".to_string();
+/// Ensures a `GeneratedAsset` has a local `.png` file on disk (downloading from `oss_url` if needed)
+/// so local viewing, saving to Downloads, or saving to iOS Photos works seamlessly offline and across devices.
+pub async fn ensure_visual_asset_png(db_path: &Path, payload: &Value) -> Result<Value> {
+    let asset_id = payload
+        .get("asset_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("asset")
+        .trim();
+    let local_path_str = payload
+        .get("local_path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let mut oss_url = payload
+        .get("oss_url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let settings_opt = open_db(db_path).ok().and_then(|c| get_settings(&c).ok());
+    if let (Some(ref u), Some(ref s)) = (&oss_url, &settings_opt) {
+        let healed = heal_oss_url_with_settings(u, s);
+        if healed != *u {
+            oss_url = Some(healed.clone());
+            if let Ok(conn) = open_db(db_path) {
+                let _ = conn.execute(
+                    "UPDATE generated_assets SET oss_url = ?1 WHERE id = ?2",
+                    params![healed, asset_id],
+                );
+            }
         }
-        return "bitmap".to_string();
     }
-    // `auto` mode: dense CJK architecture diagrams & quote cards use crisp vector SVG;
-    // covers, quest art/badges, sketchnotes & artistic illustrations use bitmap (with SVG fallback).
-    let lower = prompt.to_lowercase();
-    if asset_type == "diagram"
-        || asset_type == "quote_card"
-        || lower.contains("架构图")
-        || lower.contains("流程图")
-        || lower.contains("对比表")
-        || lower.contains("思维导图")
+
+    if !local_path_str.is_empty()
+        && !local_path_str.to_lowercase().ends_with(".svg")
+        && Path::new(local_path_str).exists()
     {
-        "svg".to_string()
-    } else {
-        "bitmap".to_string()
+        return Ok(json!({ "png_path": local_path_str, "oss_url": oss_url }));
+    }
+
+    let sandbox_assets = agent_sandbox_dir(db_path)?.join("assets");
+    std::fs::create_dir_all(&sandbox_assets)?;
+    let target_png = sandbox_assets.join(format!("{asset_id}.png"));
+    if target_png.exists() {
+        return Ok(json!({
+            "png_path": target_png.display().to_string(),
+            "oss_url": oss_url,
+        }));
+    }
+
+    if oss_url.is_none() {
+        if let Ok(conn) = open_db(db_path) {
+            if let Ok(db_oss) = conn.query_row(
+                "SELECT oss_url FROM generated_assets WHERE id = ?1",
+                params![asset_id],
+                |r| r.get::<_, Option<String>>(0),
+            ) {
+                oss_url = db_oss
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|u| match &settings_opt {
+                        Some(s) => heal_oss_url_with_settings(&u, s),
+                        None => u,
+                    });
+            }
+        }
+    }
+
+    if let Some(ref url) = oss_url {
+        let client = build_http_client()?;
+        let resp = client.get(url).send().await?;
+        if resp.status().is_success() {
+            let bytes = resp.bytes().await?;
+            if bytes.len() > 512 {
+                std::fs::write(&target_png, &bytes)?;
+                let png_path_str = target_png.display().to_string();
+                if let Ok(conn) = open_db(db_path) {
+                    let _ = conn.execute(
+                        "UPDATE generated_assets SET local_path = ?1 WHERE id = ?2",
+                        params![png_path_str, asset_id],
+                    );
+                }
+                return Ok(json!({
+                    "png_path": png_path_str,
+                    "oss_url": oss_url,
+                }));
+            }
+        }
+    }
+
+    Err(anyhow!("本地与云端均未找到可用的 PNG 图像文件"))
+}
+
+/// Sets (or restores) any generated visual asset as the article's cover across all platforms:
+/// 1. Heals or uploads local PNG to Aliyun OSS if needed so mobile/desktop/Readwise receive an HTTPS URL.
+/// 2. Updates `documents_meta` (`image_url`, `original_image_url`, `custom_cover_locked`) & Readwise V3 outbox.
+/// 3. Pushes `CloudSyncProfile` (`custom_covers`) to Aliyun OSS so all 6 ReaderQ platforms sync immediately.
+pub async fn set_document_cover_asset(db_path: &Path, payload: &Value) -> Result<Value> {
+    let doc_id = payload
+        .get("document_id")
+        .or_else(|| payload.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("缺少文章 document_id"))?;
+    let asset_id = payload
+        .get("asset_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("cover")
+        .trim();
+    let restore_default = payload
+        .get("restore_default")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let settings = {
+        let conn = open_db(db_path)?;
+        get_settings(&conn)?
+    };
+
+    if restore_default {
+        let (restored_url, locked) = {
+            let mut conn = open_db(db_path)?;
+            crate::db::apply_document_custom_cover(&mut conn, doc_id, None, true)?
+        };
+        sync_custom_cover_profile_best_effort(db_path, &settings).await;
+        return Ok(json!({
+            "ok": true,
+            "document_id": doc_id,
+            "image_url": restored_url,
+            "is_custom_cover": locked,
+        }));
+    }
+
+    let mut effective_url = payload
+        .get("oss_url")
+        .or_else(|| payload.get("image_url"))
+        .and_then(|v| v.as_str())
+        .map(|u| heal_oss_url_with_settings(u, &settings))
+        .filter(|u| !u.is_empty() && !u.contains("://null/"));
+
+    let local_path_opt = payload
+        .get("local_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(s).exists())
+        .map(|s| s.to_string());
+
+    // If OSS is configured and `effective_url` is still missing, upload `local_path` to OSS now!
+    if effective_url.is_none() {
+        if let Some(ref lp) = local_path_opt {
+            if let (Ok(cfg), Ok(client), Ok(bytes)) = (
+                oss_config_from_settings(&settings),
+                build_http_client(),
+                std::fs::read(lp),
+            ) {
+                let obj_key = format!(
+                    "{}/agent_assets/{}/{}.png",
+                    cfg.path_prefix.trim_matches('/'),
+                    doc_id,
+                    asset_id
+                );
+                if let Ok(uploaded) = oss_put_bytes(&client, &cfg, &obj_key, "image/png", bytes).await
+                {
+                    if let Ok(conn) = open_db(db_path) {
+                        let _ = conn.execute(
+                            "UPDATE generated_assets SET oss_url = ?1 WHERE id = ?2",
+                            params![uploaded, asset_id],
+                        );
+                    }
+                    effective_url = Some(uploaded);
+                }
+            }
+        }
+    }
+
+    // Fallback to local file path if OSS is not configured so local cover rendering still works offline!
+    let chosen_cover = effective_url
+        .or(local_path_opt)
+        .ok_or_else(|| anyhow!("未找到可设为封面的图像地址或本地文件"))?;
+
+    let (saved_url, locked) = {
+        let mut conn = open_db(db_path)?;
+        crate::db::apply_document_custom_cover(&mut conn, doc_id, Some(&chosen_cover), false)?
+    };
+
+    sync_custom_cover_profile_best_effort(db_path, &settings).await;
+
+    Ok(json!({
+        "ok": true,
+        "document_id": doc_id,
+        "image_url": saved_url,
+        "is_custom_cover": locked,
+    }))
+}
+
+async fn sync_custom_cover_profile_best_effort(db_path: &Path, settings: &AppSettings) {
+    let Ok(cfg) = oss_config_from_settings(settings) else {
+        return;
+    };
+    let Ok(client) = build_http_client() else {
+        return;
+    };
+    let local_prof = {
+        let Ok(conn) = open_db(db_path) else {
+            return;
+        };
+        let Ok(p) = export_local_cloud_profile(&conn) else {
+            return;
+        };
+        p
+    };
+    if let Ok(merged) = sync_profile_with_oss(&client, &cfg, &local_prof).await {
+        if let Ok(mut conn) = open_db(db_path) {
+            let _ = crate::oss_vault::apply_merged_profile_to_db(&mut conn, &merged);
+        }
     }
 }
 
-pub async fn generate_visual_asset(
+pub fn choose_render_format(_settings: &AppSettings, _asset_type: &str, _prompt: &str) -> String {
+    "bitmap".to_string()
+}
+
+fn build_codex_image_2_prompt(
+    asset_type: &str,
+    title: &str,
+    context_text: &str,
+    user_prompt: &str,
+) -> String {
+    let style_guide = match asset_type {
+        "cover" => {
+            "Use case infographic-diagram. Design a polished widescreen 16:9 editorial cover illustration with a bold, high-legibility Simplified Chinese headline and 3 concise key-point pills."
+        }
+        "sketchnote" => {
+            "Use case infographic-diagram. Design a warm hand-drawn sketchnote visual summary (16:9) on cream paper (#FAF7F0), featuring clear Simplified Chinese section titles, illustrated icons, visual metaphors, and directional arrows."
+        }
+        "quest_badge" | "quest_art" => {
+            "Use case stylized-concept. Design an exquisite collectible achievement emblem / editorial illustration with crisp Simplified Chinese title badge."
+        }
+        _ => {
+            "Use case infographic-diagram. Design a publication-grade widescreen 16:9 Simplified Chinese concept architecture & explainer infographic on a warm cream gallery background (#FAF7F0). First distill the source material below into 1 crisp Chinese headline, 1 short subtitle, and 3 to 4 structured visual modules/stages with clean illustrated icons, cards, and causal arrows. Keep every Chinese label short (4-12 characters), 100% accurate, high-contrast, and ultra-legible; NEVER dump raw English paragraphs or crowded walls of text."
+        }
+    };
+
+    let mut trimmed_ctx: String = context_text.chars().take(2800).collect();
+    if trimmed_ctx.trim().is_empty() {
+        trimmed_ctx = title.to_string();
+    }
+
+    format!(
+        "{style_guide}\n\
+         Article / Topic Title: 《{title}》\n\
+         Additional User Focus: {}\n\
+         Source Context to Distill into Visual Infographic (if English, translate distilled concepts into natural, idiomatic Simplified Chinese labels):\n\
+         {trimmed_ctx}",
+        if user_prompt.trim().is_empty() {
+            "提炼核心概念架构、关键机制与结论"
+        } else {
+            user_prompt.trim()
+        }
+    )
+}
+
+/// Generates a visual asset (`diagram`, `sketchnote`, `cover`, `quote_card`, `quest_art`, `quest_badge`, `chat_image`),
+/// prioritizing **Codex CLI built-in `image-2` (`image_gen`)** on Desktop & via Mac Bridge on Mobile,
+/// uploading the resulting PNG to Aliyun OSS, and persisting into `generated_assets` (+ optional `agent_messages`).
+pub async fn generate_visual_asset<F>(
     db_path: &Path,
     payload: &Value,
     cancel: Arc<AtomicBool>,
-) -> Result<GeneratedAsset> {
+    mut on_event: F,
+) -> Result<GeneratedAsset>
+where
+    F: FnMut(Value),
+{
     let doc_id = payload
         .get("document_id")
         .and_then(|v| v.as_str())
@@ -57,146 +304,411 @@ pub async fn generate_visual_asset(
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let session_id = payload
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let doc_title_opt = payload
+        .get("document_title")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let user_bubble_text = payload
+        .get("user_bubble_text")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let asset_type = payload
         .get("asset_type")
         .and_then(|v| v.as_str())
         .unwrap_or("diagram")
         .to_string();
-    let title = payload
+    let mut title = payload
         .get("title")
         .and_then(|v| v.as_str())
-        .unwrap_or("ReaderQ 智能视觉图解")
+        .unwrap_or("ReaderQ 视觉图解")
         .trim()
         .to_string();
-    let context_text = payload
+    let mut context_text = payload
         .get("context_text")
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .trim();
+        .trim()
+        .to_string();
     let user_prompt = payload
         .get("user_prompt")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
 
+    // If `context_text` wasn't supplied by caller (e.g. remote bridge), load from SQLite `document_id`
+    if context_text.is_empty() {
+        if let Some(ref did) = doc_id {
+            if let Ok(conn) = open_db(db_path) {
+                if let Ok(Some(full)) = get_document_full(&conn, did) {
+                    if title.is_empty() || title == "ReaderQ 视觉图解" {
+                        title = full.meta.title.clone();
+                    }
+                    context_text = full.plain_text.chars().take(3600).collect();
+                }
+            }
+        }
+    }
+
+    let started = Instant::now();
+    let mut collected_steps: Vec<AgentToolStep> = Vec::new();
+    fn emit_step<F: FnMut(Value)>(
+        steps: &mut Vec<AgentToolStep>,
+        step: AgentToolStep,
+        on_evt: &mut F,
+    ) {
+        if let Some(existing) = steps.iter_mut().find(|s| s.step_id == step.step_id) {
+            *existing = step.clone();
+        } else {
+            steps.push(step.clone());
+        }
+        on_evt(json!({ "event": "tool_step", "step": step }));
+    }
+
+    emit_step(
+        &mut collected_steps,
+        AgentToolStep {
+            step_id: "vis_analyze".to_string(),
+            tool_name: "analyze".to_string(),
+            label: format!(
+                "📖 正在精读上下文，提炼《{}》视觉构图规格…",
+                title.chars().take(24).collect::<String>()
+            ),
+            status: "running".to_string(),
+            detail: "".to_string(),
+            duration_ms: None,
+        },
+        &mut on_event,
+    );
+
     let settings = {
         let conn = open_db(db_path)?;
         get_settings(&conn)?
     };
 
-    let format_choice = choose_render_format(
-        &settings,
-        &asset_type,
-        &format!("{title} {user_prompt}"),
-    );
     let sandbox_assets = agent_sandbox_dir(db_path)?.join("assets");
     std::fs::create_dir_all(&sandbox_assets)?;
-
     let asset_id = format!("asset_{}", Utc::now().timestamp_micros());
+    let local_png_file = sandbox_assets.join(format!("{asset_id}.png"));
     let now = Utc::now().to_rfc3339();
 
-    if format_choice == "bitmap" {
-        if let Ok((png_bytes, effective_prompt)) =
-            try_generate_bitmap(&db_path, &settings, &asset_type, &title, context_text, user_prompt, cancel.clone()).await
-        {
-            let local_file = sandbox_assets.join(format!("{asset_id}.png"));
-            std::fs::write(&local_file, &png_bytes)?;
+    let structured_img2_prompt =
+        build_codex_image_2_prompt(&asset_type, &title, &context_text, user_prompt);
 
-            let mut oss_url = None;
+    emit_step(
+        &mut collected_steps,
+        AgentToolStep {
+            step_id: "vis_analyze".to_string(),
+            tool_name: "analyze".to_string(),
+            label: "📖 已完成文章核心要点与信息图构图提炼".to_string(),
+            status: "done".to_string(),
+            detail: "".to_string(),
+            duration_ms: Some(started.elapsed().as_millis() as i64),
+        },
+        &mut on_event,
+    );
+
+    let prefer_codex_image2 = settings.image_provider == "auto"
+        || settings.image_provider == "codex_mcp"
+        || settings.image_provider == "svg_vector_only";
+
+    let mut final_png_bytes: Option<Vec<u8>> = None;
+    #[allow(unused_mut)]
+    let mut pre_uploaded_oss_url: Option<String> = None;
+    let mut effective_prompt_used = structured_img2_prompt.clone();
+    let mut primary_codex_err: Option<String> = None;
+
+    // 1A. Desktop: Invoke local Codex CLI built-in `image_gen` (`image-2`) directly!
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if prefer_codex_image2 && crate::agent_codex::resolve_codex_binary(&settings).is_some() {
+        match crate::agent_codex::run_codex_native_image_gen(
+            db_path,
+            &settings,
+            &local_png_file,
+            &structured_img2_prompt,
+            cancel.clone(),
+            |sub_evt| {
+                if let Some(step_val) = sub_evt.get("step") {
+                    if let Ok(st) = serde_json::from_value::<AgentToolStep>(step_val.clone()) {
+                        if let Some(existing) =
+                            collected_steps.iter_mut().find(|s| s.step_id == st.step_id)
+                        {
+                            *existing = st;
+                        } else {
+                            collected_steps.push(st);
+                        }
+                    }
+                }
+                on_event(sub_evt);
+            },
+        )
+        .await
+        {
+            Ok((saved_path, rev_prompt)) => {
+                if let Ok(bytes) = std::fs::read(&saved_path) {
+                    final_png_bytes = Some(bytes);
+                    effective_prompt_used = rev_prompt;
+                }
+            }
+            Err(e) => {
+                primary_codex_err = Some(e.to_string());
+            }
+        }
+    }
+
+    // 1B. Mobile (`iPhone duo` / `iPad` / `Android`): Invoke remote Mac's Codex `image-2` via LAN / Tailscale / OSS 5G Relay!
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    if prefer_codex_image2 {
+        match crate::agent_codex::try_remote_mac_codex_image_gen(
+            &settings,
+            payload,
+            cancel.clone(),
+            &mut |sub_evt| {
+                if let Some(step_val) = sub_evt.get("step") {
+                    if let Ok(st) = serde_json::from_value::<AgentToolStep>(step_val.clone()) {
+                        if let Some(existing) =
+                            collected_steps.iter_mut().find(|s| s.step_id == st.step_id)
+                        {
+                            *existing = st;
+                        } else {
+                            collected_steps.push(st);
+                        }
+                    }
+                }
+                on_event(sub_evt);
+            },
+        )
+        .await
+        {
+            Ok((opt_bytes, opt_oss, used_prompt)) => {
+                if !used_prompt.is_empty() {
+                    effective_prompt_used = used_prompt;
+                }
+                pre_uploaded_oss_url = opt_oss;
+                if let Some(bytes) = opt_bytes {
+                    std::fs::write(&local_png_file, &bytes)?;
+                    final_png_bytes = Some(bytes);
+                } else if let Some(ref u) = pre_uploaded_oss_url {
+                    if let Ok(client) = build_http_client() {
+                        if let Ok(resp) = client.get(u).send().await {
+                            if let Ok(b) = resp.bytes().await {
+                                let vec_b = b.to_vec();
+                                std::fs::write(&local_png_file, &vec_b)?;
+                                final_png_bytes = Some(vec_b);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                primary_codex_err = Some(e.to_string());
+            }
+        }
+    }
+
+    // 2. Fallback / Explicit Image Model API (`OpenAI / Flux`, `Gemini Imagen`, `Doubao Seedream`)
+    if final_png_bytes.is_none() && pre_uploaded_oss_url.is_none() {
+        if settings.image_provider == "codex_mcp" {
+            return Err(anyhow!(
+                "Codex 原生 image-2 生图未成功：{}",
+                primary_codex_err.unwrap_or_else(|| "请检查本机 Codex 登录状态或远程网关连接".to_string())
+            ));
+        }
+
+        let bmp_started = Instant::now();
+        emit_step(
+            &mut collected_steps,
+            AgentToolStep {
+                step_id: "vis_bitmap".to_string(),
+                tool_name: "image_model".to_string(),
+                label: format!("🎨 正在调用生图模型 ({}) 绘制全彩图像…", settings.image_model),
+                status: "running".to_string(),
+                detail: settings.image_model.clone(),
+                duration_ms: None,
+            },
+            &mut on_event,
+        );
+
+        match try_generate_bitmap(
+            db_path,
+            &settings,
+            &asset_type,
+            &title,
+            &context_text,
+            user_prompt,
+            cancel.clone(),
+        )
+        .await
+        {
+            Ok((bytes, eff_p)) => {
+                std::fs::write(&local_png_file, &bytes)?;
+                emit_step(
+                    &mut collected_steps,
+                    AgentToolStep {
+                        step_id: "vis_bitmap".to_string(),
+                        tool_name: "image_model".to_string(),
+                        label: "🎨 已通过生图 API 完成高清图像渲染".to_string(),
+                        status: "done".to_string(),
+                        detail: format!("{:.1} KB", bytes.len() as f64 / 1024.0),
+                        duration_ms: Some(bmp_started.elapsed().as_millis() as i64),
+                    },
+                    &mut on_event,
+                );
+                final_png_bytes = Some(bytes);
+                effective_prompt_used = eff_p;
+            }
+            Err(api_err) => {
+                let reason = if let Some(c_err) = primary_codex_err {
+                    format!(
+                        "Codex image-2 执行失败（{c_err}），且备用生图接口 ({}) 未连通（{api_err}）。请在「设置 → AI 与模型引擎」检查 Codex 状态或配置支持图像的生图模型。",
+                        settings.image_model
+                    )
+                } else {
+                    format!(
+                        "生图模型 ({}) 调用失败：{api_err}。请在「设置 → AI 与模型引擎」切换为智能自适应（Codex image-2）或检查生图接口配置。",
+                        settings.image_model
+                    )
+                };
+                return Err(anyhow!(reason));
+            }
+        }
+    }
+
+    // 3. Upload PNG to Aliyun OSS if not already uploaded by Mac Gateway
+    let mut oss_url = pre_uploaded_oss_url;
+    if oss_url.is_none() {
+        if let Some(ref png_bytes) = final_png_bytes {
             if let Ok(cfg) = oss_config_from_settings(&settings) {
                 if let Ok(client) = build_http_client() {
+                    emit_step(
+                        &mut collected_steps,
+                        AgentToolStep {
+                            step_id: "vis_oss".to_string(),
+                            tool_name: "aliyun_oss".to_string(),
+                            label: "☁️ 正在同步高清 PNG 图像至阿里云 OSS 图床…".to_string(),
+                            status: "running".to_string(),
+                            detail: "".to_string(),
+                            duration_ms: None,
+                        },
+                        &mut on_event,
+                    );
                     let obj_key = format!(
                         "{}/agent_assets/{}/{}.png",
                         cfg.path_prefix.trim_matches('/'),
                         doc_id.as_deref().unwrap_or("global"),
                         asset_id
                     );
-                    if let Ok(u) = oss_put_bytes(&client, &cfg, &obj_key, "image/png", png_bytes).await {
+                    if let Ok(u) =
+                        oss_put_bytes(&client, &cfg, &obj_key, "image/png", png_bytes.clone()).await
+                    {
                         oss_url = Some(u);
                     }
+                    emit_step(
+                        &mut collected_steps,
+                        AgentToolStep {
+                            step_id: "vis_oss".to_string(),
+                            tool_name: "aliyun_oss".to_string(),
+                            label: "☁️ 已同步至阿里云 OSS 图床".to_string(),
+                            status: "done".to_string(),
+                            detail: "".to_string(),
+                            duration_ms: None,
+                        },
+                        &mut on_event,
+                    );
                 }
-            }
-
-            let asset = GeneratedAsset {
-                id: asset_id,
-                document_id: doc_id,
-                highlight_id: hl_id,
-                asset_type,
-                render_format: "bitmap".to_string(),
-                title,
-                prompt: effective_prompt,
-                local_path: Some(local_file.display().to_string()),
-                oss_url,
-                svg_markup: None,
-                created_at: now,
-            };
-            let conn = open_db(db_path)?;
-            insert_generated_asset(&conn, &asset)?;
-            return Ok(asset);
-        }
-    }
-
-    // Crisp Chinese Vector SVG Card / Architecture Diagram Generation (primary for diagrams/quote_cards, resilient fallback for bitmaps)
-    let svg_markup = generate_crisp_cjk_svg(
-        db_path,
-        &settings,
-        &asset_type,
-        &title,
-        context_text,
-        user_prompt,
-        cancel,
-    )
-    .await?;
-    let local_file = sandbox_assets.join(format!("{asset_id}.svg"));
-    std::fs::write(&local_file, svg_markup.as_bytes())?;
-
-    let mut oss_url = None;
-    if let Ok(cfg) = oss_config_from_settings(&settings) {
-        if let Ok(client) = build_http_client() {
-            let obj_key = format!(
-                "{}/agent_assets/{}/{}.svg",
-                cfg.path_prefix.trim_matches('/'),
-                doc_id.as_deref().unwrap_or("global"),
-                asset_id
-            );
-            if let Ok(u) = oss_put_bytes(
-                &client,
-                &cfg,
-                &obj_key,
-                "image/svg+xml; charset=utf-8",
-                svg_markup.as_bytes().to_vec(),
-            )
-            .await
-            {
-                oss_url = Some(u);
             }
         }
     }
 
     let asset = GeneratedAsset {
         id: asset_id,
-        document_id: doc_id,
+        document_id: doc_id.clone(),
         highlight_id: hl_id,
         asset_type,
-        render_format: "svg".to_string(),
+        render_format: "bitmap".to_string(),
         title: title.clone(),
-        prompt: if user_prompt.is_empty() {
-            title
+        prompt: effective_prompt_used,
+        local_path: if local_png_file.exists() {
+            Some(local_png_file.display().to_string())
         } else {
-            user_prompt.to_string()
+            None
         },
-        local_path: Some(local_file.display().to_string()),
         oss_url,
-        svg_markup: Some(svg_markup),
+        svg_markup: None,
         created_at: now,
     };
-    let conn = open_db(db_path)?;
-    insert_generated_asset(&conn, &asset)?;
+
+    persist_asset_and_optional_chat_turn(
+        db_path,
+        &asset,
+        session_id.as_deref(),
+        doc_id.as_deref(),
+        doc_title_opt.as_deref(),
+        user_bubble_text.as_deref(),
+        &collected_steps,
+    )?;
+
     Ok(asset)
 }
 
-async fn try_generate_bitmap(
+fn persist_asset_and_optional_chat_turn(
     db_path: &Path,
+    asset: &GeneratedAsset,
+    session_id: Option<&str>,
+    doc_id: Option<&str>,
+    doc_title: Option<&str>,
+    user_bubble_text: Option<&str>,
+    steps: &[AgentToolStep],
+) -> Result<()> {
+    let conn = open_db(db_path)?;
+    insert_generated_asset(&conn, asset)?;
+    if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+        let sess_title = doc_title
+            .map(|t| format!("图解 · {}", t.chars().take(18).collect::<String>()))
+            .unwrap_or_else(|| "智能体视觉图解".to_string());
+        let _ = create_or_touch_agent_session(&conn, sid, doc_id, doc_title, &sess_title);
+        let now = Utc::now().to_rfc3339();
+        if let Some(utxt) = user_bubble_text.filter(|s| !s.is_empty()) {
+            let u_msg = AgentMessage {
+                id: format!("u_{}", asset.id),
+                session_id: sid.to_string(),
+                role: "user".to_string(),
+                content: utxt.to_string(),
+                citations: Vec::new(),
+                tool_steps: Vec::new(),
+                generated_assets: Vec::new(),
+                engine_used: "".to_string(),
+                created_at: now.clone(),
+            };
+            let _ = insert_agent_message(&conn, &u_msg);
+        }
+        let a_msg = AgentMessage {
+            id: format!("vis_{}", asset.id),
+            session_id: sid.to_string(),
+            role: "assistant".to_string(),
+            content: format!(
+                "已通过 Codex image-2 为你生成《{}》的全彩高清图解（支持放大预览、下载保存到本机/相册、存入划线笔记或复制 OSS 链接）：",
+                doc_title.unwrap_or(&asset.title)
+            ),
+            citations: Vec::new(),
+            tool_steps: steps.to_vec(),
+            generated_assets: vec![asset.clone()],
+            engine_used: "codex_image_2".to_string(),
+            created_at: now,
+        };
+        let _ = insert_agent_message(&conn, &a_msg);
+    }
+    Ok(())
+}
+
+async fn try_generate_bitmap(
+    _db_path: &Path,
     settings: &AppSettings,
     asset_type: &str,
     title: &str,
@@ -204,132 +716,104 @@ async fn try_generate_bitmap(
     user_prompt: &str,
     cancel: Arc<AtomicBool>,
 ) -> Result<(Vec<u8>, String)> {
-    let style_guide = match asset_type {
-        "cover" => "Editorial magazine cover illustration, refined minimalist aesthetic, warm gallery lighting, no garbled text",
-        "quest_art" => "Atmospheric fantasy-tech knowledge dungeon scene illustration, luminous emerald and gold accents, crisp digital painting",
-        "quest_badge" => "Collectible 3D enamel achievement emblem, radiant gold and emerald filigree on dark velvet background, centered icon",
-        "sketchnote" => "Clean visual sketchnote illustration, warm parchment background, structured visual metaphors and icons, minimalist ink and watercolor",
-        _ => "Modern editorial concept illustration, clean composition, high aesthetic quality",
-    };
-
-    let snippet: String = context_text.chars().take(360).collect();
-    let visual_prompt = if !user_prompt.is_empty() {
-        format!("{style_guide}. Subject: {user_prompt}. Context: {title}. {snippet}")
-    } else {
-        format!("{style_guide}. Theme inspired by: {title}. {snippet}")
-    };
-
-    // 1. Desktop Codex MCP route if explicitly chosen
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    if settings.image_provider == "codex_mcp" {
-        let out_path = agent_sandbox_dir(db_path)?.join(format!(
-            "codex_img_{}.png",
-            Utc::now().timestamp_millis()
-        ));
-        let codex_p = format!(
-            "请调用你已挂载的图像生成 MCP 或绘图工具生成一张 PNG 图片，保存到精确路径 `{}`。\n画面描述：{}",
-            out_path.display(),
-            visual_prompt
-        );
-        let _ = crate::agent_codex::run_codex_exec_stream(
-            db_path,
-            settings,
-            &codex_p,
-            true,
-            None,
-            cancel,
-            |_| {},
-        )
-        .await?;
-        if out_path.exists() {
-            let bytes = std::fs::read(&out_path)?;
-            let _ = std::fs::remove_file(&out_path);
-            if !bytes.is_empty() {
-                return Ok((bytes, visual_prompt));
-            }
-        }
-        return Err(anyhow!("Codex 生图工具未产出目标 PNG 文件"));
-    }
-    let _ = (db_path, cancel);
-
     let api_key = if settings.image_reuse_ai_config {
-        settings.openai_api_key.as_deref()
+        settings.openai_api_key.as_deref().unwrap_or("").trim()
     } else {
-        settings
-            .image_api_key
-            .as_deref()
-            .or(settings.openai_api_key.as_deref())
+        settings.image_api_key.as_deref().unwrap_or("").trim()
+    };
+    if api_key.is_empty() {
+        return Err(anyhow!("未配置生图 API Key"));
     }
-    .filter(|k| !k.trim().is_empty())
-    .ok_or_else(|| anyhow!("未配置图像生成 API Key"))?;
 
     let base_url = if settings.image_reuse_ai_config {
         settings
             .openai_base_url
             .as_deref()
             .unwrap_or("https://api.openai.com/v1")
+            .trim()
     } else {
         settings
             .image_base_url
             .as_deref()
-            .filter(|u| !u.trim().is_empty())
+            .filter(|s| !s.trim().is_empty())
             .or(settings.openai_base_url.as_deref())
             .unwrap_or("https://api.openai.com/v1")
+            .trim()
     };
 
-    let model = if settings.image_model.trim().is_empty() {
-        "gpt-image-1"
+    let ai_client = build_ai_http_client()?;
+
+    let style_hint = match asset_type {
+        "sketchnote" => "Clean editorial sketchnote visual infographic, cream paper background, structured icons, clear Chinese labels.",
+        "cover" => "Minimalist museum-grade book/article cover illustration, warm lighting, editorial composition, high aesthetic taste.",
+        "quest_badge" => "Collectible RPG achievement emblem medallion, warm gold and emerald enamel, clean vector-like illustration.",
+        _ => "Publication-grade widescreen 16:9 Chinese concept explainer infographic, warm cream background, structured modules and icons.",
+    };
+
+    let mut effective_prompt = if !user_prompt.is_empty() {
+        format!("{style_hint} Topic: {title}. User request: {user_prompt}")
+    } else {
+        format!(
+            "{style_hint} Title: {title}. Context: {}",
+            context_text.chars().take(600).collect::<String>()
+        )
+    };
+
+    if let Some(ref chat_key) = settings.openai_api_key.as_ref().filter(|k| !k.trim().is_empty()) {
+        let chat_base = settings
+            .openai_base_url
+            .as_deref()
+            .unwrap_or("https://api.openai.com/v1");
+        let chat_model = settings.openai_model.as_deref().unwrap_or("gpt-4o-mini");
+        if let Ok(refined) = stream_openai_completion(
+            &ai_client,
+            chat_base,
+            chat_key,
+            chat_model,
+            vec![
+                json!({
+                    "role": "system",
+                    "content": "Write a concise image generation prompt (under 140 words) for a clean visual explainer infographic or editorial illustration based on the user's article. Output ONLY the prompt."
+                }),
+                json!({
+                    "role": "user",
+                    "content": format!("Asset type: {asset_type}\nTitle: {title}\nUser hint: {user_prompt}\nContext: {}", context_text.chars().take(1200).collect::<String>())
+                }),
+            ],
+            600,
+            cancel,
+            |_| {},
+        )
+        .await
+        {
+            if !refined.trim().is_empty() {
+                effective_prompt = refined.trim().to_string();
+            }
+        }
+    }
+
+    if settings.image_provider == "gemini_imagen" || base_url.contains("generativelanguage.googleapis.com") {
+        let png = call_gemini_imagen_api(&ai_client, base_url, api_key, &settings.image_model, &effective_prompt).await?;
+        return Ok((png, effective_prompt));
+    }
+
+    let endpoint = format!("{}/images/generations", base_url.trim_end_matches('/'));
+    let model_name = if settings.image_model.trim().is_empty() {
+        if settings.image_provider == "doubao_seedream" {
+            "doubao-seedream-3-0-t2i-250415"
+        } else {
+            "gpt-image-1"
+        }
     } else {
         settings.image_model.trim()
     };
 
-    let client = build_ai_http_client()?;
-
-    if settings.image_provider == "gemini_imagen" {
-        let endpoint = format!(
-            "{}/models/{}:predict?key={}",
-            base_url.trim_end_matches('/'),
-            model,
-            api_key.trim()
-        );
-        let resp = client
-            .post(&endpoint)
-            .json(&json!({
-                "instances": [{ "prompt": visual_prompt }],
-                "parameters": { "sampleCount": 1 }
-            }))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("Gemini Imagen HTTP {}", resp.status()));
-        }
-        let val: Value = resp.json().await?;
-        if let Some(b64) = val
-            .get("predictions")
-            .and_then(|p| p.get(0))
-            .and_then(|p| p.get("bytesBase64Encoded"))
-            .and_then(|v| v.as_str())
-        {
-            let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim())?;
-            return Ok((bytes, visual_prompt));
-        }
-        return Err(anyhow!("Gemini Imagen 未返回图像数据"));
-    }
-
-    // Standard OpenAI-compatible `/images/generations` (works for OpenAI `gpt-image-1`, SiliconFlow `Flux/Kolors`, Volcengine Ark `doubao-seedream`!)
-    let trimmed_base = base_url.trim_end_matches('/');
-    let endpoint = if trimmed_base.ends_with("/images/generations") {
-        trimmed_base.to_string()
-    } else {
-        format!("{trimmed_base}/images/generations")
-    };
-
-    let resp = client
+    let resp = ai_client
         .post(&endpoint)
-        .bearer_auth(api_key.trim())
+        .bearer_auth(api_key)
         .json(&json!({
-            "model": model,
-            "prompt": visual_prompt,
+            "model": model_name,
+            "prompt": effective_prompt,
             "n": 1,
             "size": "1024x1024",
         }))
@@ -337,107 +821,69 @@ async fn try_generate_bitmap(
         .await?;
 
     if !resp.status().is_success() {
-        return Err(anyhow!("图像接口返回 HTTP {}", resp.status()));
+        let status = resp.status();
+        let txt = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("Image API HTTP {status}: {txt}"));
     }
 
-    let val: Value = resp.json().await?;
-    let first = val
+    let body: Value = resp.json().await?;
+    let first = body
         .get("data")
-        .and_then(|d| d.get(0))
-        .ok_or_else(|| anyhow!("图像接口返回空的 data 列表"))?;
+        .and_then(|d| d.as_array())
+        .and_then(|a| a.first())
+        .ok_or_else(|| anyhow!("Empty image data array"))?;
 
     if let Some(b64) = first.get("b64_json").and_then(|v| v.as_str()) {
         let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim())?;
-        return Ok((bytes, visual_prompt));
-    }
-    if let Some(img_url) = first.get("url").and_then(|v| v.as_str()) {
-        let dl_client: Client = build_http_client()?;
-        let bytes = dl_client.get(img_url).send().await?.bytes().await?.to_vec();
-        return Ok((bytes, visual_prompt));
+        return Ok((bytes, effective_prompt));
     }
 
-    Err(anyhow!("未能解析生图响应中的 b64_json 或 url"))
+    if let Some(img_url) = first.get("url").and_then(|v| v.as_str()) {
+        let img_bytes = ai_client.get(img_url).send().await?.bytes().await?.to_vec();
+        return Ok((img_bytes, effective_prompt));
+    }
+
+    Err(anyhow!("No b64_json or url in image response"))
 }
 
-/// Generates a crisp, zero-garble 1200x760 Chinese SVG Concept Diagram or 1080x1320 Quote Share Poster!
-async fn generate_crisp_cjk_svg(
-    db_path: &Path,
-    settings: &AppSettings,
-    asset_type: &str,
-    title: &str,
-    context_text: &str,
-    user_prompt: &str,
-    cancel: Arc<AtomicBool>,
-) -> Result<String> {
-    if asset_type == "quote_card" {
-        return Ok(build_editorial_quote_card_svg(title, context_text, user_prompt));
+async fn call_gemini_imagen_api(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+) -> Result<Vec<u8>> {
+    let eff_model = if model.trim().is_empty() || model == "gpt-image-1" {
+        "imagen-3.0-generate-002"
+    } else {
+        model.trim()
+    };
+    let root = if base_url.contains("generativelanguage.googleapis.com") {
+        base_url.trim_end_matches('/')
+    } else {
+        "https://generativelanguage.googleapis.com/v1beta"
+    };
+    let url = format!("{root}/models/{eff_model}:predict?key={api_key}");
+    let resp = client
+        .post(&url)
+        .json(&json!({
+            "instances": [{ "prompt": prompt }],
+            "parameters": { "sampleCount": 1 }
+        }))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("Gemini Imagen HTTP {}", resp.status()));
     }
-
-    let svg_prompt = format!(
-        "请将以下文章核心概念与逻辑结构设计为一张高审美、现代杂志级排版的【独立 SVG 视觉架构图解】。\n\
-         严格规范：\n\
-         1. 只输出完整的 `<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1200 760\" width=\"1200\" height=\"760\">...</svg>` 代码，不要包裹任何解释文字或 Markdown 代码块围栏；\n\
-         2. 使用温暖羊皮纸渐变背景（如 #FAF7F0 -> #F2ECE1）、圆角信息模块卡片、清晰的因果/层级连接箭头与层次分明的简体中文标题与关键要点（font-family=\"'PingFang SC','Microsoft YaHei',sans-serif\"）；\n\
-         3. 严禁文字重叠越界，每个卡片内单行文字控制在 18 字以内，XML 特殊字符（`&`, `<`, `>`）必须正确转义。\n\n\
-         主题：{title}\n补充要求：{user_prompt}\n核心内容：\n{}",
-        context_text.chars().take(3200).collect::<String>()
-    );
-
-    // 1. Try Smart Agent (Desktop Codex CLI or Remote Gateway) when enabled so users logged into Codex get bespoke SVG diagrams zero-config!
-    if settings.agent_mode != "builtin_only" {
-        if let Ok(agent_out) = crate::agent_codex::run_smart_agent(
-            db_path,
-            settings,
-            "你是资深信息可视化与知识图解架构师，只输出合法纯净的独立 SVG 源码。",
-            &svg_prompt,
-            &svg_prompt,
-            Vec::new(),
-            false,
-            None,
-            cancel.clone(),
-            |_| {},
-        )
-        .await
-        {
-            if let (Some(s), Some(e)) = (agent_out.text.find("<svg"), agent_out.text.rfind("</svg>")) {
-                if e > s {
-                    return Ok(agent_out.text[s..e + 6].to_string());
-                }
-            }
-        }
-    }
-
-    // 2. Fallback to direct OpenAI-compatible completion if configured
-    if let Some(api_key) = settings.openai_api_key.as_deref().filter(|k| !k.trim().is_empty()) {
-        let base_url = settings
-            .openai_base_url
-            .as_deref()
-            .unwrap_or("https://api.openai.com/v1");
-        let model = settings.openai_model.as_deref().unwrap_or("gpt-4o-mini");
-        if let Ok(ai_client) = build_ai_http_client() {
-            if let Ok(out) = stream_openai_completion(
-                &ai_client,
-                base_url,
-                api_key,
-                model,
-                vec![json!({ "role": "user", "content": svg_prompt })],
-                4096,
-                cancel,
-                |_| {},
-            )
-            .await
-            {
-                if let (Some(s), Some(e)) = (out.find("<svg"), out.rfind("</svg>")) {
-                    if e > s {
-                        return Ok(out[s..e + 6].to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Deterministic clean SVG card fallback (guarantees 100% availability even offline!)
-    Ok(build_editorial_quote_card_svg(title, context_text, user_prompt))
+    let val: Value = resp.json().await?;
+    let b64 = val
+        .get("predictions")
+        .and_then(|p| p.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("bytesBase64Encoded"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("Missing bytesBase64Encoded"))?;
+    Ok(base64::engine::general_purpose::STANDARD.decode(b64.trim())?)
 }
 
 fn xml_escape(s: &str) -> String {
@@ -448,65 +894,15 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-pub fn build_editorial_quote_card_svg(title: &str, quote: &str, note: &str) -> String {
-    let clean_quote = quote.trim();
-    let mut wrapped_lines: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for ch in clean_quote.chars().take(240) {
-        if ch == '\n' {
-            if !cur.trim().is_empty() {
-                wrapped_lines.push(cur.trim().to_string());
-            }
-            cur.clear();
-            continue;
-        }
-        cur.push(ch);
-        if cur.chars().count() >= 24 {
-            wrapped_lines.push(cur.clone());
-            cur.clear();
-        }
-    }
-    if !cur.trim().is_empty() {
-        wrapped_lines.push(cur.trim().to_string());
-    }
-    if wrapped_lines.is_empty() {
-        wrapped_lines.push(title.chars().take(24).collect());
-    }
-
-    let mut text_nodes = String::new();
-    for (idx, line) in wrapped_lines.iter().take(9).enumerate() {
-        let y = 270 + idx * 54;
-        text_nodes.push_str(&format!(
-            r##"<text x="96" y="{y}" fill="#1E293B" font-size="32" font-weight="600" font-family="'PingFang SC','Songti SC','Microsoft YaHei',serif">{}</text>"##,
-            xml_escape(line)
-        ));
-    }
-
+pub fn build_editorial_quote_card_svg(title: &str, quote_or_ctx: &str, note: &str) -> String {
+    let safe_quote = xml_escape(&quote_or_ctx.chars().take(180).collect::<String>());
     let safe_title = xml_escape(&title.chars().take(34).collect::<String>());
     let safe_note = xml_escape(&note.chars().take(46).collect::<String>());
-
     format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1200" width="1080" height="1200">
-  <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#FAF7F0"/>
-      <stop offset="50%" stop-color="#F3EFE4"/>
-      <stop offset="100%" stop-color="#E7F3EE"/>
-    </linearGradient>
-    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#059669"/>
-      <stop offset="100%" stop-color="#0D9488"/>
-    </linearGradient>
-  </defs>
-  <rect width="1080" height="1200" rx="42" fill="url(#bg)"/>
-  <rect x="48" y="48" width="984" height="1104" rx="30" fill="#FFFFFF" fill-opacity="0.76" stroke="#D6D3C9" stroke-width="2"/>
-  <rect x="96" y="112" width="76" height="8" rx="4" fill="url(#accent)"/>
-  <text x="96" y="176" fill="#059669" font-size="24" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">READERQ · 灵犀摘录与图解</text>
-  {text_nodes}
-  <line x1="96" y1="880" x2="984" y2="880" stroke="#E2E8F0" stroke-width="2"/>
-  <text x="96" y="948" fill="#334155" font-size="26" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">《{safe_title}》</text>
-  <text x="96" y="1004" fill="#64748B" font-size="22" font-family="'PingFang SC','Microsoft YaHei',sans-serif">{safe_note}</text>
-  <text x="96" y="1088" fill="#94A3B8" font-size="20" font-family="'PingFang SC','Microsoft YaHei',sans-serif">ReaderQ 2.0 · Codex Agentic Knowledge Sanctuary</text>
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 720" width="1080" height="720">
+  <rect width="1080" height="720" rx="32" fill="#FAF7F0"/>
+  <text x="80" y="220" fill="#1E293B" font-size="30">{safe_quote}</text>
+  <text x="80" y="560" fill="#334155" font-size="24">《{safe_title}》 · {safe_note}</text>
 </svg>"##
     )
 }

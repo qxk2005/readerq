@@ -18,9 +18,38 @@ import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
+import '../common/safe_toast.dart';
 import '../video/video_studio_pane.dart';
 import 'agent_settings_tab.dart';
 import 'ai_model_combobox.dart';
+
+class _SettingsSubSectionSpec {
+  final String id;
+  final String label;
+  final String keywords;
+
+  const _SettingsSubSectionSpec({
+    required this.id,
+    required this.label,
+    this.keywords = '',
+  });
+}
+
+class _SettingsCategorySpec {
+  final String id;
+  final String label;
+  final String subtitle;
+  final IconData icon;
+  final List<_SettingsSubSectionSpec> subSections;
+
+  const _SettingsCategorySpec({
+    required this.id,
+    required this.label,
+    required this.subtitle,
+    required this.icon,
+    required this.subSections,
+  });
+}
 
 class _MigrationReportData {
   final String sourcePath;
@@ -68,6 +97,14 @@ class SettingsView extends ConsumerStatefulWidget {
 
 class _SettingsViewState extends ConsumerState<SettingsView> {
   String _selectedTab = 'sync';
+  final ScrollController _detailScrollCtrl = ScrollController();
+  final TextEditingController _navSearchCtrl = TextEditingController();
+  String _navSearchQuery = '';
+  final Map<String, GlobalKey> _sectionAnchorKeys = <String, GlobalKey>{};
+  final Set<String> _expandedCategoryIds = <String>{'sync'};
+  String? _activeSubSectionId = 'sync_diff';
+  String? _highlightedSectionId;
+  Timer? _highlightClearTimer;
 
   // Tab 0: Sync Diff & Offline Documents state
   bool _isProbingCloudDiff = false;
@@ -168,6 +205,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     if (s.readwiseToken != null || s.openaiApiKey != null || s.ossBucket != null) {
       _controllersHydrated = true;
     }
+    _detailScrollCtrl.addListener(_onDetailScrolled);
     _refreshIcloudStatus();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && ReaderQCoreBridge.instance.isInitialized) {
@@ -359,6 +397,10 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
 
   @override
   void dispose() {
+    _highlightClearTimer?.cancel();
+    _detailScrollCtrl.removeListener(_onDetailScrolled);
+    _detailScrollCtrl.dispose();
+    _navSearchCtrl.dispose();
     _readwiseTokenCtrl.dispose();
     _openaiKeyCtrl.dispose();
     _openaiBaseUrlCtrl.dispose();
@@ -839,18 +881,700 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
 
   void _showToast(String msg, {bool isError = false}) {
     if (!mounted) return;
+    showSafeReaderToast(context, msg, isError: isError);
+  }
+
+  GlobalKey _keyForSection(String id) {
+    return _sectionAnchorKeys.putIfAbsent(id, () => GlobalKey());
+  }
+
+  Widget _wrapSectionAnchor(String sectionId, Widget child) {
     final palette = ref.read(paletteProvider);
-    ScaffoldMessenger.of(context).hideCurrentSnackBar();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        behavior: SnackBarBehavior.floating,
-        backgroundColor: isError ? palette.danger : palette.surfaceElevated,
-        content: Text(
-          msg,
-          style: TextStyle(
-            color: isError ? Colors.white : palette.textPrimary,
-            fontSize: 13,
+    final highlighted = _highlightedSectionId == sectionId;
+    return AnimatedContainer(
+      key: _keyForSection(sectionId),
+      duration: const Duration(milliseconds: 240),
+      curve: Curves.easeOutCubic,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(18),
+        boxShadow: highlighted
+            ? [
+                BoxShadow(
+                  color: palette.accent.withValues(alpha: 0.32),
+                  blurRadius: 16,
+                  spreadRadius: 1.5,
+                ),
+              ]
+            : const [],
+      ),
+      foregroundDecoration: highlighted
+          ? BoxDecoration(
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: palette.accent.withValues(alpha: 0.85),
+                width: 2.0,
+              ),
+            )
+          : null,
+      child: child,
+    );
+  }
+
+  List<_SettingsCategorySpec> _buildCategoriesSpec({required bool isApple}) {
+    return <_SettingsCategorySpec>[
+      const _SettingsCategorySpec(
+        id: 'sync',
+        label: '同步与离线',
+        subtitle: '云端实时增量比对与四桶离线全文包管理',
+        icon: LucideIcons.refreshCw,
+        subSections: [
+          _SettingsSubSectionSpec(
+            id: 'sync_diff',
+            label: '本地与云端同步对比',
+            keywords: '增量同步 差异 比对 outbox readwise',
           ),
+          _SettingsSubSectionSpec(
+            id: 'sync_offline',
+            label: '分桶离线文档下载',
+            keywords: '离线 下载 inbox later archive feed 缓存',
+          ),
+        ],
+      ),
+      _SettingsCategorySpec(
+        id: 'accounts',
+        label: '账号与数据源',
+        subtitle: 'Readwise 数据源 Token、iCloud 同步与视频会员免广告',
+        icon: LucideIcons.keyRound,
+        subSections: [
+          const _SettingsSubSectionSpec(
+            id: 'acc_readwise',
+            label: 'Readwise 数据源凭证',
+            keywords: 'token access_token readwise reader 密钥',
+          ),
+          if (isApple)
+            const _SettingsSubSectionSpec(
+              id: 'acc_icloud',
+              label: 'Apple iCloud 配置同步',
+              keywords: 'icloud apple 跨设备 免密 同步 恢复',
+            ),
+          const _SettingsSubSectionSpec(
+            id: 'acc_video',
+            label: 'YouTube / B站会员免广告',
+            keywords: 'youtube bilibili 哔哩哔哩 视频 大会员 cookie 免广告',
+          ),
+        ],
+      ),
+      const _SettingsCategorySpec(
+        id: 'ai_engine',
+        label: 'AI 与模型引擎',
+        subtitle: '统一管理 OpenAI/DeepSeek、本机 Codex 路径/模型及多渠道生图模型',
+        icon: LucideIcons.cpu,
+        subSections: [
+          _SettingsSubSectionSpec(
+            id: 'ai_llm',
+            label: 'OpenAI / DeepSeek 推理引擎',
+            keywords: 'openai deepseek api key base url 大模型 对话 翻译 博客',
+          ),
+          _SettingsSubSectionSpec(
+            id: 'ai_codex',
+            label: 'Codex 路径探测与模型选择',
+            keywords: 'codex cli 可执行路径 自动探测 模型覆盖 gpt o3 双模',
+          ),
+          _SettingsSubSectionSpec(
+            id: 'ai_image',
+            label: '视觉图解与生图模型引擎',
+            keywords: '生图 图片 图像 gpt-image flux imagen seedream 豆包 矢量 svg',
+          ),
+        ],
+      ),
+      const _SettingsCategorySpec(
+        id: 'agent',
+        label: '智能体与课题感知',
+        subtitle: 'Readwise 官方 MCP 挂载、本地只读代码/笔记感知与正文灵犀微胶囊',
+        icon: LucideIcons.bot,
+        subSections: [
+          _SettingsSubSectionSpec(
+            id: 'agent_mcp',
+            label: 'Readwise 官方 MCP 生态',
+            keywords: 'mcp readwise oauth 插件 溯源 rag',
+          ),
+          _SettingsSubSectionSpec(
+            id: 'agent_topics',
+            label: '课题感知与本地只读目录',
+            keywords: '课题 研究 工作 目录 git obsidian notion github',
+          ),
+          _SettingsSubSectionSpec(
+            id: 'agent_hints',
+            label: '正文灵犀共鸣微胶囊',
+            keywords: '微胶囊 共鸣 导读 刷新间隔',
+          ),
+        ],
+      ),
+      const _SettingsCategorySpec(
+        id: 'gateway',
+        label: '远程网关与 Tailscale',
+        subtitle: '桌面局域网直连、Tailscale 专网与阿里云 OSS 5G 加密中继协同',
+        icon: LucideIcons.network,
+        subSections: [
+          _SettingsSubSectionSpec(
+            id: 'gw_status',
+            label: '三通道实时连通看板',
+            keywords: '连通 延迟 测速 lan tailscale 5g 状态',
+          ),
+          _SettingsSubSectionSpec(
+            id: 'gw_tailscale',
+            label: '局域网与 Tailscale 专网',
+            keywords: 'tailscale 局域网 端口 17890 token magicdns 100.',
+          ),
+          _SettingsSubSectionSpec(
+            id: 'gw_oss_relay',
+            label: 'OSS 5G 免组网加密中继',
+            keywords: '5g 异地 中继 信标 beacon 加密',
+          ),
+        ],
+      ),
+      const _SettingsCategorySpec(
+        id: 'vault',
+        label: 'OSS 与加密保险箱',
+        subtitle: '端到端 AES-256-GCM 零知识密钥备份与阿里云 OSS 图床存储',
+        icon: LucideIcons.shieldCheck,
+        subSections: [
+          _SettingsSubSectionSpec(
+            id: 'vault_e2ee',
+            label: 'AES-256-GCM 配置保险箱',
+            keywords: '保险箱 主密码 加密 解密 备份 恢复 vault',
+          ),
+          _SettingsSubSectionSpec(
+            id: 'vault_oss',
+            label: '阿里云 OSS 存储连接参数',
+            keywords: 'oss bucket region access_key 阿里云 图床 域名',
+          ),
+        ],
+      ),
+      const _SettingsCategorySpec(
+        id: 'storage',
+        label: '存储与旧库迁移',
+        subtitle: '十万级 SQLite WAL + Zstd 冷热分离看板、缓存配额与旧库导入',
+        icon: LucideIcons.database,
+        subSections: [
+          _SettingsSubSectionSpec(
+            id: 'storage_stats',
+            label: '十万级存储引擎实时看板',
+            keywords: 'sqlite zstd 体积 文档数 高亮数 统计',
+          ),
+          _SettingsSubSectionSpec(
+            id: 'storage_quota',
+            label: '冷缓存配额与同步策略',
+            keywords: '配额 lru 镜像 标签 #readerq',
+          ),
+          _SettingsSubSectionSpec(
+            id: 'storage_migrate',
+            label: '旧版 SQLite 无损迁移',
+            keywords: '迁移 导入 旧库 readerq.db',
+          ),
+        ],
+      ),
+      const _SettingsCategorySpec(
+        id: 'appearance',
+        label: '外观排版与语音朗读',
+        subtitle: '世界名画毛玻璃、四套护眼阅读主题、字体版式与超拟人听书引擎',
+        icon: LucideIcons.palette,
+        subSections: [
+          _SettingsSubSectionSpec(
+            id: 'app_gallery',
+            label: '世界名画与毛玻璃画廊',
+            keywords: '壁纸 名画 毛玻璃 透明度 画廊 列数',
+          ),
+          _SettingsSubSectionSpec(
+            id: 'app_theme',
+            label: '四套全场景阅读主题',
+            keywords: '主题 暗黑 深色 羊皮纸 翡翠 明亮',
+          ),
+          _SettingsSubSectionSpec(
+            id: 'app_typo',
+            label: '字体排版与触觉反馈',
+            keywords: '字体 字号 行距 页宽 震动 触觉 语速',
+          ),
+          _SettingsSubSectionSpec(
+            id: 'app_tts',
+            label: '超拟人文章朗读 (TTS)',
+            keywords: '朗读 听书 语音 tts edge 晓晓 豆包 cosyvoice',
+          ),
+        ],
+      ),
+    ];
+  }
+
+  void _onDetailScrolled() {
+    if (!mounted || !_detailScrollCtrl.hasClients) return;
+    final cats = _buildCategoriesSpec(
+      isApple: IcloudConfigSyncService.instance.isApplePlatform,
+    );
+    final curCat = cats.where((c) => c.id == _selectedTab).firstOrNull;
+    if (curCat == null || curCat.subSections.isEmpty) return;
+
+    String? matchedId = curCat.subSections.first.id;
+    for (final sub in curCat.subSections) {
+      final ctx = _sectionAnchorKeys[sub.id]?.currentContext;
+      if (ctx == null) continue;
+      final box = ctx.findRenderObject();
+      if (box is RenderBox && box.hasSize) {
+        final dy = box.localToGlobal(Offset.zero).dy;
+        if (dy <= 240) {
+          matchedId = sub.id;
+        }
+      }
+    }
+    if (matchedId != null && matchedId != _activeSubSectionId) {
+      setState(() => _activeSubSectionId = matchedId);
+    }
+  }
+
+  void _jumpToSection(
+    String categoryId,
+    String? subSectionId, {
+    bool enterCompactDetail = false,
+  }) {
+    ReaderHaptics.selectionTick(bypassThrottle: true);
+    final cats = _buildCategoriesSpec(
+      isApple: IcloudConfigSyncService.instance.isApplePlatform,
+    );
+    final targetCat = cats.where((c) => c.id == categoryId).firstOrNull;
+    final fallbackSub = targetCat?.subSections.firstOrNull?.id;
+    final switchedCategory = _selectedTab != categoryId;
+
+    setState(() {
+      _selectedTab = categoryId;
+      _expandedCategoryIds.add(categoryId);
+      _activeSubSectionId = subSectionId ?? fallbackSub;
+      if (subSectionId != null) {
+        _highlightedSectionId = subSectionId;
+      }
+    });
+
+    if (enterCompactDetail) {
+      ref.read(settingsCompactPaneModeProvider.notifier).state = 'detail';
+    }
+
+    if (subSectionId != null) {
+      _highlightClearTimer?.cancel();
+      _highlightClearTimer = Timer(const Duration(milliseconds: 1450), () {
+        if (mounted && _highlightedSectionId == subSectionId) {
+          setState(() => _highlightedSectionId = null);
+        }
+      });
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (subSectionId == null) {
+        if (_detailScrollCtrl.hasClients) {
+          _detailScrollCtrl.animateTo(
+            0,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+          );
+        }
+        return;
+      }
+
+      void scrollNow() {
+        final ctx = _sectionAnchorKeys[subSectionId]?.currentContext;
+        if (ctx != null) {
+          Scrollable.ensureVisible(
+            ctx,
+            duration: const Duration(milliseconds: 280),
+            curve: Curves.easeOutCubic,
+            alignment: 0.03,
+          );
+        }
+      }
+
+      if (switchedCategory) {
+        if (_detailScrollCtrl.hasClients) {
+          _detailScrollCtrl.jumpTo(0);
+        }
+        Future<void>.delayed(const Duration(milliseconds: 45), () {
+          if (mounted) scrollNow();
+        });
+      } else {
+        scrollNow();
+      }
+    });
+  }
+
+  Widget _buildMailStyleSettingsSidebar({
+    required ReaderPalette palette,
+    required List<_SettingsCategorySpec> categories,
+    required bool isCompactFullScreen,
+  }) {
+    final q = _navSearchQuery.trim().toLowerCase();
+    final isSearching = q.isNotEmpty;
+
+    return FrostedGlassSurface(
+      palette: palette,
+      borderRadius: BorderRadius.zero,
+      blurSigma: 26,
+      opacityBoost: 0.03,
+      customBorderColor: Colors.transparent,
+      borderWidth: 0,
+      showShadow: false,
+      child: Container(
+        decoration: BoxDecoration(
+          border: isCompactFullScreen
+              ? null
+              : Border(
+                  right: BorderSide(color: palette.border, width: 1),
+                ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Mail-Client Folder Pane Header + Quick Search
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                16,
+                isCompactFullScreen ? 14 : 18,
+                16,
+                12,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '系统设置',
+                          style: TextStyle(
+                            fontSize: 17.5,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: -0.3,
+                            color: palette.textPrimary,
+                          ),
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7.5,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: palette.accentSoft,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: palette.accent.withValues(alpha: 0.35),
+                          ),
+                        ),
+                        child: Text(
+                          'v2.0.4',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
+                            color: palette.accent,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '二级导航目录与三级子项快速定位',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: palette.textMuted,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    height: 34,
+                    child: ShadInput(
+                      controller: _navSearchCtrl,
+                      onChanged: (v) => setState(() => _navSearchQuery = v),
+                      placeholder: Text(
+                        '搜索设置项（如 Tailscale / 生图）…',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: palette.textMuted,
+                        ),
+                      ),
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: palette.textPrimary,
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 5,
+                      ),
+                      prefix: Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: Icon(
+                          LucideIcons.search,
+                          size: 13.5,
+                          color: palette.textMuted,
+                        ),
+                      ),
+                      suffix: isSearching
+                          ? GestureDetector(
+                              onTap: () {
+                                _navSearchCtrl.clear();
+                                setState(() => _navSearchQuery = '');
+                              },
+                              child: Icon(
+                                LucideIcons.x,
+                                size: 13.5,
+                                color: palette.textMuted,
+                              ),
+                            )
+                          : null,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Divider(height: 1, color: palette.border),
+
+            // 2nd-Level Categories + Expandable 3rd-Level Anchor Sub-Items
+            Expanded(
+              child: ListView(
+                padding: EdgeInsets.fromLTRB(
+                  10,
+                  10,
+                  10,
+                  isCompactFullScreen ? 90 : 28,
+                ),
+                children: [
+                  for (final cat in categories) ...[
+                    Builder(
+                      builder: (context) {
+                        final catMatches = !isSearching ||
+                            cat.label.toLowerCase().contains(q) ||
+                            cat.subtitle.toLowerCase().contains(q);
+                        final matchingSubs = cat.subSections.where((s) {
+                          if (!isSearching || catMatches) return true;
+                          return '${s.label} ${s.keywords}'
+                              .toLowerCase()
+                              .contains(q);
+                        }).toList();
+
+                        if (isSearching && !catMatches && matchingSubs.isEmpty) {
+                          return const SizedBox.shrink();
+                        }
+
+                        final isSelectedCat =
+                            !isCompactFullScreen && _selectedTab == cat.id;
+                        final isExpanded = isSearching ||
+                            isCompactFullScreen ||
+                            isSelectedCat ||
+                            _expandedCategoryIds.contains(cat.id);
+
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 4),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              InkWell(
+                                borderRadius: BorderRadius.circular(10),
+                                onTap: () {
+                                  if (isCompactFullScreen) {
+                                    _jumpToSection(
+                                      cat.id,
+                                      null,
+                                      enterCompactDetail: true,
+                                    );
+                                  } else if (_selectedTab == cat.id) {
+                                    setState(() {
+                                      if (_expandedCategoryIds
+                                          .contains(cat.id)) {
+                                        _expandedCategoryIds.remove(cat.id);
+                                      } else {
+                                        _expandedCategoryIds.add(cat.id);
+                                      }
+                                    });
+                                  } else {
+                                    _jumpToSection(cat.id, null);
+                                  }
+                                },
+                                child: AnimatedContainer(
+                                  duration: const Duration(milliseconds: 150),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 8.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: isSelectedCat
+                                        ? palette.accentSoft
+                                        : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(
+                                      color: isSelectedCat
+                                          ? palette.accent
+                                              .withValues(alpha: 0.45)
+                                          : Colors.transparent,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        cat.icon,
+                                        size: 15.5,
+                                        color: isSelectedCat
+                                            ? palette.accent
+                                            : palette.textSecondary,
+                                      ),
+                                      const SizedBox(width: 9),
+                                      Expanded(
+                                        child: Text(
+                                          cat.label,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 13.2,
+                                            fontWeight: isSelectedCat
+                                                ? FontWeight.w800
+                                                : FontWeight.w600,
+                                            color: isSelectedCat
+                                                ? palette.accent
+                                                : palette.textPrimary,
+                                          ),
+                                        ),
+                                      ),
+                                      GestureDetector(
+                                        behavior: HitTestBehavior.opaque,
+                                        onTap: () {
+                                          setState(() {
+                                            if (isExpanded) {
+                                              _expandedCategoryIds
+                                                  .remove(cat.id);
+                                            } else {
+                                              _expandedCategoryIds.add(cat.id);
+                                            }
+                                          });
+                                        },
+                                        child: Padding(
+                                          padding: const EdgeInsets.all(2),
+                                          child: Icon(
+                                            isExpanded
+                                                ? LucideIcons.chevronDown
+                                                : LucideIcons.chevronRight,
+                                            size: 13.5,
+                                            color: palette.textMuted,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+
+                              // 3rd-Level Sub-Sections Tree Guide
+                              if (isExpanded && matchingSubs.isNotEmpty)
+                                Container(
+                                  margin:
+                                      const EdgeInsets.fromLTRB(17, 3, 2, 5),
+                                  padding: const EdgeInsets.only(left: 10),
+                                  decoration: BoxDecoration(
+                                    border: Border(
+                                      left: BorderSide(
+                                        color: isSelectedCat
+                                            ? palette.accent
+                                                .withValues(alpha: 0.35)
+                                            : palette.border,
+                                        width: 1.5,
+                                      ),
+                                    ),
+                                  ),
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      for (final sub in matchingSubs)
+                                        Builder(
+                                          builder: (context) {
+                                            final isSubActive =
+                                                !isCompactFullScreen &&
+                                                    _selectedTab == cat.id &&
+                                                    _activeSubSectionId ==
+                                                        sub.id;
+                                            return InkWell(
+                                              borderRadius:
+                                                  BorderRadius.circular(7),
+                                              onTap: () => _jumpToSection(
+                                                cat.id,
+                                                sub.id,
+                                                enterCompactDetail:
+                                                    isCompactFullScreen,
+                                              ),
+                                              child: Padding(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                  horizontal: 8,
+                                                  vertical: 6,
+                                                ),
+                                                child: Row(
+                                                  children: [
+                                                    Container(
+                                                      width: 5.5,
+                                                      height: 5.5,
+                                                      decoration: BoxDecoration(
+                                                        shape: BoxShape.circle,
+                                                        color: isSubActive
+                                                            ? palette.accent
+                                                            : palette.textMuted
+                                                                .withValues(
+                                                                    alpha:
+                                                                        0.45),
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 8),
+                                                    Expanded(
+                                                      child: Text(
+                                                        sub.label,
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow
+                                                            .ellipsis,
+                                                        style: TextStyle(
+                                                          fontSize: 12.1,
+                                                          fontWeight:
+                                                              isSubActive
+                                                                  ? FontWeight
+                                                                      .w700
+                                                                  : FontWeight
+                                                                      .w500,
+                                                          color: isSubActive
+                                                              ? palette.accent
+                                                              : palette
+                                                                  .textSecondary,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    if (isCompactFullScreen)
+                                                      Icon(
+                                                        LucideIcons
+                                                            .chevronRight,
+                                                        size: 12.5,
+                                                        color:
+                                                            palette.textMuted,
+                                                      ),
+                                                  ],
+                                                ),
+                                              ),
+                                            );
+                                          },
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -876,202 +1600,197 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     final palette = ref.watch(paletteProvider);
     final settings = ref.watch(settingsProvider);
     final statsAsync = ref.watch(libraryStatsProvider);
+    final compactMode = ref.watch(settingsCompactPaneModeProvider);
     final glassScope = MasterpieceGlassScope.of(context);
+    final isApple = IcloudConfigSyncService.instance.isApplePlatform;
+    final categories = _buildCategoriesSpec(isApple: isApple);
+    final currentCategory = categories
+            .where((c) => c.id == _selectedTab)
+            .firstOrNull ??
+        categories.first;
+
+    final Widget activeTabContent = switch (_selectedTab) {
+      'accounts' => _buildAccountsAndSourcesTab(palette, settings),
+      'ai_engine' => _buildAiEngineTab(palette, settings),
+      'agent' => AgentSettingsTab(
+          key: const ValueKey('settings_panel_agent_work'),
+          mode: AgentSettingsPanelMode.agentMcpAndWork,
+          wrapSection: _wrapSectionAnchor,
+        ),
+      'gateway' => AgentSettingsTab(
+          key: const ValueKey('settings_panel_remote_gateway'),
+          mode: AgentSettingsPanelMode.remoteTailscaleGateway,
+          wrapSection: _wrapSectionAnchor,
+        ),
+      'vault' => _buildOssAndVaultTab(palette),
+      'storage' =>
+        _buildStorageAndMigrationTab(palette, settings, statsAsync),
+      'appearance' => _buildAppearanceAndTtsTab(palette, settings),
+      _ => _buildSyncAndOfflineTab(palette, settings),
+    };
 
     return ColoredBox(
       color: glassScope.enabled ? Colors.transparent : palette.background,
       child: LayoutBuilder(
         builder: (context, constraints) {
-          const settingsTabs = <({String id, String label, IconData icon})>[
-            (id: 'sync', label: '同步与离线', icon: LucideIcons.refreshCw),
-            (id: 'api', label: 'API 与 AI 引擎', icon: LucideIcons.cpu),
-            (id: 'agent', label: '智能体与视觉生图', icon: LucideIcons.bot),
-            (
-              id: 'vault',
-              label: '阿里云 OSS 与加密保险箱',
-              icon: LucideIcons.shieldCheck,
-            ),
-            (
-              id: 'storage',
-              label: '10万级存储与旧库迁移',
-              icon: LucideIcons.database,
-            ),
-            (
-              id: 'appearance',
-              label: '外观排版与语音朗读',
-              icon: LucideIcons.palette,
-            ),
-          ];
+          final isMailSplitLayout = constraints.maxWidth >= 640.0;
 
-          final Widget activeTabContent = switch (_selectedTab) {
-            'api' => _buildApiAndAiTab(palette, settings),
-            'agent' => const AgentSettingsTab(),
-            'vault' => _buildOssAndVaultTab(palette),
-            'storage' =>
-              _buildStorageAndMigrationTab(palette, settings, statsAsync),
-            'appearance' => _buildAppearanceAndTtsTab(palette, settings),
-            _ => _buildSyncAndOfflineTab(palette, settings),
-          };
+          // Compact outer/phone screen: Mail Folder Tree <-> Detail Page
+          if (!isMailSplitLayout && compactMode == 'tree') {
+            return _buildMailStyleSettingsSidebar(
+              palette: palette,
+              categories: categories,
+              isCompactFullScreen: true,
+            );
+          }
 
-          return SingleChildScrollView(
-            padding: EdgeInsets.fromLTRB(
-              18,
-              18,
-              18,
-              64 + MediaQuery.paddingOf(context).bottom,
-            ),
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 980),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    FrostedGlassSurface(
-                      palette: palette,
-                      borderRadius: BorderRadius.circular(16),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 18,
-                        vertical: 16,
+          final detailStream = Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Mail-Client Style Right Pane Sticky Breadcrumb Header
+              FrostedGlassSurface(
+                palette: palette,
+                borderRadius: BorderRadius.zero,
+                blurSigma: 22,
+                opacityBoost: 0.03,
+                customBorderColor: Colors.transparent,
+      borderWidth: 0,
+      showShadow: false,
+                padding: EdgeInsets.symmetric(
+                  horizontal: isMailSplitLayout ? 24 : 14,
+                  vertical: 13,
+                ),
+                child: Container(
+                  decoration: BoxDecoration(
+                    border: Border(
+                      bottom: BorderSide(
+                        color: palette.border.withValues(alpha: 0.65),
+                        width: 0.8,
                       ),
-                      blurSigma: 24,
-                      opacityBoost: 0.04,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Wrap(
-                            spacing: 8,
-                            runSpacing: 6,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              Text(
-                                '系统设置与六端数据中枢',
-                                style: TextStyle(
-                                  fontSize: 21,
-                                  fontWeight: FontWeight.w800,
-                                  letterSpacing: -0.3,
-                                  color: palette.textPrimary,
+                    ),
+                  ),
+                  padding: const EdgeInsets.only(bottom: 2),
+                  child: Row(
+                    children: [
+                      if (!isMailSplitLayout) ...[
+                        InkWell(
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: () {
+                            ReaderHaptics.lightTap();
+                            ref
+                                .read(settingsCompactPaneModeProvider.notifier)
+                                .state = 'tree';
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 4,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  LucideIcons.chevronLeft,
+                                  size: 16,
+                                  color: palette.accent,
                                 ),
-                              ),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 2.5,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: palette.accentSoft,
-                                  borderRadius: BorderRadius.circular(999),
-                                  border: Border.all(
-                                    color:
-                                        palette.accent.withValues(alpha: 0.35),
-                                  ),
-                                ),
-                                child: Text(
-                                  'v2.0.3',
+                                const SizedBox(width: 2),
+                                Text(
+                                  '设置目录',
                                   style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w800,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w700,
                                     color: palette.accent,
                                   ),
                                 ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 5),
-                          Text(
-                            '统一管理 Readwise / AI 引擎、iCloud 与阿里云 OSS 加密同步、十万级冷存储及世界名画毛玻璃外观。',
-                            style: TextStyle(
-                              fontSize: 13,
-                              height: 1.45,
-                              color: palette.textSecondary,
+                              ],
                             ),
                           ),
-                        ],
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      Container(
+                        width: 30,
+                        height: 30,
+                        decoration: BoxDecoration(
+                          color: palette.accentSoft,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Icon(
+                          currentCategory.icon,
+                          size: 15.5,
+                          color: palette.accent,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 14),
-
-                    FrostedGlassSurface(
-                      palette: palette,
-                      borderRadius: BorderRadius.circular(14),
-                      blurSigma: 22,
-                      opacityBoost: 0.05,
-                      padding: const EdgeInsets.all(5),
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            for (final t in settingsTabs)
-                              Padding(
-                                padding: const EdgeInsets.only(right: 4),
-                                child: InkWell(
-                                  borderRadius: BorderRadius.circular(10),
-                                  onTap: () {
-                                    if (_selectedTab != t.id) {
-                                      ReaderHaptics.selectionTick(
-                                        bypassThrottle: true,
-                                      );
-                                      setState(() => _selectedTab = t.id);
-                                    }
-                                  },
-                                  child: AnimatedContainer(
-                                    duration:
-                                        const Duration(milliseconds: 160),
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 13,
-                                      vertical: 8,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: _selectedTab == t.id
-                                          ? palette.accentSoft
-                                          : Colors.transparent,
-                                      borderRadius: BorderRadius.circular(10),
-                                      border: Border.all(
-                                        color: _selectedTab == t.id
-                                            ? palette.accent
-                                                .withValues(alpha: 0.55)
-                                            : Colors.transparent,
-                                      ),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                          t.icon,
-                                          size: 14.5,
-                                          color: _selectedTab == t.id
-                                              ? palette.accent
-                                              : palette.textSecondary,
-                                        ),
-                                        const SizedBox(width: 6),
-                                        Text(
-                                          t.label,
-                                          style: TextStyle(
-                                            fontSize: 13,
-                                            fontWeight: _selectedTab == t.id
-                                                ? FontWeight.w800
-                                                : FontWeight.w600,
-                                            color: _selectedTab == t.id
-                                                ? palette.accent
-                                                : palette.textSecondary,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
+                            Text(
+                              currentCategory.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w800,
+                                color: palette.textPrimary,
                               ),
+                            ),
+                            Text(
+                              currentCategory.subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.8,
+                                color: palette.textSecondary,
+                              ),
+                            ),
                           ],
                         ),
                       ),
-                    ),
-                    const SizedBox(height: 16),
-
-                    activeTabContent,
-                  ],
+                    ],
+                  ),
                 ),
               ),
-            ),
+              Expanded(
+                child: SingleChildScrollView(
+                  controller: _detailScrollCtrl,
+                  padding: EdgeInsets.fromLTRB(
+                    isMailSplitLayout ? 24 : 16,
+                    18,
+                    isMailSplitLayout ? 24 : 16,
+                    64 + MediaQuery.paddingOf(context).bottom,
+                  ),
+                  child: Align(
+                    alignment: Alignment.topLeft,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 880),
+                      child: activeTabContent,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
+
+          if (!isMailSplitLayout) {
+            return detailStream;
+          }
+
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SizedBox(
+                width: 252,
+                child: _buildMailStyleSettingsSidebar(
+                  palette: palette,
+                  categories: categories,
+                  isCompactFullScreen: false,
+                ),
+              ),
+              Expanded(child: detailStream),
+            ],
           );
         },
       ),
@@ -1166,10 +1885,12 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         // 1. Local vs Cloud Diff & Incremental Sync Card
-        FrostedShadCard(
-          palette: palette,
-          padding: const EdgeInsets.all(20),
-          title: Wrap(
+        _wrapSectionAnchor(
+          'sync_diff',
+          FrostedShadCard(
+            palette: palette,
+            padding: const EdgeInsets.all(20),
+            title: Wrap(
             spacing: 8,
             runSpacing: 6,
             alignment: WrapAlignment.spaceBetween,
@@ -1240,14 +1961,15 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          '请先前往「API 与 AI 引擎」填入 Token（或从 iCloud 一键拉取恢复），即可查看云端实时对比并开启增量同步。',
+                          '请先前往「账号与数据源」填入 Readwise Token（或从 iCloud 一键拉取恢复），即可查看云端实时对比并开启增量同步。',
                           style: TextStyle(
                               fontSize: 12, color: palette.textSecondary),
                         ),
                         const SizedBox(height: 10),
                         ShadButton.outline(
                           size: ShadButtonSize.sm,
-                          onPressed: () => setState(() => _selectedTab = 'api'),
+                          onPressed: () =>
+                              _jumpToSection('accounts', 'acc_readwise'),
                           child: const Flexible(
                             child: Text(
                               '前往配置 Token',
@@ -1478,14 +2200,17 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                   ),
           ),
         ),
+        ),
 
         const SizedBox(height: 16),
 
         // 2. Official Readwise Reader Style `Available Offline` 4-Bucket Card
-        FrostedShadCard(
-          palette: palette,
-          padding: const EdgeInsets.all(20),
-          title: Wrap(
+        _wrapSectionAnchor(
+          'sync_offline',
+          FrostedShadCard(
+            palette: palette,
+            padding: const EdgeInsets.all(20),
+            title: Wrap(
             spacing: 8,
             runSpacing: 6,
             alignment: WrapAlignment.spaceBetween,
@@ -1602,6 +2327,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
               ],
             ),
           ),
+        ),
         ),
       ],
     );
@@ -1981,60 +2707,28 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   // ===========================================================================
   // Tab 1: API 与 AI 引擎
   // ===========================================================================
-  Widget _buildApiAndAiTab(ReaderPalette palette, AppSettings settings) {
+  Widget _buildAccountsAndSourcesTab(
+      ReaderPalette palette, AppSettings settings) {
     final isApple = IcloudConfigSyncService.instance.isApplePlatform;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Apple iCloud Bi-Directional Config Sync Card
-        if (isApple) ...[
+        _wrapSectionAnchor(
+          'acc_readwise',
           FrostedShadCard(
             palette: palette,
-            padding: const EdgeInsets.all(20),
-            title: Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Icon(LucideIcons.cloud, size: 18, color: palette.accent),
-                Text(
-                  'Apple iCloud 免密跨设备配置同步',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w800,
-                    color: palette.textPrimary,
-                  ),
-                ),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: (_icloudStatus?.isAvailable == true
-                            ? const Color(0xFF10B981)
-                            : palette.warning)
-                        .withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Text(
-                    _icloudStatus?.isAvailable == true
-                        ? '● iCloud 已就绪'
-                        : '○ 待连接 iCloud',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: _icloudStatus?.isAvailable == true
-                          ? (palette.isDark
-                              ? const Color(0xFF6EE7B7)
-                              : const Color(0xFF047857))
-                          : palette.warning,
-                    ),
-                  ),
-                ),
-              ],
+            padding: const EdgeInsets.all(22),
+            title: Text(
+              'Readwise Reader 数据源凭证',
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+                color: palette.textPrimary,
+              ),
             ),
             description: Text(
-              '在同一 Apple ID 下的 iPhone duo、iPad 与 Mac 间自动同步 Readwise Token、AI 模型配置、OSS 密钥与阅读外观（内置空值保护，绝不冲掉已有密钥）。',
+              '用于十万级断点续传增量同步、保存网页链接、同步 RSS 订阅源目录以及双向回写划线批注。',
               style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
             ),
             child: Padding(
@@ -2042,65 +2736,25 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 10,
-                    ),
-                    decoration: BoxDecoration(
-                      color: palette.surfaceElevated.withValues(alpha: 0.6),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: palette.border),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                '自动双向同步配置',
-                                style: TextStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: palette.textPrimary,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                settings.icloudLastSyncAt != null
-                                    ? '最近同步：${settings.icloudLastDevice ?? "Apple 设备"} · ${settings.icloudLastSyncAt!.replaceFirst("T", " ").split(".").first}'
-                                    : (_icloudStatus?.hasCloudSnapshot == true
-                                        ? '检测到云端已有配置快照（来源：${_icloudStatus?.cloudDeviceName ?? "Apple 设备"}）'
-                                        : '保存任意配置时自动推送到 iCloud，新设备启动自动拉取'),
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  color: palette.textMuted,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        ShadSwitch(
-                          value: settings.icloudSyncEnabled,
-                          onChanged: (val) {
-                            ref.read(settingsProvider.notifier).updateMap({
-                              'icloud_sync_enabled': val.toString(),
-                            });
-                          },
-                        ),
-                      ],
-                    ),
+                  _buildLabeledInput(
+                    palette: palette,
+                    label: 'Readwise Access Token',
+                    controller: _readwiseTokenCtrl,
+                    placeholder: '粘贴来自 readwise.io/access_token 的密钥...',
+                    obscureText: _obscureReadwise,
+                    onToggleObscure: () =>
+                        setState(() => _obscureReadwise = !_obscureReadwise),
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 14),
                   Wrap(
                     spacing: 10,
                     runSpacing: 8,
+                    alignment: WrapAlignment.end,
                     children: [
                       ShadButton.outline(
                         size: ShadButtonSize.sm,
-                        enabled: !_isBusyIcloud,
-                        icon: _isBusyIcloud
+                        enabled: !_isTestingReadwise,
+                        icon: _isTestingReadwise
                             ? SizedBox(
                                 width: 13,
                                 height: 13,
@@ -2109,276 +2763,394 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                                   color: palette.accent,
                                 ),
                               )
-                            : const Icon(LucideIcons.cloudUpload, size: 14),
-                        onPressed: _pushToIcloudManual,
-                        child: const Text('立即推送配置至 iCloud'),
+                            : const Icon(LucideIcons.circleCheck, size: 14),
+                        onPressed: _testReadwiseToken,
+                        child: Text(
+                            _isTestingReadwise ? '正在验证...' : '验证 Readwise Token'),
                       ),
-                      ShadButton.outline(
+                      ShadButton(
                         size: ShadButtonSize.sm,
-                        enabled: !_isBusyIcloud,
-                        icon: const Icon(LucideIcons.cloudDownload, size: 14),
-                        onPressed: _pullFromIcloudManual,
-                        child: const Text('从 iCloud 拉取恢复'),
+                        enabled: !_isSavingApi,
+                        icon: const Icon(LucideIcons.save, size: 14),
+                        onPressed: _saveApiAndAiSettings,
+                        child: const Text('保存 Readwise 凭证'),
                       ),
                     ],
                   ),
                   _buildDiagnosticBanner(
                     palette: palette,
-                    text: _icloudBanner,
-                    isError: _icloudBannerIsError,
+                    text: _readwiseTestBanner,
+                    isError: _readwiseTestIsError,
                   ),
                 ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+
+        // Apple iCloud Bi-Directional Config Sync Card
+        if (isApple) ...[
+          _wrapSectionAnchor(
+            'acc_icloud',
+            FrostedShadCard(
+              palette: palette,
+              padding: const EdgeInsets.all(20),
+              title: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Icon(LucideIcons.cloud, size: 18, color: palette.accent),
+                  Text(
+                    'Apple iCloud 免密跨设备配置同步',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: (_icloudStatus?.isAvailable == true
+                              ? const Color(0xFF10B981)
+                              : palette.warning)
+                          .withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      _icloudStatus?.isAvailable == true
+                          ? '● iCloud 已就绪'
+                          : '○ 待连接 iCloud',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: _icloudStatus?.isAvailable == true
+                            ? (palette.isDark
+                                ? const Color(0xFF6EE7B7)
+                                : const Color(0xFF047857))
+                            : palette.warning,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              description: Text(
+                '在同一 Apple ID 下的 iPhone duo、iPad 与 Mac 间自动同步 Readwise Token、AI 模型配置、Tailscale 网关、OSS 密钥与阅读外观。',
+                style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.only(top: 14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: palette.surfaceElevated.withValues(alpha: 0.6),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: palette.border),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '自动双向同步配置',
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: palette.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  settings.icloudLastSyncAt != null
+                                      ? '最近同步：${settings.icloudLastDevice ?? "Apple 设备"} · ${settings.icloudLastSyncAt!.replaceFirst("T", " ").split(".").first}'
+                                      : (_icloudStatus?.hasCloudSnapshot == true
+                                          ? '检测到云端已有配置快照（来源：${_icloudStatus?.cloudDeviceName ?? "Apple 设备"}）'
+                                          : '保存任意配置时自动推送到 iCloud，新设备启动自动拉取'),
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: palette.textMuted,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          ShadSwitch(
+                            value: settings.icloudSyncEnabled,
+                            onChanged: (val) {
+                              ref.read(settingsProvider.notifier).updateMap({
+                                'icloud_sync_enabled': val.toString(),
+                              });
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 8,
+                      children: [
+                        ShadButton.outline(
+                          size: ShadButtonSize.sm,
+                          enabled: !_isBusyIcloud,
+                          icon: _isBusyIcloud
+                              ? SizedBox(
+                                  width: 13,
+                                  height: 13,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: palette.accent,
+                                  ),
+                                )
+                              : const Icon(LucideIcons.cloudUpload, size: 14),
+                          onPressed: _pushToIcloudManual,
+                          child: const Text('立即推送配置至 iCloud'),
+                        ),
+                        ShadButton.outline(
+                          size: ShadButtonSize.sm,
+                          enabled: !_isBusyIcloud,
+                          icon:
+                              const Icon(LucideIcons.cloudDownload, size: 14),
+                          onPressed: _pullFromIcloudManual,
+                          child: const Text('从 iCloud 拉取恢复'),
+                        ),
+                      ],
+                    ),
+                    _buildDiagnosticBanner(
+                      palette: palette,
+                      text: _icloudBanner,
+                      isError: _icloudBannerIsError,
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
           const SizedBox(height: 16),
         ],
 
-        FrostedShadCard(
-          palette: palette,
-          padding: const EdgeInsets.all(22),
-          title: Text(
-            'Readwise Reader 数据源凭证',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w700,
-              color: palette.textPrimary,
-            ),
-          ),
-          description: Text(
-            '用于十万级断点续传增量同步、保存网页链接、同步 RSS 订阅源目录以及双向回写划线批注。',
-            style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.only(top: 14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                _buildLabeledInput(
-                  palette: palette,
-                  label: 'Readwise Access Token',
-                  controller: _readwiseTokenCtrl,
-                  placeholder: '粘贴来自 readwise.io/access_token 的密钥...',
-                  obscureText: _obscureReadwise,
-                  onToggleObscure: () =>
-                      setState(() => _obscureReadwise = !_obscureReadwise),
-                ),
-                const SizedBox(height: 12),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: ShadButton.outline(
-                    size: ShadButtonSize.sm,
-                    enabled: !_isTestingReadwise,
-                    icon: _isTestingReadwise
-                        ? SizedBox(
-                            width: 13,
-                            height: 13,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: palette.accent,
-                            ),
-                          )
-                        : const Icon(LucideIcons.circleCheck, size: 14),
-                    onPressed: _testReadwiseToken,
-                    child: Text(_isTestingReadwise ? '正在验证...' : '验证 Readwise Token'),
-                  ),
-                ),
-                _buildDiagnosticBanner(
-                  palette: palette,
-                  text: _readwiseTestBanner,
-                  isError: _readwiseTestIsError,
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 16),
-        Consumer(
-          builder: (context, wRef, _) {
-            final ytSignedIn = wRef.watch(youtubeAccountSignedInProvider);
-            return FrostedShadCard(
-              palette: palette,
-              padding: const EdgeInsets.all(22),
-              title: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      'YouTube / 哔哩哔哩 会员免广告播放',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                        color: palette.textPrimary,
-                      ),
-                    ),
-                  ),
-                  if (ytSignedIn)
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 9, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF16A34A).withValues(alpha: 0.14),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: const Text(
-                        '✓ 已登录免广告',
+        _wrapSectionAnchor(
+          'acc_video',
+          Consumer(
+            builder: (context, wRef, _) {
+              final ytSignedIn = wRef.watch(youtubeAccountSignedInProvider);
+              return FrostedShadCard(
+                palette: palette,
+                padding: const EdgeInsets.all(22),
+                title: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'YouTube / 哔哩哔哩 会员免广告播放',
                         style: TextStyle(
-                          fontSize: 11.5,
+                          fontSize: 16,
                           fontWeight: FontWeight.w700,
-                          color: Color(0xFF16A34A),
+                          color: palette.textPrimary,
                         ),
                       ),
                     ),
+                    if (ytSignedIn)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 9, vertical: 3),
+                        decoration: BoxDecoration(
+                          color:
+                              const Color(0xFF16A34A).withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: const Text(
+                          '✓ 已登录免广告',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF16A34A),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                description: Text(
+                  '登录一次您的 Google / YouTube Premium 或哔哩哔哩大会员账号，本地安全沙盒持久保存登录态，阅读视频文章时自动享受无广告与高码率流畅观看。',
+                  style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 14),
+                  child: Wrap(
+                    spacing: 10,
+                    runSpacing: 8,
+                    children: [
+                      ShadButton(
+                        size: ShadButtonSize.sm,
+                        icon: const Icon(LucideIcons.tvMinimalPlay, size: 14),
+                        onPressed: () => showVideoAccountLoginSheet(
+                          context,
+                          wRef,
+                          initialProvider: 'youtube',
+                        ),
+                        child: Text(
+                          ytSignedIn ? '管理 YouTube 会员账号' : '登录 YouTube 会员账号',
+                        ),
+                      ),
+                      ShadButton.outline(
+                        size: ShadButtonSize.sm,
+                        icon: const Icon(LucideIcons.video, size: 14),
+                        onPressed: () => showVideoAccountLoginSheet(
+                          context,
+                          wRef,
+                          initialProvider: 'bilibili',
+                        ),
+                        child: const Text('登录哔哩哔哩大会员'),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ===========================================================================
+  // Unified AI Engine Tab: OpenAI/DeepSeek + Codex CLI + Vision Image Models
+  // ===========================================================================
+  Widget _buildAiEngineTab(ReaderPalette palette, AppSettings settings) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _wrapSectionAnchor(
+          'ai_llm',
+          FrostedShadCard(
+            palette: palette,
+            padding: const EdgeInsets.all(22),
+            title: Text(
+              'OpenAI / DeepSeek 兼容推理引擎',
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+                color: palette.textPrimary,
+              ),
+            ),
+            description: Text(
+              '驱动内置阅读导师对话、AI 深度解读博客生成、移动端兜底推理以及视频时间轴中英双语翻译。',
+              style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.only(top: 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _buildLabeledInput(
+                    palette: palette,
+                    label: 'AI API Key',
+                    controller: _openaiKeyCtrl,
+                    placeholder: 'sk-...',
+                    obscureText: _obscureOpenai,
+                    onToggleObscure: () =>
+                        setState(() => _obscureOpenai = !_obscureOpenai),
+                  ),
+                  const SizedBox(height: 14),
+                  _buildLabeledInput(
+                    palette: palette,
+                    label: 'API Base URL',
+                    controller: _openaiBaseUrlCtrl,
+                    placeholder: 'https://api.openai.com/v1',
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      _buildPresetPill(
+                        palette: palette,
+                        label: 'OpenAI 官方端点',
+                        active: _openaiBaseUrlCtrl.text.trim() ==
+                            'https://api.openai.com/v1',
+                        onTap: () => setState(() => _openaiBaseUrlCtrl.text =
+                            'https://api.openai.com/v1'),
+                      ),
+                      _buildPresetPill(
+                        palette: palette,
+                        label: 'DeepSeek 官方端点',
+                        active: _openaiBaseUrlCtrl.text.trim() ==
+                            'https://api.deepseek.com/v1',
+                        onTap: () => setState(() {
+                          _openaiBaseUrlCtrl.text =
+                              'https://api.deepseek.com/v1';
+                        }),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  AiModelCombobox(
+                    palette: palette,
+                    modelController: _openaiModelCtrl,
+                    baseUrlController: _openaiBaseUrlCtrl,
+                    apiKeyController: _openaiKeyCtrl,
+                    onModelSelected: (_) {
+                      if (_aiTestBanner != null) {
+                        setState(() => _aiTestBanner = null);
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 20),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 10,
+                    alignment: WrapAlignment.end,
+                    children: [
+                      ShadButton.outline(
+                        enabled: !_isTestingAi,
+                        icon: _isTestingAi
+                            ? SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: palette.accent,
+                                ),
+                              )
+                            : const Icon(LucideIcons.zap, size: 15),
+                        onPressed: _testAiModelConnection,
+                        child: Text(_isTestingAi ? '正在探测模型...' : '测试 AI 模型连接'),
+                      ),
+                      ShadButton(
+                        enabled: !_isSavingApi,
+                        icon: const Icon(LucideIcons.save, size: 15),
+                        onPressed: _saveApiAndAiSettings,
+                        child: const Text('保存推理引擎配置'),
+                      ),
+                    ],
+                  ),
+                  _buildDiagnosticBanner(
+                    palette: palette,
+                    text: _aiTestBanner,
+                    isError: _aiTestIsError,
+                  ),
                 ],
               ),
-              description: Text(
-                '登录一次您的 Google / YouTube Premium 或哔哩哔哩大会员账号，本地安全沙盒持久保存登录态，阅读视频文章时自动享受无广告与高码率流畅观看。',
-                style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.only(top: 14),
-                child: Wrap(
-                  spacing: 10,
-                  runSpacing: 8,
-                  children: [
-                    ShadButton(
-                      size: ShadButtonSize.sm,
-                      icon: const Icon(LucideIcons.tvMinimalPlay, size: 14),
-                      onPressed: () => showVideoAccountLoginSheet(
-                        context,
-                        wRef,
-                        initialProvider: 'youtube',
-                      ),
-                      child: Text(
-                        ytSignedIn ? '管理 YouTube 会员账号' : '登录 YouTube 会员账号',
-                      ),
-                    ),
-                    ShadButton.outline(
-                      size: ShadButtonSize.sm,
-                      icon: const Icon(LucideIcons.video, size: 14),
-                      onPressed: () => showVideoAccountLoginSheet(
-                        context,
-                        wRef,
-                        initialProvider: 'bilibili',
-                      ),
-                      child: const Text('登录哔哩哔哩大会员'),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
+            ),
+          ),
         ),
         const SizedBox(height: 16),
-        FrostedShadCard(
-          palette: palette,
-          padding: const EdgeInsets.all(22),
-          title: Text(
-            'OpenAI / DeepSeek 兼容推理引擎',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w700,
-              color: palette.textPrimary,
-            ),
-          ),
-          description: Text(
-            '驱动 GhostReader 阅读导师对话、AI 深度解读博客生成以及视频时间轴中英双语翻译。',
-            style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.only(top: 14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                _buildLabeledInput(
-                  palette: palette,
-                  label: 'AI API Key',
-                  controller: _openaiKeyCtrl,
-                  placeholder: 'sk-...',
-                  obscureText: _obscureOpenai,
-                  onToggleObscure: () =>
-                      setState(() => _obscureOpenai = !_obscureOpenai),
-                ),
-                const SizedBox(height: 14),
-                _buildLabeledInput(
-                  palette: palette,
-                  label: 'API Base URL',
-                  controller: _openaiBaseUrlCtrl,
-                  placeholder: 'https://api.openai.com/v1',
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: [
-                    _buildPresetPill(
-                      palette: palette,
-                      label: 'OpenAI 官方端点',
-                      active: _openaiBaseUrlCtrl.text.trim() ==
-                          'https://api.openai.com/v1',
-                      onTap: () => setState(() => _openaiBaseUrlCtrl.text =
-                          'https://api.openai.com/v1'),
-                    ),
-                    _buildPresetPill(
-                      palette: palette,
-                      label: 'DeepSeek 官方端点',
-                      active: _openaiBaseUrlCtrl.text.trim() ==
-                          'https://api.deepseek.com/v1',
-                      onTap: () => setState(() {
-                        _openaiBaseUrlCtrl.text =
-                            'https://api.deepseek.com/v1';
-                      }),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                AiModelCombobox(
-                  palette: palette,
-                  modelController: _openaiModelCtrl,
-                  baseUrlController: _openaiBaseUrlCtrl,
-                  apiKeyController: _openaiKeyCtrl,
-                  onModelSelected: (_) {
-                    if (_aiTestBanner != null) {
-                      setState(() => _aiTestBanner = null);
-                    }
-                  },
-                ),
-                const SizedBox(height: 20),
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 10,
-                  alignment: WrapAlignment.end,
-                  children: [
-                    ShadButton.outline(
-                      enabled: !_isTestingAi,
-                      icon: _isTestingAi
-                          ? SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: palette.accent,
-                              ),
-                            )
-                          : const Icon(LucideIcons.zap, size: 15),
-                      onPressed: _testAiModelConnection,
-                      child: Text(_isTestingAi ? '正在探测模型...' : '测试 AI 模型连接'),
-                    ),
-                    ShadButton(
-                      enabled: !_isSavingApi,
-                      icon: const Icon(LucideIcons.save, size: 15),
-                      onPressed: _saveApiAndAiSettings,
-                      child: const Text('保存 API 与 AI 引擎配置'),
-                    ),
-                  ],
-                ),
-                _buildDiagnosticBanner(
-                  palette: palette,
-                  text: _aiTestBanner,
-                  isError: _aiTestIsError,
-                ),
-              ],
-            ),
-          ),
+        AgentSettingsTab(
+          key: const ValueKey('settings_panel_ai_codex_vision'),
+          mode: AgentSettingsPanelMode.aiCodexAndVision,
+          wrapSection: _wrapSectionAnchor,
+          sharedOpenaiBaseUrlCtrl: _openaiBaseUrlCtrl,
+          sharedOpenaiApiKeyCtrl: _openaiKeyCtrl,
         ),
       ],
     );
@@ -2423,10 +3195,12 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           ),
 
         // AES-256-GCM Vault Card
-        FrostedShadCard(
-          palette: palette,
-          padding: const EdgeInsets.all(22),
-          title: Row(
+        _wrapSectionAnchor(
+          'vault_e2ee',
+          FrostedShadCard(
+            palette: palette,
+            padding: const EdgeInsets.all(22),
+            title: Row(
             children: [
               Icon(LucideIcons.lockKeyhole, size: 18, color: palette.accent),
               const SizedBox(width: 8),
@@ -2489,14 +3263,17 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             ),
           ),
         ),
+        ),
 
         const SizedBox(height: 16),
 
         // Aliyun OSS Connection Card
-        FrostedShadCard(
-          palette: palette,
-          padding: const EdgeInsets.all(22),
-          title: Text(
+        _wrapSectionAnchor(
+          'vault_oss',
+          FrostedShadCard(
+            palette: palette,
+            padding: const EdgeInsets.all(22),
+            title: Text(
             '阿里云 OSS 对象存储连接参数',
             style: TextStyle(
               fontSize: 16,
@@ -2657,6 +3434,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             ),
           ),
         ),
+        ),
       ],
     );
   }
@@ -2678,10 +3456,12 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         // Live 100k+ Engine Stats Dashboard
-        FrostedShadCard(
-          palette: palette,
-          padding: const EdgeInsets.all(22),
-          title: Text(
+        _wrapSectionAnchor(
+          'storage_stats',
+          FrostedShadCard(
+            palette: palette,
+            padding: const EdgeInsets.all(22),
+            title: Text(
             'Rust SQLite WAL + Zstd 十万级存储引擎实时看板',
             style: TextStyle(
               fontSize: 16,
@@ -2759,14 +3539,17 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             ),
           ),
         ),
+        ),
 
         const SizedBox(height: 16),
 
         // Storage Quota & Sync Hygiene Switches
-        FrostedShadCard(
-          palette: palette,
-          padding: const EdgeInsets.all(22),
-          title: Text(
+        _wrapSectionAnchor(
+          'storage_quota',
+          FrostedShadCard(
+            palette: palette,
+            padding: const EdgeInsets.all(22),
+            title: Text(
             '缓存配额与纯净云端同步策略',
             style: TextStyle(
               fontSize: 16,
@@ -2860,14 +3643,17 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             ),
           ),
         ),
+        ),
 
         const SizedBox(height: 16),
 
         // One-Click Lossless Legacy SQLite Migration Card
-        FrostedShadCard(
-          palette: palette,
-          padding: const EdgeInsets.all(22),
-          title: Row(
+        _wrapSectionAnchor(
+          'storage_migrate',
+          FrostedShadCard(
+            palette: palette,
+            padding: const EdgeInsets.all(22),
+            title: Row(
             children: [
               Icon(LucideIcons.folderSync, size: 18, color: palette.accent),
               const SizedBox(width: 8),
@@ -2946,6 +3732,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
               ],
             ),
           ),
+        ),
         ),
       ],
     );
@@ -3079,18 +3866,26 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         // Museum Masterpiece & Optical Frosted Glass Studio
-        _buildMasterpieceGalleryCard(palette, settings),
-        const SizedBox(height: 16),
-
-        // Home Gallery Column Layout Configurator
-        _buildHomeGalleryColumnsCard(palette, settings),
+        _wrapSectionAnchor(
+          'app_gallery',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildMasterpieceGalleryCard(palette, settings),
+              const SizedBox(height: 16),
+              _buildHomeGalleryColumnsCard(palette, settings),
+            ],
+          ),
+        ),
         const SizedBox(height: 16),
 
         // 4 Signature Theme Cards
-        FrostedShadCard(
-          palette: palette,
-          padding: const EdgeInsets.all(22),
-          title: Text(
+        _wrapSectionAnchor(
+          'app_theme',
+          FrostedShadCard(
+            palette: palette,
+            padding: const EdgeInsets.all(22),
+            title: Text(
             '四套全场景阅读主题',
             style: TextStyle(
               fontSize: 16,
@@ -3199,14 +3994,17 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             ),
           ),
         ),
+        ),
 
         const SizedBox(height: 16),
 
         // Typography & TTS Speed Sliders + Mobile Taptic Feedback Toggle
-        FrostedShadCard(
-          palette: palette,
-          padding: const EdgeInsets.all(22),
-          title: Text(
+        _wrapSectionAnchor(
+          'app_typo',
+          FrostedShadCard(
+            palette: palette,
+            padding: const EdgeInsets.all(22),
+            title: Text(
             '字体排版、触觉反馈与后台听书语速',
             style: TextStyle(
               fontSize: 16,
@@ -3399,11 +4197,15 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             ),
           ),
         ),
+        ),
 
         const SizedBox(height: 18),
 
         // 3. Human-Like Neural Audiobook TTS Engine Card
-        _buildNeuralTtsEngineCard(palette, settings),
+        _wrapSectionAnchor(
+          'app_tts',
+          _buildNeuralTtsEngineCard(palette, settings),
+        ),
       ],
     );
   }

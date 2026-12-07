@@ -62,17 +62,7 @@ pub fn augmented_desktop_path() -> String {
     extras.join(":")
 }
 
-pub fn resolve_codex_binary(settings: &AppSettings) -> Option<PathBuf> {
-    if let Some(ref custom) = settings.codex_cli_path {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-    }
-
+pub fn auto_detect_system_codex_binary() -> Option<PathBuf> {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         let home = std::env::var("HOME")
@@ -81,11 +71,15 @@ pub fn resolve_codex_binary(settings: &AppSettings) -> Option<PathBuf> {
         let mut candidates = vec![
             PathBuf::from("/opt/homebrew/bin/codex"),
             PathBuf::from("/usr/local/bin/codex"),
+            PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
         ];
         if !home.is_empty() {
             candidates.push(PathBuf::from(format!("{home}/.cargo/bin/codex")));
             candidates.push(PathBuf::from(format!("{home}/.local/bin/codex")));
             candidates.push(PathBuf::from(format!("{home}/.npm-global/bin/codex")));
+            candidates.push(PathBuf::from(format!("{home}/.volta/bin/codex")));
+            candidates.push(PathBuf::from(format!("{home}/.bun/bin/codex")));
+            candidates.push(PathBuf::from(format!("{home}/.nvm/current/bin/codex")));
             #[cfg(target_os = "windows")]
             {
                 if let Ok(appdata) = std::env::var("APPDATA") {
@@ -99,31 +93,182 @@ pub fn resolve_codex_binary(settings: &AppSettings) -> Option<PathBuf> {
                 return Some(c);
             }
         }
-        // Check PATH segments
         let sep = if cfg!(target_os = "windows") { ';' } else { ':' };
-        if let Ok(path_var) = std::env::var("PATH") {
-            for dir in path_var.split(sep) {
-                if dir.is_empty() {
-                    continue;
+        let aug_path = augmented_desktop_path();
+        for dir in aug_path.split(sep) {
+            if dir.is_empty() {
+                continue;
+            }
+            let bin_name = if cfg!(target_os = "windows") {
+                "codex.cmd"
+            } else {
+                "codex"
+            };
+            let p = Path::new(dir).join(bin_name);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        if let Ok(out) = std::process::Command::new("which")
+            .arg("codex")
+            .env("PATH", &aug_path)
+            .output()
+        {
+            if out.status.success() {
+                let found = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !found.is_empty() {
+                    let p = PathBuf::from(found);
+                    if p.exists() {
+                        return Some(p);
+                    }
                 }
-                let bin_name = if cfg!(target_os = "windows") {
-                    "codex.cmd"
-                } else {
-                    "codex"
-                };
-                let p = Path::new(dir).join(bin_name);
-                if p.exists() {
-                    return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_codex_binary(settings: &AppSettings) -> Option<PathBuf> {
+    if let Some(ref custom) = settings.codex_cli_path {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    auto_detect_system_codex_binary()
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn is_cli_unsupported_desktop_slug(slug: &str) -> bool {
+    let low = slug.trim().to_lowercase();
+    low.starts_with("gpt-6.2") || low.starts_with("gpt-6.1")
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn list_local_codex_models_catalog() -> (Vec<Value>, Option<String>, Option<String>) {
+    let mut cfg_model: Option<String> = None;
+    let mut out_models: Vec<Value> = Vec::new();
+
+    if let Some(dir) = codex_home_dir() {
+        if let Ok(raw_cfg) = std::fs::read_to_string(dir.join("config.toml")) {
+            for line in raw_cfg.lines() {
+                let t = line.trim();
+                if t.starts_with('[') {
+                    break;
+                }
+                if let Some(rest) = t.strip_prefix("model") {
+                    let rest = rest.trim_start();
+                    if let Some(val) = rest.strip_prefix('=') {
+                        let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+                        if !cleaned.is_empty() {
+                            cfg_model = Some(cleaned.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let cache_path = dir.join("models_cache.json");
+        if let Ok(raw_cache) = std::fs::read_to_string(cache_path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw_cache) {
+                if let Some(arr) = val.get("models").and_then(|m| m.as_array()) {
+                    for m in arr {
+                        let slug = m
+                            .get("slug")
+                            .or_else(|| m.get("id"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default();
+                        if slug.is_empty() || is_cli_unsupported_desktop_slug(&slug) {
+                            continue;
+                        }
+                        let display_name = m
+                            .get("display_name")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| slug.clone());
+                        let description = m
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default();
+                        let visibility = m
+                            .get("visibility")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("list")
+                            .to_string();
+                        let priority = m.get("priority").and_then(|v| v.as_i64()).unwrap_or(99);
+                        out_models.push(json!({
+                            "id": slug,
+                            "display_name": display_name,
+                            "description": description,
+                            "visibility": visibility,
+                            "priority": priority,
+                        }));
+                    }
                 }
             }
         }
     }
 
-    None
+    let mut effective_default: Option<String> = None;
+    if !out_models.is_empty() {
+        let slugs: Vec<String> = out_models
+            .iter()
+            .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .collect();
+        if let Some(ref cm) = cfg_model {
+            if !is_cli_unsupported_desktop_slug(cm) && slugs.iter().any(|s| s == cm) {
+                effective_default = Some(cm.clone());
+            }
+        }
+        if effective_default.is_none() {
+            for s in &slugs {
+                let low = s.to_lowercase();
+                if !low.contains("reserve")
+                    && !low.contains("review")
+                    && !is_cli_unsupported_desktop_slug(s)
+                {
+                    effective_default = Some(s.clone());
+                    break;
+                }
+            }
+        }
+        if effective_default.is_none() {
+            effective_default = slugs.into_iter().next();
+        }
+    } else {
+        effective_default = Some("gpt-6-astra".to_string());
+        for (id, name, desc) in [
+            ("gpt-6-astra", "GPT-6-Astra", "深度复杂推理与内置 image-2 生图"),
+            ("gpt-5.6-sol", "GPT-5.6-Sol", "高速主力日常与编码推理模型"),
+            ("gpt-5.6-luna", "GPT-5.6-Luna", "轻量极速响应模型"),
+            ("o3", "OpenAI o3", "高阶逻辑推演模型"),
+        ] {
+            out_models.push(json!({
+                "id": id,
+                "display_name": name,
+                "description": desc,
+                "visibility": "list",
+                "priority": 50,
+            }));
+        }
+    }
+
+    (out_models, effective_default, cfg_model)
 }
 
 /// Inspects local Codex CLI availability, version, configured MCP servers, and Readwise MCP status.
 pub async fn probe_codex_environment(db_path: &Path) -> Result<Value> {
+    probe_codex_environment_ex(db_path, false).await
+}
+
+pub async fn probe_codex_environment_ex(db_path: &Path, force_auto_detect: bool) -> Result<Value> {
     let settings = {
         let conn = open_db(db_path)?;
         get_settings(&conn)?
@@ -131,9 +276,14 @@ pub async fn probe_codex_environment(db_path: &Path) -> Result<Value> {
 
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
-        let beacon = fetch_mac_beacon_fast(&settings).await;
+        let _ = force_auto_detect;
+        let beacon = if settings.oss_relay_enabled {
+            fetch_mac_beacon_fast(&settings).await
+        } else {
+            None
+        };
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let (beacon_urls, beacon_token, oss_relay_online, mac_last_seen_secs) =
+        let (beacon_urls, beacon_ts_urls, beacon_token, beacon_models, beacon_def_model, oss_relay_online, mac_last_seen_secs) =
             if let Some(ref b) = beacon {
                 let ts = b
                     .get("updated_at_ms")
@@ -150,6 +300,16 @@ pub async fn probe_codex_environment(db_path: &Path) -> Result<Value> {
                     .map(|arr| {
                         arr.iter()
                             .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty() && !s.contains("198.18.") && !s.contains("198.19."))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let ts_urls: Vec<String> = b
+                    .get("tailscale_urls")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
                             .filter(|s| !s.is_empty())
                             .collect()
                     })
@@ -159,22 +319,37 @@ pub async fn probe_codex_environment(db_path: &Path) -> Result<Value> {
                     .and_then(|v| v.as_str())
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
-                (urls, tok, codex_ok && age_ms <= 55_000, Some(age_ms / 1000))
+                let models = b
+                    .get("codex_models")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let def_mod = b
+                    .get("effective_default_model")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                (urls, ts_urls, tok, models, def_mod, codex_ok && age_ms <= 55_000, Some(age_ms / 1000))
             } else {
-                (Vec::new(), None, false, None)
+                (Vec::new(), Vec::new(), None, Vec::new(), None, false, None)
             };
 
-        // Persist newly discovered LAN URL & token locally so offline/fast boots have them cached immediately
-        if !beacon_urls.is_empty() || beacon_token.is_some() {
+        // Persist newly discovered LAN/Tailscale URL & token locally (and heal stale 198.18.x TUN URLs!)
+        if !beacon_urls.is_empty() || !beacon_ts_urls.is_empty() || beacon_token.is_some() {
             let mut updates = HashMap::new();
+            let cur_mob = settings.mobile_gateway_url.as_deref().unwrap_or("").trim();
+            if cur_mob.is_empty() || cur_mob.contains("198.18.") || cur_mob.contains("198.19.") {
+                if let Some(u) = beacon_urls.first().or_else(|| beacon_ts_urls.first()) {
+                    updates.insert("mobile_gateway_url".to_string(), u.clone());
+                }
+            }
             if settings
-                .mobile_gateway_url
+                .tailscale_gateway_url
                 .as_deref()
                 .map(|s| s.trim().is_empty())
                 .unwrap_or(true)
             {
-                if let Some(u) = beacon_urls.first() {
-                    updates.insert("mobile_gateway_url".to_string(), u.clone());
+                if let Some(tsu) = beacon_ts_urls.first() {
+                    updates.insert("tailscale_gateway_url".to_string(), tsu.clone());
                 }
             }
             if settings
@@ -195,21 +370,25 @@ pub async fn probe_codex_environment(db_path: &Path) -> Result<Value> {
         }
 
         let mut candidates = Vec::new();
-        if let Some(u) = settings
-            .mobile_gateway_url
-            .as_deref()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            candidates.push(u);
+        for opt_u in [&settings.tailscale_gateway_url, &settings.mobile_gateway_url] {
+            if let Some(u) = opt_u
+                .as_deref()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.contains("198.18.") && !s.contains("198.19."))
+            {
+                if !candidates.contains(&u) {
+                    candidates.push(u);
+                }
+            }
         }
-        for u in &beacon_urls {
+        for u in beacon_urls.iter().chain(beacon_ts_urls.iter()) {
             if !candidates.contains(u) {
                 candidates.push(u.clone());
             }
         }
 
         let mut gw_reachable = false;
+        let mut active_channel = "offline";
         let mut active_lan_url: Option<String> = candidates.first().cloned();
         if !candidates.is_empty() {
             if let Ok(fast_client) = Client::builder()
@@ -223,21 +402,35 @@ pub async fn probe_codex_environment(db_path: &Path) -> Result<Value> {
                         if resp.status().is_success() {
                             gw_reachable = true;
                             active_lan_url = Some(cand.clone());
+                            active_channel = if is_tailscale_endpoint(cand) {
+                                "tailscale_direct"
+                            } else {
+                                "lan_direct"
+                            };
                             break;
                         }
                     }
                 }
             }
         }
+        if !gw_reachable && oss_relay_online && settings.oss_relay_enabled {
+            active_channel = "oss_relay";
+        }
 
         return Ok(json!({
             "is_desktop": false,
             "codex_available": false,
-            "mobile_gateway_configured": !candidates.is_empty() || oss_config_from_settings(&settings).is_ok(),
+            "mobile_gateway_configured": !candidates.is_empty() || (settings.oss_relay_enabled && oss_config_from_settings(&settings).is_ok()),
             "mobile_gateway_reachable": gw_reachable,
-            "oss_relay_online": oss_relay_online,
+            "active_channel": active_channel,
+            "oss_relay_online": oss_relay_online && settings.oss_relay_enabled,
+            "oss_relay_configured": oss_config_from_settings(&settings).is_ok(),
             "discovered_lan_url": active_lan_url,
+            "gateway_lan_urls": beacon_urls,
+            "gateway_tailscale_urls": beacon_ts_urls,
             "mac_last_seen_secs": mac_last_seen_secs,
+            "codex_models": beacon_models,
+            "effective_default_model": beacon_def_model,
             "builtin_ai_ready": settings.openai_api_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false),
             "readwise_mcp_registered": false,
             "mcp_servers": [],
@@ -246,16 +439,36 @@ pub async fn probe_codex_environment(db_path: &Path) -> Result<Value> {
 
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
-        let Some(bin) = resolve_codex_binary(&settings) else {
+        let auto_bin = auto_detect_system_codex_binary();
+        let resolved_bin = if force_auto_detect {
+            auto_bin.clone()
+        } else {
+            resolve_codex_binary(&settings)
+        };
+        let (codex_models, effective_default_model, config_toml_model) =
+            list_local_codex_models_catalog();
+        let port = settings.desktop_gateway_port.clamp(1024, 65535);
+        let (lan_urls, tailscale_urls, tailscale_dns_name) = detect_network_endpoints(port);
+
+        let Some(bin) = resolved_bin else {
             return Ok(json!({
                 "is_desktop": true,
                 "codex_available": false,
                 "codex_path": null,
+                "auto_detected_codex_path": auto_bin.map(|p| p.display().to_string()),
                 "version": null,
+                "codex_models": codex_models,
+                "effective_default_model": effective_default_model,
+                "config_toml_model": config_toml_model,
                 "readwise_mcp_registered": false,
                 "mcp_servers": [],
                 "builtin_ai_ready": settings.openai_api_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false),
                 "gateway_running": is_desktop_gateway_running(),
+                "gateway_lan_urls": lan_urls,
+                "gateway_tailscale_urls": tailscale_urls,
+                "tailscale_dns_name": tailscale_dns_name,
+                "oss_relay_configured": oss_config_from_settings(&settings).is_ok(),
+                "oss_relay_enabled": settings.oss_relay_enabled,
             }));
         };
 
@@ -308,19 +521,24 @@ pub async fn probe_codex_environment(db_path: &Path) -> Result<Value> {
             }
         }
 
-        let port = settings.desktop_gateway_port.clamp(1024, 65535);
-        let lan_urls = detect_local_ipv4_urls(port);
         Ok(json!({
             "is_desktop": true,
             "codex_available": true,
             "codex_path": bin.display().to_string(),
+            "auto_detected_codex_path": auto_bin.map(|p| p.display().to_string()),
             "version": version,
+            "codex_models": codex_models,
+            "effective_default_model": effective_default_model,
+            "config_toml_model": config_toml_model,
             "readwise_mcp_registered": readwise_registered,
             "mcp_servers": mcp_servers,
             "builtin_ai_ready": settings.openai_api_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false),
             "gateway_running": is_desktop_gateway_running(),
             "gateway_lan_urls": lan_urls,
+            "gateway_tailscale_urls": tailscale_urls,
+            "tailscale_dns_name": tailscale_dns_name,
             "oss_relay_configured": oss_config_from_settings(&settings).is_ok(),
+            "oss_relay_enabled": settings.oss_relay_enabled,
         }))
     }
 }
@@ -417,6 +635,222 @@ pub async fn run_codex_exec_stream<F>(
 where
     F: FnMut(Value),
 {
+    let primary_model = resolve_effective_codex_model(settings);
+    match run_codex_exec_once(
+        db_path,
+        settings,
+        prompt,
+        allow_sandbox_write,
+        false,
+        primary_model.as_deref(),
+        output_schema_json,
+        cancel.clone(),
+        &mut on_event,
+    )
+    .await
+    {
+        Ok((out, _, _)) => Ok(out),
+        Err(e) => {
+            let msg = e.to_string();
+            if !cancel.load(Ordering::Relaxed)
+                && (msg.contains("not supported when using Codex")
+                    || msg.contains("model_not_in_accessible_catalog")
+                    || msg.contains("model_not_found"))
+            {
+                for fallback_slug in ["gpt-6-astra", "gpt-5.6-sol"] {
+                    if primary_model.as_deref() == Some(fallback_slug) {
+                        continue;
+                    }
+                    if let Ok((out, _, _)) = run_codex_exec_once(
+                        db_path,
+                        settings,
+                        prompt,
+                        allow_sandbox_write,
+                        false,
+                        Some(fallback_slug),
+                        output_schema_json,
+                        cancel.clone(),
+                        &mut on_event,
+                    )
+                    .await
+                    {
+                        return Ok(out);
+                    }
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub async fn run_codex_native_image_gen<F>(
+    db_path: &Path,
+    settings: &AppSettings,
+    target_png_path: &Path,
+    image_prompt: &str,
+    cancel: Arc<AtomicBool>,
+    mut on_event: F,
+) -> Result<(PathBuf, String)>
+where
+    F: FnMut(Value),
+{
+    let started_sys = std::time::SystemTime::now();
+    let composite_instruction = format!(
+        "You MUST generate ONE polished raster image right now using your built-in `image_gen` (`image_gen.imagegen`) tool.\n\
+         STRICT RULES:\n\
+         1. Call the built-in `image_gen` tool directly (`transparent_background: false`). Do NOT output SVG/HTML/ASCII, do NOT use Python PIL/matplotlib, and do NOT ask clarifying questions.\n\
+         2. Pass this structured image prompt to `image_gen`:\n\
+         ---\n\
+         {image_prompt}\n\
+         ---\n\
+         3. After `image_gen` finishes, if the generated PNG exists under `$HOME/.codex/generated_images/`, copy it to `{}` (or simply finish and reply with a short confirmation).\n",
+        target_png_path.display()
+    );
+
+    let primary_model = resolve_effective_codex_model(settings);
+    let mut candidate_models: Vec<Option<String>> = vec![primary_model.clone()];
+    for fb in ["gpt-6-astra", "gpt-5.6-sol"] {
+        if primary_model.as_deref() != Some(fb) {
+            candidate_models.push(Some(fb.to_string()));
+        }
+    }
+
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut captured_thread_id: Option<String> = None;
+    let mut captured_revised: Option<String> = None;
+
+    for (idx, m_opt) in candidate_models.iter().enumerate() {
+        match run_codex_exec_once(
+            db_path,
+            settings,
+            &composite_instruction,
+            true,
+            true,
+            m_opt.as_deref(),
+            None,
+            cancel.clone(),
+            &mut on_event,
+        )
+        .await
+        {
+            Ok((_, tid, rev)) => {
+                captured_thread_id = tid;
+                captured_revised = rev;
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let is_model_err = msg.contains("not supported when using Codex")
+                    || msg.contains("model_not_in_accessible_catalog")
+                    || msg.contains("model_not_found");
+                last_err = Some(e);
+                if cancel.load(Ordering::Relaxed) || (!is_model_err && idx == 0) {
+                    // Still check if image was already written before stopping!
+                    break;
+                }
+            }
+        }
+    }
+
+    // 1. Check if Codex already copied the PNG directly to `target_png_path`
+    if target_png_path.exists() {
+        if let Ok(meta) = std::fs::metadata(target_png_path) {
+            if meta.len() > 4096 {
+                return Ok((
+                    target_png_path.to_path_buf(),
+                    captured_revised.unwrap_or_else(|| image_prompt.to_string()),
+                ));
+            }
+        }
+    }
+
+    // 2. Check `$CODEX_HOME/generated_images/<thread_id>/*.png` (exact match for this thread!)
+    if let Some(dir) = codex_home_dir() {
+        let gen_root = dir.join("generated_images");
+        if let Some(ref tid) = captured_thread_id {
+            let thread_dir = gen_root.join(tid);
+            if let Some(found) = find_newest_png_in_dir(&thread_dir, None) {
+                std::fs::copy(&found, target_png_path)?;
+                return Ok((
+                    target_png_path.to_path_buf(),
+                    captured_revised.unwrap_or_else(|| image_prompt.to_string()),
+                ));
+            }
+        }
+        // 3. Fallback scan: any PNG under `$CODEX_HOME/generated_images/*/*.png` modified after `started_sys`
+        if let Ok(subdirs) = std::fs::read_dir(&gen_root) {
+            let mut newest_any: Option<(std::time::SystemTime, PathBuf)> = None;
+            for entry in subdirs.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    if let Some(cand) = find_newest_png_in_dir(&p, Some(started_sys)) {
+                        if let Ok(mt) = std::fs::metadata(&cand).and_then(|m| m.modified()) {
+                            if newest_any.as_ref().map(|(t, _)| mt > *t).unwrap_or(true) {
+                                newest_any = Some((mt, cand));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((_, best_png)) = newest_any {
+                std::fs::copy(&best_png, target_png_path)?;
+                return Ok((
+                    target_png_path.to_path_buf(),
+                    captured_revised.unwrap_or_else(|| image_prompt.to_string()),
+                ));
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow!("Codex image-2 未生成 PNG 文件，请确认本机 Codex 登录状态有效")))
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn find_newest_png_in_dir(
+    dir: &Path,
+    min_mtime: Option<std::time::SystemTime>,
+) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("png")) != Some(true) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&p) else { continue };
+        if meta.len() < 4096 {
+            continue;
+        }
+        let Ok(mtime) = meta.modified() else { continue };
+        if let Some(min_t) = min_mtime {
+            if mtime + std::time::Duration::from_secs(2) < min_t {
+                continue;
+            }
+        }
+        if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+            best = Some((mtime, p));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn run_codex_exec_once<F>(
+    db_path: &Path,
+    settings: &AppSettings,
+    prompt: &str,
+    allow_sandbox_write: bool,
+    enable_image_gen: bool,
+    model_override: Option<&str>,
+    output_schema_json: Option<&Value>,
+    cancel: Arc<AtomicBool>,
+    on_event: &mut F,
+) -> Result<(AgentExecutionOutput, Option<String>, Option<String>)>
+where
+    F: FnMut(Value),
+{
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let bin = resolve_codex_binary(settings)
@@ -434,14 +868,13 @@ where
 
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.arg("exec")
-        .arg("--ephemeral")
         .arg("--skip-git-repo-check")
         .arg("--ignore-user-config")
         .arg("--json")
         .arg("-C")
         .arg(&sandbox_dir)
         .arg("-s")
-        .arg(if allow_sandbox_write {
+        .arg(if allow_sandbox_write || enable_image_gen {
             "workspace-write"
         } else {
             "read-only"
@@ -449,18 +882,26 @@ where
         .arg("-o")
         .arg(&out_msg_file);
 
-    if is_readwise_mcp_in_codex_config() {
+    if !enable_image_gen {
+        cmd.arg("--ephemeral");
+    } else {
+        cmd.arg("--enable").arg("image_generation");
+        if let Some(ch) = codex_home_dir() {
+            cmd.arg("--add-dir").arg(ch.join("generated_images"));
+        }
+    }
+
+    if !enable_image_gen && is_readwise_mcp_in_codex_config() {
         cmd.arg("-c")
             .arg("mcp_servers.readwise.url=\"https://mcp2.readwise.io/mcp\"");
     }
 
-    if let Some(effective_model) = resolve_effective_codex_model(settings) {
-        cmd.arg("-m").arg(effective_model);
+    if let Some(m) = model_override.filter(|s| !s.trim().is_empty()) {
+        cmd.arg("-m").arg(m);
     }
     if let Some(ref sf) = schema_file {
         cmd.arg("--output-schema").arg(sf);
     }
-    // Read prompt from stdin (`-`) so arbitrarily large article contexts never hit OS ARG_MAX limits!
     cmd.arg("-");
 
     cmd.env("PATH", augmented_desktop_path())
@@ -487,19 +928,26 @@ where
     let mut tool_steps: Vec<AgentToolStep> = Vec::new();
     let mut accumulated_text = String::new();
     let mut fatal_turn_error: Option<String> = None;
+    let mut thread_id: Option<String> = None;
+    let mut revised_image_prompt: Option<String> = None;
     let started_at = Instant::now();
 
+    let model_tag = model_override.unwrap_or("auto");
     let init_step = AgentToolStep {
         step_id: "codex_boot".to_string(),
         tool_name: "codex_cli".to_string(),
-        label: format!(
-            "已唤醒本机 Codex 智能体（{}沙盒）",
-            if allow_sandbox_write {
-                "专属目录可写"
-            } else {
-                "严格只读"
-            }
-        ),
+        label: if enable_image_gen {
+            format!("🤖 已唤醒本机 Codex 智能体 ({model_tag} · 原生 image-2 生图引擎)")
+        } else {
+            format!(
+                "🤖 已唤醒本机 Codex 智能体 ({model_tag} · {}沙盒)",
+                if allow_sandbox_write {
+                    "专属目录可写"
+                } else {
+                    "严格只读"
+                }
+            )
+        },
         status: "running".to_string(),
         detail: bin.display().to_string(),
         duration_ms: None,
@@ -535,6 +983,11 @@ where
         if let Ok(evt) = serde_json::from_str::<Value>(trimmed) {
             let evt_type = evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
             match evt_type {
+                "thread.started" => {
+                    if let Some(tid) = evt.get("thread_id").and_then(|v| v.as_str()) {
+                        thread_id = Some(tid.to_string());
+                    }
+                }
                 "item.started" | "item.updated" | "item.completed" => {
                     if let Some(item) = evt.get("item") {
                         let item_id = item
@@ -543,113 +996,172 @@ where
                             .unwrap_or("step")
                             .to_string();
                         let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        let item_kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
                         let is_done = evt_type == "item.completed";
 
-                        match item_type {
-                            "mcp_tool_call" => {
-                                let server = item
-                                    .get("server")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("mcp");
-                                let tool = item
-                                    .get("tool")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("call");
-                                let step = AgentToolStep {
-                                    step_id: item_id.clone(),
-                                    tool_name: format!("{server}.{tool}"),
-                                    label: format!("调用 MCP 工具：{server} · {tool}"),
-                                    status: if is_done {
-                                        "done".to_string()
-                                    } else {
-                                        "running".to_string()
-                                    },
-                                    detail: item
-                                        .get("arguments")
-                                        .map(|a| a.to_string().chars().take(160).collect())
-                                        .unwrap_or_default(),
-                                    duration_ms: if is_done {
-                                        Some(started_at.elapsed().as_millis() as i64)
-                                    } else {
-                                        None
-                                    },
-                                };
-                                upsert_step_in_vec(&mut tool_steps, step.clone());
-                                on_event(json!({ "event": "tool_step", "step": step }));
-                            }
-                            "command_execution" => {
-                                let cmd_str = item
-                                    .get("command")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
-                                let step = AgentToolStep {
-                                    step_id: item_id.clone(),
-                                    tool_name: "sandbox_cmd".to_string(),
-                                    label: "执行只读环境探查与检索".to_string(),
-                                    status: if is_done {
-                                        "done".to_string()
-                                    } else {
-                                        "running".to_string()
-                                    },
-                                    detail: cmd_str.chars().take(140).collect(),
-                                    duration_ms: if is_done {
-                                        Some(started_at.elapsed().as_millis() as i64)
-                                    } else {
-                                        None
-                                    },
-                                };
-                                upsert_step_in_vec(&mut tool_steps, step.clone());
-                                on_event(json!({ "event": "tool_step", "step": step }));
-                            }
-                            "web_search" => {
-                                let q = item.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                                let step = AgentToolStep {
-                                    step_id: item_id.clone(),
-                                    tool_name: "web_search".to_string(),
-                                    label: format!("联网检索前沿资料：{q}"),
-                                    status: if is_done {
-                                        "done".to_string()
-                                    } else {
-                                        "running".to_string()
-                                    },
-                                    detail: q.to_string(),
-                                    duration_ms: None,
-                                };
-                                upsert_step_in_vec(&mut tool_steps, step.clone());
-                                on_event(json!({ "event": "tool_step", "step": step }));
-                            }
-                            "reasoning" => {
-                                let summary = item
-                                    .get("text")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("正在深度推理分析…");
-                                let step = AgentToolStep {
-                                    step_id: item_id.clone(),
-                                    tool_name: "reasoning".to_string(),
-                                    label: "智能体推理规划".to_string(),
-                                    status: if is_done {
-                                        "done".to_string()
-                                    } else {
-                                        "running".to_string()
-                                    },
-                                    detail: summary.chars().take(180).collect(),
-                                    duration_ms: None,
-                                };
-                                upsert_step_in_vec(&mut tool_steps, step.clone());
-                                on_event(json!({ "event": "tool_step", "step": step }));
-                            }
-                            "agent_message" => {
-                                if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
-                                    if !txt.is_empty() {
-                                        accumulated_text = txt.to_string();
-                                        on_event(json!({
-                                            "event": "chunk",
-                                            "text": accumulated_text,
-                                        }));
-                                    }
+                        if item_kind.contains("image_gen")
+                            || item_type.eq_ignore_ascii_case("image_generation")
+                            || item_type.eq_ignore_ascii_case("extension") && item_kind.contains("image")
+                        {
+                            if let Some(rp) = item.get("revisedPrompt").and_then(|v| v.as_str()) {
+                                if !rp.trim().is_empty() {
+                                    revised_image_prompt = Some(rp.trim().to_string());
                                 }
                             }
-                            _ => {}
+                            let step = AgentToolStep {
+                                step_id: "codex_image_2".to_string(),
+                                tool_name: "image_gen".to_string(),
+                                label: if is_done {
+                                    "🎨 Codex image-2 已完成全彩中文信息图生成".to_string()
+                                } else {
+                                    "🎨 Codex image-2 正在绘制全彩中文信息图（约 25~50 秒）…".to_string()
+                                },
+                                status: if is_done { "done" } else { "running" }.to_string(),
+                                detail: revised_image_prompt
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(120)
+                                    .collect(),
+                                duration_ms: if is_done {
+                                    Some(started_at.elapsed().as_millis() as i64)
+                                } else {
+                                    None
+                                },
+                            };
+                            upsert_step_in_vec(&mut tool_steps, step.clone());
+                            on_event(json!({ "event": "tool_step", "step": step }));
+                        } else {
+                            match item_type {
+                                "mcp_tool_call" => {
+                                    let server = item
+                                        .get("server")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("mcp");
+                                    let tool = item
+                                        .get("tool")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("call");
+                                    let step = AgentToolStep {
+                                        step_id: item_id.clone(),
+                                        tool_name: format!("{server}.{tool}"),
+                                        label: format!("调用 MCP 工具：{server} · {tool}"),
+                                        status: if is_done {
+                                            "done".to_string()
+                                        } else {
+                                            "running".to_string()
+                                        },
+                                        detail: item
+                                            .get("arguments")
+                                            .map(|a| a.to_string().chars().take(160).collect())
+                                            .unwrap_or_default(),
+                                        duration_ms: if is_done {
+                                            Some(started_at.elapsed().as_millis() as i64)
+                                        } else {
+                                            None
+                                        },
+                                    };
+                                    upsert_step_in_vec(&mut tool_steps, step.clone());
+                                    on_event(json!({ "event": "tool_step", "step": step }));
+                                }
+                                "command_execution" | "custom_tool_call" => {
+                                    let cmd_str = item
+                                        .get("command")
+                                        .and_then(|v| v.as_str())
+                                        .or_else(|| item.get("input").and_then(|v| v.as_str()))
+                                        .unwrap_or("");
+                                    let is_img_script = cmd_str.contains("image_gen");
+                                    let step = AgentToolStep {
+                                        step_id: if is_img_script {
+                                            "codex_image_2".to_string()
+                                        } else {
+                                            item_id.clone()
+                                        },
+                                        tool_name: if is_img_script { "image_gen" } else { "sandbox_cmd" }.to_string(),
+                                        label: if is_img_script {
+                                            if is_done {
+                                                "🎨 Codex image-2 已完成生图指令调用".to_string()
+                                            } else {
+                                                "🎨 Codex 正在调度内置 image-2 绘制全彩信息图…".to_string()
+                                            }
+                                        } else {
+                                            "执行沙盒环境处理".to_string()
+                                        },
+                                        status: if is_done {
+                                            "done".to_string()
+                                        } else {
+                                            "running".to_string()
+                                        },
+                                        detail: if is_img_script {
+                                            "OpenAI built-in image_gen".to_string()
+                                        } else {
+                                            cmd_str.chars().take(120).collect()
+                                        },
+                                        duration_ms: if is_done {
+                                            Some(started_at.elapsed().as_millis() as i64)
+                                        } else {
+                                            None
+                                        },
+                                    };
+                                    upsert_step_in_vec(&mut tool_steps, step.clone());
+                                    on_event(json!({ "event": "tool_step", "step": step }));
+                                }
+                                "web_search" => {
+                                    let q = item.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                                    let step = AgentToolStep {
+                                        step_id: item_id.clone(),
+                                        tool_name: "web_search".to_string(),
+                                        label: format!("联网检索前沿资料：{q}"),
+                                        status: if is_done {
+                                            "done".to_string()
+                                        } else {
+                                            "running".to_string()
+                                        },
+                                        detail: q.to_string(),
+                                        duration_ms: None,
+                                    };
+                                    upsert_step_in_vec(&mut tool_steps, step.clone());
+                                    on_event(json!({ "event": "tool_step", "step": step }));
+                                }
+                                "reasoning" => {
+                                    let summary = item
+                                        .get("text")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("正在深度推理构图方案…");
+                                    let step = AgentToolStep {
+                                        step_id: item_id.clone(),
+                                        tool_name: "reasoning".to_string(),
+                                        label: if enable_image_gen {
+                                            "🧠 正在提炼文章结构并设计信息图版式".to_string()
+                                        } else {
+                                            "智能体推理规划".to_string()
+                                        },
+                                        status: if is_done {
+                                            "done".to_string()
+                                        } else {
+                                            "running".to_string()
+                                        },
+                                        detail: summary.chars().take(180).collect(),
+                                        duration_ms: None,
+                                    };
+                                    upsert_step_in_vec(&mut tool_steps, step.clone());
+                                    on_event(json!({ "event": "tool_step", "step": step }));
+                                }
+                                "agent_message" => {
+                                    if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
+                                        if !txt.is_empty() {
+                                            accumulated_text = txt.to_string();
+                                            if !enable_image_gen {
+                                                on_event(json!({
+                                                    "event": "chunk",
+                                                    "text": accumulated_text,
+                                                }));
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -684,7 +1196,9 @@ where
         if let Ok(last_txt) = std::fs::read_to_string(&out_msg_file) {
             if !last_txt.trim().is_empty() {
                 accumulated_text = last_txt;
-                on_event(json!({ "event": "chunk", "text": accumulated_text }));
+                if !enable_image_gen {
+                    on_event(json!({ "event": "chunk", "text": accumulated_text }));
+                }
             }
         }
         let _ = std::fs::remove_file(&out_msg_file);
@@ -693,17 +1207,22 @@ where
         let _ = std::fs::remove_file(sf);
     }
 
-    if accumulated_text.trim().is_empty() {
-        let reason = fatal_turn_error
-            .unwrap_or_else(|| format!("进程退出码 {:?}", status.code()));
-        return Err(anyhow!("Codex 智能体执行未产出有效结果: {reason}"));
+    if let Some(err) = fatal_turn_error {
+        return Err(anyhow!("Codex 执行异常: {err}"));
+    }
+    if !enable_image_gen && accumulated_text.trim().is_empty() {
+        return Err(anyhow!("Codex 智能体执行未产出有效结果 (exit {:?})", status.code()));
     }
 
-    Ok(AgentExecutionOutput {
-        text: accumulated_text,
-        tool_steps,
-        engine_used: "codex_cli".to_string(),
-    })
+    Ok((
+        AgentExecutionOutput {
+            text: accumulated_text,
+            tool_steps,
+            engine_used: "codex_cli".to_string(),
+        },
+        thread_id,
+        revised_image_prompt,
+    ))
 }
 
 fn upsert_step_in_vec(steps: &mut Vec<AgentToolStep>, step: AgentToolStep) {
@@ -752,66 +1271,12 @@ fn is_readwise_mcp_in_codex_config() -> bool {
 fn resolve_effective_codex_model(settings: &AppSettings) -> Option<String> {
     if let Some(ref custom) = settings.codex_model {
         let trimmed = custom.trim();
-        if !trimmed.is_empty() && trimmed != "auto" {
+        if !trimmed.is_empty() && trimmed != "auto" && !is_cli_unsupported_desktop_slug(trimmed) {
             return Some(trimmed.to_string());
         }
     }
-
-    let dir = codex_home_dir()?;
-    let mut cfg_model: Option<String> = None;
-    if let Ok(raw_cfg) = std::fs::read_to_string(dir.join("config.toml")) {
-        for line in raw_cfg.lines() {
-            let t = line.trim();
-            if t.starts_with('[') {
-                break;
-            }
-            if let Some(rest) = t.strip_prefix("model") {
-                let rest = rest.trim_start();
-                if let Some(val) = rest.strip_prefix('=') {
-                    let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
-                    if !cleaned.is_empty() {
-                        cfg_model = Some(cleaned.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    let cache_path = dir.join("models_cache.json");
-    if let Ok(raw_cache) = std::fs::read_to_string(cache_path) {
-        if let Ok(val) = serde_json::from_str::<Value>(&raw_cache) {
-            if let Some(arr) = val.get("models").and_then(|m| m.as_array()) {
-                let slugs: Vec<String> = arr
-                    .iter()
-                    .filter_map(|m| {
-                        m.get("slug")
-                            .or_else(|| m.get("id"))
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.trim().to_string())
-                    })
-                    .filter(|s| !s.is_empty())
-                    .collect();
-
-                if !slugs.is_empty() {
-                    if let Some(ref cm) = cfg_model {
-                        if slugs.iter().any(|s| s == cm) {
-                            return Some(cm.clone());
-                        }
-                    }
-                    // Prefer primary flagship/fast chat-coding slugs over `reserve` or `auto-review`
-                    for preferred in &slugs {
-                        let low = preferred.to_lowercase();
-                        if !low.contains("reserve") && !low.contains("review") {
-                            return Some(preferred.clone());
-                        }
-                    }
-                    return slugs.into_iter().next();
-                }
-            }
-        }
-    }
-
-    cfg_model
+    let (_, effective_default, _) = list_local_codex_models_catalog();
+    effective_default
 }
 
 // ============================================================================
@@ -1240,19 +1705,83 @@ fn relay_key(oss_cfg: &OssConfig, leaf: &str) -> String {
     )
 }
 
+fn is_tailscale_ipv4(ip: &str) -> bool {
+    let parts: Vec<u8> = ip.split('.').filter_map(|p| p.parse::<u8>().ok()).collect();
+    parts.len() == 4 && parts[0] == 100 && (64..=127).contains(&parts[1])
+}
+
+fn is_rfc1918_lan_ipv4(ip: &str) -> bool {
+    let parts: Vec<u8> = ip.split('.').filter_map(|p| p.parse::<u8>().ok()).collect();
+    if parts.len() != 4 {
+        return false;
+    }
+    // Strictly exclude Clash/Surge/Shadowrocket Fake-IP TUN CIDR (`198.18.0.0/15`), loopback & link-local!
+    if parts[0] == 198 && (parts[1] == 18 || parts[1] == 19) {
+        return false;
+    }
+    parts[0] == 10
+        || (parts[0] == 192 && parts[1] == 168)
+        || (parts[0] == 172 && (16..=31).contains(&parts[1]))
+}
+
+fn is_tailscale_endpoint(url: &str) -> bool {
+    let low = url.to_lowercase();
+    if low.contains(".ts.net") {
+        return true;
+    }
+    let stripped = low
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let host = stripped.split(':').next().unwrap_or("").split('/').next().unwrap_or("");
+    is_tailscale_ipv4(host)
+}
+
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-pub fn detect_local_ipv4_urls(port: i64) -> Vec<String> {
-    let mut urls = Vec::new();
-    // 1. Check Tailscale virtual IPv4 (`100.64..127.x`) if installed so cross-network Tailscale works seamlessly too
-    for ts_bin in ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"] {
+pub fn detect_network_endpoints(port: i64) -> (Vec<String>, Vec<String>, Option<String>) {
+    let mut lan_urls = Vec::new();
+    let mut tailscale_urls = Vec::new();
+    let mut tailscale_dns: Option<String> = None;
+
+    // 1. Probe Tailscale CLI (IPv4 + MagicDNS) if installed
+    for ts_bin in [
+        "tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    ] {
         if let Ok(out) = std::process::Command::new(ts_bin).args(["ip", "-4"]).output() {
             if out.status.success() {
                 for line in String::from_utf8_lossy(&out.stdout).lines() {
                     let ip = line.trim();
-                    if !ip.is_empty() && ip.contains('.') {
+                    if is_tailscale_ipv4(ip) {
                         let u = format!("http://{ip}:{port}");
-                        if !urls.contains(&u) {
-                            urls.push(u);
+                        if !tailscale_urls.contains(&u) {
+                            tailscale_urls.push(u);
+                        }
+                    }
+                }
+            }
+        }
+        if tailscale_dns.is_none() {
+            if let Ok(st_out) = std::process::Command::new(ts_bin)
+                .args(["status", "--json"])
+                .output()
+            {
+                if st_out.status.success() {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&st_out.stdout) {
+                        if let Some(dns) = val
+                            .get("Self")
+                            .and_then(|s| s.get("DNSName"))
+                            .and_then(|d| d.as_str())
+                        {
+                            let cleaned = dns.trim().trim_end_matches('.');
+                            if !cleaned.is_empty() {
+                                tailscale_dns = Some(cleaned.to_string());
+                                let dns_url = format!("http://{cleaned}:{port}");
+                                if !tailscale_urls.contains(&dns_url) {
+                                    tailscale_urls.push(dns_url);
+                                }
+                            }
                         }
                     }
                 }
@@ -1260,21 +1789,61 @@ pub fn detect_local_ipv4_urls(port: i64) -> Vec<String> {
         }
     }
 
-    // 2. Zero-packet OS routing table query for primary LAN IPv4 (0.02ms, works across macOS/Windows/Linux)
-    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("223.5.5.5:80").is_ok() {
-            if let Ok(addr) = sock.local_addr() {
-                let ip = addr.ip().to_string();
-                if !ip.starts_with("127.") && ip != "0.0.0.0" {
-                    let u = format!("http://{ip}:{port}");
-                    // Put LAN IP first for sub-5ms home/office Wi-Fi direct routing!
-                    urls.insert(0, u);
+    // 2. Zero-packet RFC1918 route probe (bypasses Clash/Surge TUN `198.18.0.1` fake-IP route!)
+    for probe_target in ["192.168.1.1:80", "10.0.0.1:80", "172.16.0.1:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(probe_target).is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    let ip = addr.ip().to_string();
+                    if is_rfc1918_lan_ipv4(&ip) {
+                        let u = format!("http://{ip}:{port}");
+                        if !lan_urls.contains(&u) {
+                            lan_urls.push(u);
+                        }
+                    }
                 }
             }
         }
     }
-    urls.dedup();
-    urls
+
+    // 3. Parse OS network interfaces (`ifconfig` on macOS/BSD, `ip` on Linux) for all active LAN & Tailscale NICs
+    #[cfg(not(target_os = "windows"))]
+    {
+        for (cmd, args) in [("ifconfig", vec![]), ("ip", vec!["-4", "addr"])] {
+            if let Ok(out) = std::process::Command::new(cmd).args(&args).output() {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    for tok in text.split_whitespace() {
+                        let clean = tok.split('/').next().unwrap_or(tok).trim();
+                        if is_rfc1918_lan_ipv4(clean) {
+                            let u = format!("http://{clean}:{port}");
+                            if !lan_urls.contains(&u) {
+                                lan_urls.push(u);
+                            }
+                        } else if is_tailscale_ipv4(clean) {
+                            let u = format!("http://{clean}:{port}");
+                            if !tailscale_urls.contains(&u) {
+                                tailscale_urls.push(u);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (lan_urls, tailscale_urls, tailscale_dns)
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub fn detect_local_ipv4_urls(port: i64) -> Vec<String> {
+    let (mut lan, ts, _) = detect_network_endpoints(port);
+    for u in ts {
+        if !lan.contains(&u) {
+            lan.push(u);
+        }
+    }
+    lan
 }
 
 async fn fetch_mac_beacon_fast(settings: &AppSettings) -> Option<Value> {
@@ -1299,27 +1868,38 @@ pub async fn test_mac_codex_bridge(db_path: &Path) -> Result<Value> {
     let now_ms = chrono::Utc::now().timestamp_millis();
 
     let mut candidates = Vec::new();
-    if let Some(u) = settings
-        .mobile_gateway_url
-        .as_deref()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        candidates.push(u);
+    for opt_u in [&settings.tailscale_gateway_url, &settings.mobile_gateway_url] {
+        if let Some(u) = opt_u
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.contains("198.18.") && !s.contains("198.19."))
+        {
+            if !candidates.contains(&u) {
+                candidates.push(u);
+            }
+        }
     }
     let mut oss_online = false;
     let mut beacon_age_secs = None;
-    if let Some(ref b) = beacon {
-        let ts = b.get("updated_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-        let age_ms = (now_ms - ts).max(0);
-        beacon_age_secs = Some(age_ms / 1000);
-        oss_online = b.get("codex_ready").and_then(|v| v.as_bool()).unwrap_or(true) && age_ms <= 55_000;
-        if let Some(arr) = b.get("lan_urls").and_then(|v| v.as_array()) {
-            for x in arr {
-                if let Some(s) = x.as_str() {
-                    let st = s.trim().to_string();
-                    if !st.is_empty() && !candidates.contains(&st) {
-                        candidates.push(st);
+    if settings.oss_relay_enabled {
+        if let Some(ref b) = beacon {
+            let ts = b.get("updated_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+            let age_ms = (now_ms - ts).max(0);
+            beacon_age_secs = Some(age_ms / 1000);
+            oss_online = b.get("codex_ready").and_then(|v| v.as_bool()).unwrap_or(true) && age_ms <= 55_000;
+            for key in ["lan_urls", "tailscale_urls"] {
+                if let Some(arr) = b.get(key).and_then(|v| v.as_array()) {
+                    for x in arr {
+                        if let Some(s) = x.as_str() {
+                            let st = s.trim().to_string();
+                            if !st.is_empty()
+                                && !st.contains("198.18.")
+                                && !st.contains("198.19.")
+                                && !candidates.contains(&st)
+                            {
+                                candidates.push(st);
+                            }
+                        }
                     }
                 }
             }
@@ -1336,9 +1916,14 @@ pub async fn test_mac_codex_bridge(db_path: &Path) -> Result<Value> {
             let probe_url = format!("{}/health", cand.trim_end_matches('/'));
             if let Ok(resp) = fast_client.get(&probe_url).send().await {
                 if resp.status().is_success() {
+                    let channel = if is_tailscale_endpoint(cand) {
+                        "tailscale_direct"
+                    } else {
+                        "lan_direct"
+                    };
                     return Ok(json!({
                         "ok": true,
-                        "channel": "lan_direct",
+                        "channel": channel,
                         "latency_ms": t0.elapsed().as_millis() as i64,
                         "url": cand,
                         "oss_relay_online": oss_online,
@@ -1348,7 +1933,7 @@ pub async fn test_mac_codex_bridge(db_path: &Path) -> Result<Value> {
         }
     }
 
-    if oss_online {
+    if oss_online && settings.oss_relay_enabled {
         return Ok(json!({
             "ok": true,
             "channel": "oss_relay",
@@ -1422,7 +2007,7 @@ pub async fn ensure_desktop_gateway_state(db_path: &Path) -> Result<Value> {
         };
         if let Some(first_lan) = lan_urls.first() {
             let cur_mobile = settings.mobile_gateway_url.as_deref().unwrap_or("").trim();
-            if cur_mobile.is_empty() {
+            if cur_mobile.is_empty() || cur_mobile.contains("198.18.") || cur_mobile.contains("198.19.") {
                 auto_updates.insert("mobile_gateway_url".to_string(), first_lan.clone());
                 settings.mobile_gateway_url = Some(first_lan.clone());
             }
@@ -1433,8 +2018,10 @@ pub async fn ensure_desktop_gateway_state(db_path: &Path) -> Result<Value> {
             }
         }
 
-        // Always refresh encrypted OSS beacon immediately when settings change!
-        let _ = publish_desktop_oss_beacon(&settings, port, &token).await;
+        // Refresh encrypted OSS beacon immediately when OSS relay is enabled!
+        if settings.oss_relay_enabled {
+            let _ = publish_desktop_oss_beacon(&settings, port, &token).await;
+        }
 
         if let Ok(guard) = GATEWAY_SHUTDOWN.lock() {
             if let Some((cur_port, ref flag)) = *guard {
@@ -1494,14 +2081,31 @@ pub async fn ensure_desktop_gateway_state(db_path: &Path) -> Result<Value> {
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn publish_desktop_oss_beacon(settings: &AppSettings, port: i64, token: &str) -> Result<()> {
+    if !settings.oss_relay_enabled {
+        return Ok(());
+    }
     let cfg = oss_config_from_settings(settings)?;
     let client = build_http_client()?;
-    let lan_urls = detect_local_ipv4_urls(port);
+    let (lan_urls, mut tailscale_urls, _) = detect_network_endpoints(port);
+    if let Some(custom_ts) = settings
+        .tailscale_gateway_url
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        if !tailscale_urls.contains(&custom_ts) {
+            tailscale_urls.insert(0, custom_ts);
+        }
+    }
+    let (codex_models, effective_default_model, _) = list_local_codex_models_catalog();
     let beacon = json!({
         "updated_at_ms": chrono::Utc::now().timestamp_millis(),
         "lan_urls": lan_urls,
+        "tailscale_urls": tailscale_urls,
         "token": token,
         "codex_ready": resolve_codex_binary(settings).is_some(),
+        "codex_models": codex_models,
+        "effective_default_model": effective_default_model,
     });
     let enc = relay_encrypt_json(&cfg, &beacon)?;
     oss_put_bytes(
@@ -1531,6 +2135,10 @@ async fn run_desktop_oss_relay_loop(db_path: PathBuf, port: i64, stop_flag: Arc<
         if let Some(settings) = settings_opt {
             if !settings.desktop_gateway_enabled {
                 break;
+            }
+            if !settings.oss_relay_enabled {
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                continue;
             }
             if let Ok(cfg) = oss_config_from_settings(&settings) {
                 let tok = settings
@@ -1619,6 +2227,64 @@ async fn execute_claimed_oss_relay_job(
         return Ok(());
     };
     let req_json = relay_decrypt_json(cfg, &req_blob)?;
+    let job_kind = req_json
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("run");
+
+    if job_kind == "generate_image" {
+        let ack = relay_encrypt_json(
+            cfg,
+            &json!({
+                "status": "running",
+                "tool_steps": [{
+                    "step_id": "oss_relay_ack",
+                    "tool_name": "oss_relay",
+                    "label": "☁️ 家中 Mac Codex image-2 已接单，正在绘制全彩中文信息图…",
+                    "status": "running",
+                    "detail": "",
+                }],
+            }),
+        )?;
+        let _ = oss_put_bytes(&client, cfg, &resp_key, "application/octet-stream", ack).await;
+
+        let mut img_payload = req_json.get("payload").cloned().unwrap_or_else(|| json!({}));
+        if let Some(obj) = img_payload.as_object_mut() {
+            obj.remove("session_id");
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let gen_res =
+            crate::agent_image::generate_visual_asset(db_path, &img_payload, cancel, |_| {}).await;
+        let final_payload = match gen_res {
+            Ok(asset) => {
+                use base64::Engine;
+                let png_b64 = asset
+                    .local_path
+                    .as_deref()
+                    .and_then(|p| std::fs::read(p).ok())
+                    .filter(|b| b.len() <= 4_200_000)
+                    .map(|b| base64::engine::general_purpose::STANDARD.encode(b));
+                json!({
+                    "status": "done",
+                    "ok": true,
+                    "oss_url": asset.oss_url,
+                    "png_base64": png_b64,
+                    "prompt": asset.prompt,
+                    "title": asset.title,
+                })
+            }
+            Err(e) => json!({
+                "status": "error",
+                "ok": false,
+                "error": e.to_string(),
+            }),
+        };
+        let final_enc = relay_encrypt_json(cfg, &final_payload)?;
+        let _ = oss_put_bytes(&client, cfg, &resp_key, "application/octet-stream", final_enc).await;
+        let _ = oss_delete_object(&client, cfg, &req_key).await;
+        return Ok(());
+    }
+
     let prompt = req_json
         .get("prompt")
         .and_then(|v| v.as_str())
@@ -1792,11 +2458,47 @@ async fn handle_gateway_http_conn(
             out_body
         );
         socket.write_all(resp.as_bytes()).await?;
+    } else if req_line.starts_with("POST /v1/agent/generate_image") {
+        let body_start = (header_end + 4).min(raw_bytes.len());
+        let mut body_json: Value =
+            serde_json::from_slice(&raw_bytes[body_start..]).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = body_json.as_object_mut() {
+            obj.remove("session_id");
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let gen_res =
+            crate::agent_image::generate_visual_asset(db_path, &body_json, cancel, |_| {}).await;
+        let out_body = match gen_res {
+            Ok(asset) => {
+                use base64::Engine;
+                let png_b64 = asset
+                    .local_path
+                    .as_deref()
+                    .and_then(|p| std::fs::read(p).ok())
+                    .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes));
+                json!({
+                    "ok": true,
+                    "oss_url": asset.oss_url,
+                    "png_base64": png_b64,
+                    "prompt": asset.prompt,
+                    "title": asset.title,
+                })
+                .to_string()
+            }
+            Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            out_body.len(),
+            out_body
+        );
+        socket.write_all(resp.as_bytes()).await?;
     }
 
     Ok(())
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
 async fn call_lan_gateway_url(
     gw_url: &str,
     token: Option<&str>,
@@ -1845,6 +2547,7 @@ async fn call_lan_gateway_url(
     })
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
 async fn call_oss_encrypted_relay<F>(
     settings: &AppSettings,
     prompt: &str,
@@ -2048,20 +2751,27 @@ where
         }
     }
 
-    // 2. Mobile (`iOS` / `Android`): Auto-discover Mac LAN Direct (<5ms) OR 5G Aliyun OSS Encrypted Relay!
+    // 2. Mobile (`iOS` / `Android`): Auto-discover Mac LAN Direct (<5ms) -> Tailscale Direct -> 5G Aliyun OSS Encrypted Relay!
     #[cfg(any(target_os = "ios", target_os = "android"))]
     if mode != "builtin_only" {
-        let beacon = fetch_mac_beacon_fast(settings).await;
+        let beacon = if settings.oss_relay_enabled {
+            fetch_mac_beacon_fast(settings).await
+        } else {
+            None
+        };
         let now_ms = chrono::Utc::now().timestamp_millis();
 
         let mut lan_candidates: Vec<String> = Vec::new();
-        if let Some(u) = settings
-            .mobile_gateway_url
-            .as_deref()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            lan_candidates.push(u);
+        for opt_u in [&settings.mobile_gateway_url, &settings.tailscale_gateway_url] {
+            if let Some(u) = opt_u
+                .as_deref()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.contains("198.18.") && !s.contains("198.19."))
+            {
+                if !lan_candidates.contains(&u) {
+                    lan_candidates.push(u);
+                }
+            }
         }
         let mut eff_token = settings
             .desktop_gateway_token
@@ -2082,12 +2792,18 @@ where
             {
                 eff_token = Some(tok);
             }
-            if let Some(arr) = b.get("lan_urls").and_then(|v| v.as_array()) {
-                for x in arr {
-                    if let Some(s) = x.as_str() {
-                        let st = s.trim().to_string();
-                        if !st.is_empty() && !lan_candidates.contains(&st) {
-                            lan_candidates.push(st);
+            for key in ["lan_urls", "tailscale_urls"] {
+                if let Some(arr) = b.get(key).and_then(|v| v.as_array()) {
+                    for x in arr {
+                        if let Some(s) = x.as_str() {
+                            let st = s.trim().to_string();
+                            if !st.is_empty()
+                                && !st.contains("198.18.")
+                                && !st.contains("198.19.")
+                                && !lan_candidates.contains(&st)
+                            {
+                                lan_candidates.push(st);
+                            }
                         }
                     }
                 }
@@ -2106,12 +2822,17 @@ where
             .await
             {
                 Ok(out) => {
+                    let is_ts = is_tailscale_endpoint(cand);
                     on_event(json!({
                         "event": "tool_step",
                         "step": AgentToolStep {
                             step_id: "lan_direct".to_string(),
-                            tool_name: "lan_gateway".to_string(),
-                            label: "⚡ 已通过同网直连由 Mac Codex 完成推理".to_string(),
+                            tool_name: if is_ts { "tailscale_gateway" } else { "lan_gateway" }.to_string(),
+                            label: if is_ts {
+                                "🌐 已通过 Tailscale 专网直连 Mac Codex 完成推理"
+                            } else {
+                                "⚡ 已通过同网直连由 Mac Codex 完成推理"
+                            }.to_string(),
                             status: "done".to_string(),
                             detail: cand.clone(),
                             duration_ms: None,
@@ -2129,8 +2850,8 @@ where
             }
         }
 
-        // 2b. If LAN not reachable (e.g. outdoor 5G!) AND Mac OSS beacon is fresh (<55s), use Aliyun OSS Encrypted Relay!
-        if mac_oss_online {
+        // 2b. If LAN/Tailscale not reachable (e.g. outdoor 5G without Tailscale!) AND OSS relay enabled & fresh (<55s)
+        if mac_oss_online && settings.oss_relay_enabled {
             match call_oss_encrypted_relay(
                 settings,
                 codex_composite_prompt,
@@ -2166,4 +2887,291 @@ where
         on_event,
     )
     .await
+}
+
+/// Mobile-to-Mac Bridge for Codex Native `image-2` (`image_gen`) Image Generation:
+/// Tries LAN/Tailscale HTTP Gateway (`POST /v1/agent/generate_image`) first, then Aliyun OSS 5G Encrypted Relay (`kind: "generate_image"`).
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub async fn try_remote_mac_codex_image_gen<F>(
+    settings: &AppSettings,
+    payload: &Value,
+    cancel: Arc<AtomicBool>,
+    on_event: &mut F,
+) -> Result<(Option<Vec<u8>>, Option<String>, String)>
+where
+    F: FnMut(Value),
+{
+    use base64::Engine;
+
+    let beacon = if settings.oss_relay_enabled {
+        fetch_mac_beacon_fast(settings).await
+    } else {
+        None
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let mut lan_candidates: Vec<String> = Vec::new();
+    for opt_u in [&settings.mobile_gateway_url, &settings.tailscale_gateway_url] {
+        if let Some(u) = opt_u
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.contains("198.18.") && !s.contains("198.19."))
+        {
+            if !lan_candidates.contains(&u) {
+                lan_candidates.push(u);
+            }
+        }
+    }
+    let mut eff_token = settings
+        .desktop_gateway_token
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut mac_oss_online = false;
+
+    if let Some(ref b) = beacon {
+        let ts = b.get("updated_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+        let codex_ok = b.get("codex_ready").and_then(|v| v.as_bool()).unwrap_or(true);
+        mac_oss_online = codex_ok && (now_ms - ts) <= 55_000;
+        if let Some(tok) = b
+            .get("token")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            eff_token = Some(tok);
+        }
+        for key in ["lan_urls", "tailscale_urls"] {
+            if let Some(arr) = b.get(key).and_then(|v| v.as_array()) {
+                for x in arr {
+                    if let Some(s) = x.as_str() {
+                        let st = s.trim().to_string();
+                        if !st.is_empty()
+                            && !st.contains("198.18.")
+                            && !st.contains("198.19.")
+                            && !lan_candidates.contains(&st)
+                        {
+                            lan_candidates.push(st);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut clean_payload = payload.clone();
+    if let Some(obj) = clean_payload.as_object_mut() {
+        obj.remove("session_id");
+    }
+
+    // 1. Try LAN / Tailscale Direct (`POST /v1/agent/generate_image`)
+    if !lan_candidates.is_empty() {
+        let client = Client::builder()
+            .connect_timeout(Duration::from_millis(1500))
+            .read_timeout(Duration::from_secs(240))
+            .timeout(Duration::from_secs(300))
+            .build()?;
+
+        for cand in &lan_candidates {
+            let probe = format!("{}/health", cand.trim_end_matches('/'));
+            let reachable = client
+                .get(&probe)
+                .timeout(Duration::from_millis(1400))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+            if !reachable {
+                continue;
+            }
+
+            let is_ts = is_tailscale_endpoint(cand);
+            on_event(json!({
+                "event": "tool_step",
+                "step": AgentToolStep {
+                    step_id: "mac_img_bridge".to_string(),
+                    tool_name: "codex_image_gen".to_string(),
+                    label: if is_ts {
+                        "🌐 已通过 Tailscale 专网唤醒远程 Mac Codex image-2 绘制全彩信息图…"
+                    } else {
+                        "⚡ 已通过局域网直连唤醒 Mac Codex image-2 绘制全彩信息图…"
+                    }.to_string(),
+                    status: "running".to_string(),
+                    detail: cand.clone(),
+                    duration_ms: None,
+                }
+            }));
+
+            let endpoint = format!("{}/v1/agent/generate_image", cand.trim_end_matches('/'));
+            let mut req = client.post(&endpoint).json(&clean_payload);
+            if let Some(ref tok) = eff_token {
+                req = req.bearer_auth(tok);
+            }
+            if let Ok(resp) = req.send().await {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                            let png_bytes = val
+                                .get("png_base64")
+                                .and_then(|v| v.as_str())
+                                .and_then(|b64| {
+                                    base64::engine::general_purpose::STANDARD.decode(b64).ok()
+                                });
+                            let oss_url = val
+                                .get("oss_url")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                                .filter(|s| !s.is_empty());
+                            let prompt_used = val
+                                .get("prompt")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            on_event(json!({
+                                "event": "tool_step",
+                                "step": AgentToolStep {
+                                    step_id: "mac_img_bridge".to_string(),
+                                    tool_name: "codex_image_gen".to_string(),
+                                    label: "🎨 Mac Codex image-2 已完成全彩信息图生成并回传".to_string(),
+                                    status: "done".to_string(),
+                                    detail: cand.clone(),
+                                    duration_ms: None,
+                                }
+                            }));
+                            return Ok((png_bytes, oss_url, prompt_used));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Try Aliyun OSS 5G Encrypted Relay (`kind: "generate_image"`)
+    if mac_oss_online && settings.oss_relay_enabled {
+        let cfg = oss_config_from_settings(settings)?;
+        let client = build_http_client()?;
+        let mut rnd = [0u8; 6];
+        rand::thread_rng().fill_bytes(&mut rnd);
+        let req_id = format!("img_{}_{}", chrono::Utc::now().timestamp_millis(), hex::encode(rnd));
+        let req_key = relay_key(&cfg, &format!("req_{req_id}.enc"));
+        let resp_key = relay_key(&cfg, &format!("resp_{req_id}.enc"));
+        let q_key = relay_key(&cfg, "pending_queue.enc");
+
+        let req_enc = relay_encrypt_json(
+            &cfg,
+            &json!({
+                "req_id": req_id,
+                "kind": "generate_image",
+                "payload": clean_payload,
+                "created_at_ms": chrono::Utc::now().timestamp_millis(),
+            }),
+        )?;
+        oss_put_bytes(&client, &cfg, &req_key, "application/octet-stream", req_enc).await?;
+
+        let mut queue_arr: Vec<Value> = match oss_get_bytes(&client, &cfg, &q_key).await? {
+            Some(blob) => relay_decrypt_json(&cfg, &blob)
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let cur_ms = chrono::Utc::now().timestamp_millis();
+        queue_arr.retain(|item| {
+            cur_ms - item.get("created_at_ms").and_then(|v| v.as_i64()).unwrap_or(0) < 90_000
+        });
+        queue_arr.push(json!({ "req_id": req_id, "created_at_ms": cur_ms }));
+        let q_enc = relay_encrypt_json(&cfg, &Value::Array(queue_arr))?;
+        oss_put_bytes(&client, &cfg, &q_key, "application/octet-stream", q_enc).await?;
+
+        on_event(json!({
+            "event": "tool_step",
+            "step": AgentToolStep {
+                step_id: "mac_img_bridge".to_string(),
+                tool_name: "oss_relay".to_string(),
+                label: "☁️ 5G 异地加密中继：已派发至家中 Mac Codex image-2 绘图…".to_string(),
+                status: "running".to_string(),
+                detail: "".to_string(),
+                duration_ms: None,
+            }
+        }));
+
+        let started = Instant::now();
+        let mut acked = false;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = oss_delete_object(&client, &cfg, &req_key).await;
+                let _ = oss_delete_object(&client, &cfg, &resp_key).await;
+                return Err(anyhow!("生图任务已取消"));
+            }
+            if !acked && started.elapsed() > Duration::from_millis(8500) {
+                let _ = oss_delete_object(&client, &cfg, &req_key).await;
+                return Err(anyhow!("远程 Mac 未响应生图中继"));
+            }
+            if started.elapsed() > Duration::from_secs(260) {
+                let _ = oss_delete_object(&client, &cfg, &resp_key).await;
+                return Err(anyhow!("远程 Mac Codex image-2 生图超时"));
+            }
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            if let Ok(Some(resp_blob)) = oss_get_bytes(&client, &cfg, &resp_key).await {
+                if let Ok(resp_json) = relay_decrypt_json(&cfg, &resp_blob) {
+                    let st = resp_json.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    if st == "running" {
+                        acked = true;
+                        on_event(json!({
+                            "event": "tool_step",
+                            "step": AgentToolStep {
+                                step_id: "mac_img_bridge".to_string(),
+                                tool_name: "oss_relay".to_string(),
+                                label: "☁️ 家中 Mac Codex image-2 正在绘制全彩中文信息图（约 25~50s）…".to_string(),
+                                status: "running".to_string(),
+                                detail: "".to_string(),
+                                duration_ms: None,
+                            }
+                        }));
+                    } else if st == "done" {
+                        let _ = oss_delete_object(&client, &cfg, &resp_key).await;
+                        let oss_url = resp_json
+                            .get("oss_url")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .filter(|s| !s.is_empty());
+                        let prompt_used = resp_json
+                            .get("prompt")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let mut dl_bytes = None;
+                        if let Some(ref u) = oss_url {
+                            if let Ok(r) = client.get(u).send().await {
+                                if let Ok(b) = r.bytes().await {
+                                    dl_bytes = Some(b.to_vec());
+                                }
+                            }
+                        }
+                        on_event(json!({
+                            "event": "tool_step",
+                            "step": AgentToolStep {
+                                step_id: "mac_img_bridge".to_string(),
+                                tool_name: "oss_relay".to_string(),
+                                label: "🎨 家中 Mac Codex image-2 已完成全彩信息图绘制并同步回手机".to_string(),
+                                status: "done".to_string(),
+                                detail: "".to_string(),
+                                duration_ms: Some(started.elapsed().as_millis() as i64),
+                            }
+                        }));
+                        return Ok((dl_bytes, oss_url, prompt_used));
+                    } else if st == "error" {
+                        let _ = oss_delete_object(&client, &cfg, &resp_key).await;
+                        let em = resp_json
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Mac Codex image-2 生图失败");
+                        return Err(anyhow!("{em}"));
+                    }
+                }
+            }
+        }
+    }
+
+    Err(anyhow!("未连接到在线的远程 Mac Codex image-2 网关"))
 }

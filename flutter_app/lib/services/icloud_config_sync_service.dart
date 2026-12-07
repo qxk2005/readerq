@@ -48,6 +48,7 @@ class IcloudConfigSyncService {
     'image_api_key',
     'desktop_gateway_token',
     'mobile_gateway_url',
+    'tailscale_gateway_url',
   };
 
   static const Set<String> _preferenceKeys = {
@@ -92,6 +93,7 @@ class IcloudConfigSyncService {
     'image_reuse_ai_config',
     'image_base_url',
     'image_model',
+    'oss_relay_enabled',
   };
 
   bool _initialized = false;

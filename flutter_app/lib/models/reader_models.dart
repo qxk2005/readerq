@@ -76,6 +76,7 @@ class DocumentMeta {
     Object? author = _metaSentinel,
     Object? summary = _metaSentinel,
     Object? notes = _metaSentinel,
+    Object? imageUrl = _metaSentinel,
     String? location,
     double? readingProgress,
     String? lastActivityAt,
@@ -105,7 +106,9 @@ class DocumentMeta {
           ? this.summary
           : summary as String?,
       notes: identical(notes, _metaSentinel) ? this.notes : notes as String?,
-      imageUrl: imageUrl,
+      imageUrl: identical(imageUrl, _metaSentinel)
+          ? this.imageUrl
+          : imageUrl as String?,
       readingProgress: readingProgress ?? this.readingProgress,
       lastActivityAt: lastActivityAt ?? this.lastActivityAt,
       lastHighlightedAt: lastHighlightedAt ?? this.lastHighlightedAt,
@@ -745,6 +748,8 @@ class AppSettings {
   final int desktopGatewayPort;
   final String? desktopGatewayToken;
   final String? mobileGatewayUrl;
+  final String? tailscaleGatewayUrl;
+  final bool ossRelayEnabled;
   final String workWatchDirsJson;
   final bool workScanCodexHistory;
   final bool workUseExternalMcp;
@@ -814,6 +819,8 @@ class AppSettings {
     this.desktopGatewayPort = 17890,
     this.desktopGatewayToken,
     this.mobileGatewayUrl,
+    this.tailscaleGatewayUrl,
+    this.ossRelayEnabled = true,
     this.workWatchDirsJson = '[]',
     this.workScanCodexHistory = true,
     this.workUseExternalMcp = true,
@@ -915,6 +922,8 @@ class AppSettings {
       desktopGatewayPort: desktopGatewayPort,
       desktopGatewayToken: desktopGatewayToken,
       mobileGatewayUrl: mobileGatewayUrl,
+      tailscaleGatewayUrl: tailscaleGatewayUrl,
+      ossRelayEnabled: ossRelayEnabled,
       workWatchDirsJson: workWatchDirsJson,
       workScanCodexHistory: workScanCodexHistory,
       workUseExternalMcp: workUseExternalMcp,
@@ -1008,6 +1017,8 @@ class AppSettings {
           (j['desktop_gateway_port'] as num?)?.toInt() ?? 17890,
       desktopGatewayToken: j['desktop_gateway_token'] as String?,
       mobileGatewayUrl: j['mobile_gateway_url'] as String?,
+      tailscaleGatewayUrl: j['tailscale_gateway_url'] as String?,
+      ossRelayEnabled: j['oss_relay_enabled'] != false,
       workWatchDirsJson: (j['work_watch_dirs_json'] as String?) ?? '[]',
       workScanCodexHistory: j['work_scan_codex_history'] != false,
       workUseExternalMcp: j['work_use_external_mcp'] != false,

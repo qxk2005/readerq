@@ -454,6 +454,7 @@ final duoReaderPickerModeProvider = StateProvider<bool>((ref) => false);
 final duoSearchFocusTickProvider = StateProvider<int>((ref) => 0);
 final isReadingMoreSheetOpenProvider = StateProvider<bool>((ref) => false);
 final rssCompactPaneModeProvider = StateProvider<String>((ref) => 'tree');
+final settingsCompactPaneModeProvider = StateProvider<String>((ref) => 'tree');
 
 /// Session-persistent split overrides across widget unmount/remount (e.g. opening an RSS article & archiving back to RSS list!)
 final liveRssSplitRatioProvider = StateProvider<double?>((ref) => null);
@@ -1659,11 +1660,15 @@ class SyncController extends StateNotifier<SyncProgressState> {
     final effArchive =
         (isDesktop && s.desktopMirrorAllBodies) || s.offlineArchive;
     final effFeed = s.offlineFeed;
+    final needsReconcile = status['needs_curated_reconcile'] == true;
+    final needsHighlights = status['needs_highlights_alignment'] == true;
 
     if (!bucketNeedsCompletion('inbox', effInbox) &&
         !bucketNeedsCompletion('later', effLater) &&
         !bucketNeedsCompletion('archive', effArchive) &&
-        !bucketNeedsCompletion('feed', effFeed)) {
+        !bucketNeedsCompletion('feed', effFeed) &&
+        !needsReconcile &&
+        !needsHighlights) {
       return;
     }
 
@@ -1673,18 +1678,20 @@ class SyncController extends StateNotifier<SyncProgressState> {
     );
     state = SyncProgressState(
       isSyncing: true,
-      phase: 'offline_bucket',
+      phase: needsReconcile ? 'reconcile' : 'offline_bucket',
       activeBucket: effInbox ? 'inbox' : 'later',
       cancelFn: task.cancel,
     );
 
     int lastUiTickMs = 0;
     int lastStatusRefreshMs = 0;
+    int lastLibraryRefreshMs = 0;
 
     _sub?.cancel();
     _sub = task.events.listen((evt) {
       final nowMs = DateTime.now().millisecondsSinceEpoch;
       final d = evt['data'] as Map<String, dynamic>? ?? const {};
+      final nextPhase = (d['phase'] ?? state.phase).toString();
       final nextBucket = d['bucket']?.toString() ?? state.activeBucket;
       final nextFetched = (d['fetched'] as num?)?.toInt() ?? 0;
       final nextTotal = (d['total'] as num?)?.toInt() ?? 0;
@@ -1692,7 +1699,7 @@ class SyncController extends StateNotifier<SyncProgressState> {
         lastUiTickMs = nowMs;
         state = state.copyWith(
           isSyncing: true,
-          phase: 'offline_bucket',
+          phase: nextPhase,
           activeBucket: nextBucket,
           fetched: nextFetched,
           total: nextTotal,
@@ -1701,6 +1708,10 @@ class SyncController extends StateNotifier<SyncProgressState> {
       if (nowMs - lastStatusRefreshMs >= 450) {
         lastStatusRefreshMs = nowMs;
         _ref.read(syncStatusRefreshTickProvider.notifier).state++;
+      }
+      if (nextFetched > 0 && nowMs - lastLibraryRefreshMs >= 2800) {
+        lastLibraryRefreshMs = nowMs;
+        _ref.read(libraryRefreshTickProvider.notifier).state++;
       }
     });
 

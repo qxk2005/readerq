@@ -2,6 +2,7 @@ import AVFoundation
 import Flutter
 import ImageIO
 import MediaPlayer
+import Photos
 import QuartzCore
 import Security
 import UIKit
@@ -21,6 +22,7 @@ import WidgetKit
     IcloudKvBridge.shared.configure(messenger: flutterEngine.binaryMessenger)
     NewspaperWidgetBridge.shared.configure(messenger: flutterEngine.binaryMessenger)
     NowPlayingAudioBridge.shared.configure(messenger: flutterEngine.binaryMessenger)
+    MediaSaverBridge.shared.configure(messenger: flutterEngine.binaryMessenger)
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
@@ -1889,5 +1891,81 @@ final class NowPlayingAudioBridge {
     cc.nextTrackCommand.isEnabled = false
     cc.previousTrackCommand.isEnabled = false
     cc.changePlaybackPositionCommand.isEnabled = false
+  }
+}
+
+// MARK: - MediaSaverBridge (`ai.qiuyang.readerq/media_saver`)
+
+final class MediaSaverBridge {
+  static let shared = MediaSaverBridge()
+  private init() {}
+
+  private var channel: FlutterMethodChannel?
+
+  func configure(messenger: FlutterBinaryMessenger) {
+    let ch = FlutterMethodChannel(
+      name: "ai.qiuyang.readerq/media_saver",
+      binaryMessenger: messenger
+    )
+    ch.setMethodCallHandler { call, result in
+      switch call.method {
+      case "saveImageToPhotos":
+        guard let args = call.arguments as? [String: Any],
+              let path = args["path"] as? String,
+              !path.isEmpty else {
+          result(["ok": false, "reason": "invalid_path"])
+          return
+        }
+        guard let imageData = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              imageData.count > 128 else {
+          result(["ok": false, "reason": "file_unreadable"])
+          return
+        }
+
+        let performSave = {
+          PHPhotoLibrary.shared().performChanges({
+            let req = PHAssetCreationRequest.forAsset()
+            req.addResource(with: .photo, data: imageData, options: nil)
+          }) { success, error in
+            DispatchQueue.main.async {
+              if success {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                result(["ok": true])
+              } else {
+                result([
+                  "ok": false,
+                  "reason": error?.localizedDescription ?? "save_failed",
+                ])
+              }
+            }
+          }
+        }
+
+        if #available(iOS 14, *) {
+          PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            if status == .authorized || status == .limited {
+              performSave()
+            } else {
+              DispatchQueue.main.async {
+                result(["ok": false, "reason": "permission_denied"])
+              }
+            }
+          }
+        } else {
+          PHPhotoLibrary.requestAuthorization { status in
+            if status == .authorized {
+              performSave()
+            } else {
+              DispatchQueue.main.async {
+                result(["ok": false, "reason": "permission_denied"])
+              }
+            }
+          }
+        }
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    self.channel = ch
   }
 }

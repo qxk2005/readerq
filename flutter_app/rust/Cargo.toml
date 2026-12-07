@@ -1,6 +1,6 @@
 [package]
 name = "readerq_core"
-version = "2.0.3"
+version = "2.0.4"
 edition = "2021"
 description = "ReaderQ Cross-Platform Native Core Engine (100k+ SQLite WAL/FTS5, Checkpointed Sync, HTML AST & Highlight Offset Engine, FSRS, Signed OSS & AES-256-GCM Vault)"
 

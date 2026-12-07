@@ -212,6 +212,11 @@ class _AdaptiveWorkspaceShellState
         rssCompactMode == 'stream') {
       return true;
     }
+    if (!isSplitDualScreen &&
+        filter.navTab == 'settings' &&
+        ref.read(settingsCompactPaneModeProvider) == 'detail') {
+      return true;
+    }
     return _backHistoryStack.isNotEmpty;
   }
 
@@ -269,6 +274,12 @@ class _AdaptiveWorkspaceShellState
         curFilter.navTab == 'feeds' &&
         ref.read(rssCompactPaneModeProvider) == 'stream') {
       ref.read(rssCompactPaneModeProvider.notifier).state = 'tree';
+      return true;
+    }
+    if (!isSplit &&
+        curFilter.navTab == 'settings' &&
+        ref.read(settingsCompactPaneModeProvider) == 'detail') {
+      ref.read(settingsCompactPaneModeProvider.notifier).state = 'tree';
       return true;
     }
 
@@ -942,6 +953,7 @@ class _AdaptiveWorkspaceShellState
     final isMoreSheetOpen = ref.watch(isReadingMoreSheetOpenProvider);
     final modalDepth = ref.watch(modalRouteDepthProvider);
     final rssCompactMode = ref.watch(rssCompactPaneModeProvider);
+    ref.watch(settingsCompactPaneModeProvider);
 
     final canStepBack = _computeCanStepBack(
       activeDoc: activeDoc,

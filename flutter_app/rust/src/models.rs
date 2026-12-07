@@ -378,6 +378,10 @@ pub struct AppSettings {
     pub desktop_gateway_token: Option<String>,
     #[serde(default)]
     pub mobile_gateway_url: Option<String>,
+    #[serde(default)]
+    pub tailscale_gateway_url: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub oss_relay_enabled: bool,
     #[serde(default = "default_empty_json_array")]
     pub work_watch_dirs_json: String,
     #[serde(default = "default_true_bool")]

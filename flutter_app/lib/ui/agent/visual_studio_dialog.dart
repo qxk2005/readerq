@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
@@ -56,6 +58,8 @@ class _VisualStudioDialogState extends ConsumerState<_VisualStudioDialog> {
   late String _assetType;
   final TextEditingController _promptCtrl = TextEditingController();
   List<GeneratedAssetModel> _assets = const [];
+  List<AgentToolStepModel> _liveSteps = [];
+  StreamSubscription<Map<String, dynamic>>? _genSub;
   bool _isGenerating = false;
   String? _errorMsg;
 
@@ -72,6 +76,7 @@ class _VisualStudioDialogState extends ConsumerState<_VisualStudioDialog> {
 
   @override
   void dispose() {
+    _genSub?.cancel();
     _promptCtrl.dispose();
     super.dispose();
   }
@@ -97,6 +102,14 @@ class _VisualStudioDialogState extends ConsumerState<_VisualStudioDialog> {
     setState(() {
       _isGenerating = true;
       _errorMsg = null;
+      _liveSteps = [
+        const AgentToolStepModel(
+          stepId: 'vis_analyze',
+          toolName: 'analyze',
+          label: '📖 正在启动视觉引擎，提炼核心意象…',
+          status: 'running',
+        ),
+      ];
     });
 
     try {
@@ -119,31 +132,73 @@ class _VisualStudioDialogState extends ConsumerState<_VisualStudioDialog> {
         'context_text': baseContext,
         'user_prompt': _promptCtrl.text.trim(),
       });
+      await _genSub?.cancel();
+      _genSub = task.events.listen((evt) {
+        if (!mounted) return;
+        if (evt['event'] == 'tool_step') {
+          final stepMap = evt['step'] as Map<String, dynamic>?;
+          if (stepMap != null) {
+            final step = AgentToolStepModel.fromJson(stepMap);
+            setState(() {
+              final idx =
+                  _liveSteps.indexWhere((s) => s.stepId == step.stepId);
+              if (idx >= 0) {
+                _liveSteps[idx] = step;
+              } else {
+                _liveSteps = [..._liveSteps, step];
+              }
+            });
+          }
+        }
+      });
+
       final res = await task.result as Map<String, dynamic>;
       if (!mounted) return;
       final created = GeneratedAssetModel.fromJson(res);
 
-      // If user generated cover art and an OSS URL is ready, automatically set as article cover!
-      if (_assetType == 'cover' &&
-          created.ossUrl != null &&
-          created.ossUrl!.isNotEmpty) {
-        await ReaderQCoreBridge.instance.call('set_document_image_url', {
-          'id': widget.documentId,
-          'image_url': created.ossUrl,
-        });
+      // If user explicitly chose `文章艺术封面` (`cover`), automatically apply & sync as article cover!
+      if (_assetType == 'cover') {
+        final coverTask = ReaderQCoreBridge.instance.invokeStream(
+          'set_document_cover_asset',
+          {
+            'document_id': widget.documentId,
+            'asset_id': created.id,
+            'oss_url': created.ossUrl ?? '',
+            'local_path': created.localPath ?? '',
+            'restore_default': false,
+          },
+        );
+        final coverRes = await coverTask.result as Map<String, dynamic>?;
+        final savedUrl = coverRes?['image_url'] as String?;
+        final activeDoc = ref.read(activeDocumentProvider).doc;
+        if (activeDoc != null && activeDoc.meta.id == widget.documentId) {
+          ref
+              .read(documentListProvider.notifier)
+              .replaceDocumentMetaOptimistic(
+                activeDoc.meta.copyWith(imageUrl: savedUrl),
+              );
+          unawaited(
+            ref.read(activeDocumentProvider.notifier).reloadActiveMetaSilently(),
+          );
+        }
         ref.read(libraryRefreshTickProvider.notifier).state++;
       }
 
       setState(() {
         _isGenerating = false;
+        _liveSteps = [];
         _assets = [created, ..._assets];
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _isGenerating = false;
+        _liveSteps = [];
         _errorMsg = '生成失败：$e';
       });
+    } finally {
+      await _genSub?.cancel();
+      _genSub = null;
     }
   }
 
@@ -362,6 +417,65 @@ class _VisualStudioDialogState extends ConsumerState<_VisualStudioDialog> {
                   ),
                 ],
               ),
+              if (_isGenerating && _liveSteps.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: palette.surfaceElevated.withValues(alpha: 0.65),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: palette.border),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      for (final st in _liveSteps)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 2.5),
+                          child: Row(
+                            children: [
+                              if (st.status == 'running')
+                                SizedBox(
+                                  width: 12,
+                                  height: 12,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 1.8,
+                                    color: palette.accent,
+                                  ),
+                                )
+                              else
+                                Icon(
+                                  st.status == 'error'
+                                      ? LucideIcons.circleAlert
+                                      : LucideIcons.circleCheck,
+                                  size: 13,
+                                  color: st.status == 'error'
+                                      ? const Color(0xFFEF4444)
+                                      : const Color(0xFF10B981),
+                                ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  st.label,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: st.status == 'running'
+                                        ? palette.textPrimary
+                                        : palette.textSecondary,
+                                    fontWeight: st.status == 'running'
+                                        ? FontWeight.w600
+                                        : FontWeight.w400,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
               if (_errorMsg != null) ...[
                 const SizedBox(height: 10),
                 Text(

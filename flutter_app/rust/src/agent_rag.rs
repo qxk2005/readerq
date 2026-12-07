@@ -686,6 +686,7 @@ where
                 "user_prompt": question,
             }),
             cancel.clone(),
+            &mut on_event,
         )
         .await
         {

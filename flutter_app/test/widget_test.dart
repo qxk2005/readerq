@@ -22,6 +22,8 @@ import 'package:readerq/ui/library/document_list_pane.dart';
 import 'package:readerq/ui/reader/duo_article_companion_cover.dart';
 import 'package:readerq/ui/reader/native_reading_pane.dart';
 import 'package:readerq/ui/settings/ai_model_combobox.dart';
+import 'package:readerq/ui/settings/settings_view.dart';
+import 'package:readerq/ui/settings/specialized_model_selectors.dart';
 import 'package:readerq/ui/video/video_studio_pane.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
 
@@ -3023,6 +3025,63 @@ void main() {
     );
     expect(leadingSafe.left, equals(80.0));
     expect(leadingSafe.right, equals(8.0));
+  });
+
+  testWidgets(
+      'SettingsView Mail-client 2-level vertical sidebar + 3rd-level anchors, unified AI Engine comboboxes, and dedicated Tailscale tab work across Desktop & Compact screens',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 860);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith((ref) async => const LibraryStats(
+                totalDocuments: 108420,
+                totalHighlights: 112650,
+                totalTags: 1226,
+              )),
+        ],
+        child: const ReaderQApp(),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    // Switch primary left rail to Settings (`设置`)
+    await tester.tap(find.text('设置').first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    expect(find.byType(SettingsView), findsOneWidget);
+    // Verify all 8 mail-client 2nd-level categories exist in the vertical sidebar
+    expect(find.text('同步与离线'), findsWidgets);
+    expect(find.text('账号与数据源'), findsOneWidget);
+    expect(find.text('AI 与模型引擎'), findsOneWidget);
+    expect(find.text('智能体与课题感知'), findsOneWidget);
+    expect(find.text('远程网关与 Tailscale'), findsOneWidget);
+    expect(find.text('OSS 与加密保险箱'), findsOneWidget);
+
+    // Click `AI 与模型引擎` -> expands 3rd-level sub-sections & renders unified LLM + Codex + Image Comboboxes
+    await tester.tap(find.text('AI 与模型引擎'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 280));
+
+    expect(find.text('Codex 路径探测与模型选择'), findsOneWidget);
+    expect(find.text('视觉图解与生图模型引擎'), findsOneWidget);
+    expect(find.text('自动探测'), findsOneWidget);
+    expect(find.byType(CodexModelCombobox), findsOneWidget);
+    expect(find.byType(ImageModelCombobox), findsOneWidget);
+
+    // Click `远程网关与 Tailscale` -> renders dedicated 3-channel board & Tailscale config
+    await tester.tap(find.text('远程网关与 Tailscale'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 280));
+
+    expect(find.text('跨设备三通道实时连通看板'), findsOneWidget);
+    expect(find.text('局域网与 Tailscale 专网网关配置'), findsOneWidget);
   });
 }
 

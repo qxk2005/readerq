@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:io';
+
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -1420,7 +1423,10 @@ class _DocumentThumbnail extends StatelessWidget {
       size: size,
     );
 
-    if (rawUrl.isEmpty || !rawUrl.startsWith('http')) {
+    final isHttp = rawUrl.startsWith('http');
+    final isLocalFile =
+        !isHttp && !kIsWeb && rawUrl.isNotEmpty && File(rawUrl).existsSync();
+    if (!isHttp && !isLocalFile) {
       return fallback;
     }
 
@@ -1428,15 +1434,23 @@ class _DocumentThumbnail extends StatelessWidget {
       borderRadius: BorderRadius.circular(9),
       child: Stack(
         children: [
-          CachedNetworkImage(
-            imageUrl: rawUrl,
-            httpHeaders: _imageHeaders(rawUrl),
-            width: size,
-            height: size,
-            fit: BoxFit.cover,
-            placeholder: (_, __) => fallback,
-            errorWidget: (_, __, ___) => fallback,
-          ),
+          if (isHttp)
+            CachedNetworkImage(
+              imageUrl: rawUrl,
+              httpHeaders: _imageHeaders(rawUrl),
+              width: size,
+              height: size,
+              fit: BoxFit.cover,
+              placeholder: (_, __) => fallback,
+              errorWidget: (_, __, ___) => fallback,
+            )
+          else
+            Image.file(
+              File(rawUrl),
+              width: size,
+              height: size,
+              fit: BoxFit.cover,
+            ),
           if (doc.isVideo)
             Positioned(
               right: 4,

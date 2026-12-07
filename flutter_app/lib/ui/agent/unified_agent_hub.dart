@@ -304,6 +304,7 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
     ReaderHaptics.lightTap();
     final sessionId = _activeSessionId ??
         'sess_${DateTime.now().toUtc().microsecondsSinceEpoch}';
+    final userBubble = '🎨 请提炼《${doc.meta.title}》的核心概念架构并绘制超清中文逻辑图解';
 
     setState(() {
       _activeSessionId = sessionId;
@@ -311,11 +312,11 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
       _isGeneratingQuickAsset = true;
       _isStreaming = true;
       _streamingMarkdown = '';
-      _streamingSteps = const [
-        AgentToolStepModel(
-          stepId: 'vis_gen',
-          toolName: 'visual_studio',
-          label: '正在提炼文章逻辑结构并绘制高清中文架构图解…',
+      _streamingSteps = [
+        const AgentToolStepModel(
+          stepId: 'vis_analyze',
+          toolName: 'analyze',
+          label: '📖 正在启动视觉架构师，准备精读全文…',
           status: 'running',
         ),
       ];
@@ -325,7 +326,7 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
           id: 'tmp_vis_u_${DateTime.now().millisecondsSinceEpoch}',
           sessionId: sessionId,
           role: 'user',
-          content: '🎨 请提炼《${doc.meta.title}》的核心概念架构并绘制高清中文逻辑图解',
+          content: userBubble,
         ),
       ];
     });
@@ -335,6 +336,9 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
       final task =
           ReaderQCoreBridge.instance.invokeStream('generate_visual_asset', {
         'document_id': doc.meta.id,
+        'document_title': doc.meta.title,
+        'session_id': sessionId,
+        'user_bubble_text': userBubble,
         'asset_type': 'diagram',
         'title': '${doc.meta.title} · 核心概念架构图解',
         'context_text': doc.plainText.length > 4000
@@ -343,9 +347,31 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
         'user_prompt': '提炼本文最核心的概念架构、因果链路与关键结论，绘制高清中文结构图解',
       });
       _cancelStream = task.cancel;
+      await _streamSub?.cancel();
+      _streamSub = task.events.listen((evt) {
+        if (!mounted) return;
+        if (evt['event'] == 'tool_step') {
+          final stepMap = evt['step'] as Map<String, dynamic>?;
+          if (stepMap != null) {
+            final step = AgentToolStepModel.fromJson(stepMap);
+            setState(() {
+              final idx =
+                  _streamingSteps.indexWhere((s) => s.stepId == step.stepId);
+              if (idx >= 0) {
+                _streamingSteps[idx] = step;
+              } else {
+                _streamingSteps = [..._streamingSteps, step];
+              }
+            });
+            _scrollToBottom();
+          }
+        }
+      });
+
       final res = await task.result as Map<String, dynamic>;
       if (!mounted) return;
       final asset = GeneratedAssetModel.fromJson(res);
+      final finishedSteps = List<AgentToolStepModel>.from(_streamingSteps);
       setState(() {
         _isGeneratingQuickAsset = false;
         _isStreaming = false;
@@ -357,11 +383,13 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
             sessionId: sessionId,
             role: 'assistant',
             content:
-                '已为你生成《${doc.meta.title}》的高清概念图解（支持点击放大、存入本篇划线笔记或复制 OSS 链接）：',
+                '已通过 Codex image-2 为你生成《${doc.meta.title}》的全彩高清图解（支持放大预览、下载保存到本机/相册、存入划线笔记或复制 OSS 链接）：',
+            toolSteps: finishedSteps,
             generatedAssets: [asset],
           ),
         ];
       });
+      unawaited(_refreshSessionsListSilently());
       _scrollToBottom();
     } catch (e) {
       if (!mounted) return;
@@ -382,6 +410,8 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
       });
       _scrollToBottom();
     } finally {
+      await _streamSub?.cancel();
+      _streamSub = null;
       _cancelStream = null;
     }
   }

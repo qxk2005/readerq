@@ -106,9 +106,12 @@ fn init_schema(conn: &Connection) -> Result<()> {
             created_at TEXT,
             updated_at TEXT,
             published_date TEXT,
+            saved_at TEXT NOT NULL DEFAULT '',
             summary TEXT,
             notes TEXT,
             image_url TEXT,
+            original_image_url TEXT,
+            custom_cover_locked INTEGER NOT NULL DEFAULT 0,
             parent_id TEXT,
             reading_progress REAL NOT NULL DEFAULT 0.0,
             last_activity_at TEXT NOT NULL DEFAULT '',
@@ -374,24 +377,54 @@ fn init_schema(conn: &Connection) -> Result<()> {
     )?;
 
     // Seamless idempotent migration for existing databases (never clears user data!)
-    let has_last_hl_col: bool = {
+    let (has_last_hl_col, has_saved_at_col, has_orig_img_col, has_cover_lock_col): (bool, bool, bool, bool) = {
         let mut s = conn.prepare("PRAGMA table_info(documents_meta)")?;
         let cols: Vec<String> = s
             .query_map([], |r| r.get::<_, String>(1))?
             .filter_map(|r| r.ok())
             .collect();
-        cols.iter().any(|c| c == "last_highlighted_at")
+        (
+            cols.iter().any(|c| c == "last_highlighted_at"),
+            cols.iter().any(|c| c == "saved_at"),
+            cols.iter().any(|c| c == "original_image_url"),
+            cols.iter().any(|c| c == "custom_cover_locked"),
+        )
     };
     if !has_last_hl_col {
         conn.execute_batch(
             "ALTER TABLE documents_meta ADD COLUMN last_highlighted_at TEXT NOT NULL DEFAULT '';",
         )?;
     }
+    if !has_saved_at_col {
+        conn.execute_batch(
+            "ALTER TABLE documents_meta ADD COLUMN saved_at TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    if !has_orig_img_col {
+        conn.execute_batch("ALTER TABLE documents_meta ADD COLUMN original_image_url TEXT;")?;
+    }
+    if !has_cover_lock_col {
+        conn.execute_batch(
+            "ALTER TABLE documents_meta ADD COLUMN custom_cover_locked INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+
+    // Purge any literal `"null"` / `"undefined"` strings in optional settings & auto-heal `https://null/` asset URLs!
+    conn.execute_batch(
+        "DELETE FROM settings WHERE TRIM(value) IN ('null', '\"null\"', 'undefined', '\"undefined\"');",
+    )?;
+    heal_null_domain_oss_urls_in_db(conn);
     conn.execute_batch(
         "
         CREATE INDEX IF NOT EXISTS idx_docs_last_hl
-            ON documents_meta(last_highlighted_at DESC, last_activity_at DESC)
+            ON documents_meta(last_highlighted_at DESC, id DESC)
             WHERE highlights_count > 0;
+        CREATE INDEX IF NOT EXISTS idx_docs_saved_created
+            ON documents_meta(location, saved_at DESC, created_at DESC, id DESC)
+            WHERE parent_id IS NULL AND location NOT IN ('trash', 'archive');
+        UPDATE documents_meta
+        SET saved_at = COALESCE(created_at, '')
+        WHERE saved_at = '' AND created_at IS NOT NULL AND created_at != '';
         UPDATE documents_meta
         SET last_highlighted_at = COALESCE(
             (SELECT MAX(created_at) FROM highlights h WHERE h.document_id = documents_meta.id),
@@ -400,6 +433,23 @@ fn init_schema(conn: &Connection) -> Result<()> {
         WHERE highlights_count > 0 AND last_highlighted_at = '';
         ",
     )?;
+
+    // One-time canonical UTC millisecond normalization (`YYYY-MM-DDTHH:MM:SS.sssZ`) across all existing
+    // `highlights` & `documents_meta` rows so V3 (`+00:00`) and V2 (`Z`) timestamps sort 100% identically!
+    let sort_norm_done: bool = conn
+        .query_row(
+            "SELECT 1 FROM settings WHERE key = 'cloud_sort_norm_v2'",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if !sort_norm_done {
+        normalize_existing_timestamps_in_place(conn)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('cloud_sort_norm_v2', 'true')",
+            [],
+        )?;
+    }
 
     // One-time seamless upgrade of legacy default `tts_provider = "system"` -> `"edge"` (`zh-CN-XiaoxiaoNeural`)
     let tts_migrated: bool = conn
@@ -457,6 +507,129 @@ pub fn normalize_iso_utc(raw: &str) -> String {
 
 pub fn now_iso_utc() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn heal_null_domain_oss_urls_in_db(conn: &Connection) {
+    let read_opt = |k: &str| -> Option<String> {
+        conn.query_row("SELECT value FROM settings WHERE key = ?1", params![k], |r| {
+            r.get::<_, String>(0)
+        })
+        .ok()
+        .map(|v| serde_json::from_str::<String>(&v).unwrap_or(v))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("null"))
+    };
+    let Some(bucket) = read_opt("oss_bucket") else {
+        return;
+    };
+    let Some(region) = read_opt("oss_region") else {
+        return;
+    };
+    let custom = read_opt("oss_custom_domain").filter(|d| d.contains('.'));
+    let good_prefix = if let Some(dom) = custom {
+        let d = dom.trim_end_matches('/');
+        if d.starts_with("http://") || d.starts_with("https://") {
+            format!("{d}/")
+        } else {
+            format!("https://{d}/")
+        }
+    } else {
+        let clean_reg = region.trim_end_matches(".aliyuncs.com");
+        format!("https://{bucket}.{clean_reg}.aliyuncs.com/")
+    };
+
+    for bad in ["https://null/", "http://null/"] {
+        let _ = conn.execute(
+            "UPDATE generated_assets SET oss_url = REPLACE(oss_url, ?1, ?2) WHERE oss_url LIKE ?3",
+            params![bad, good_prefix, format!("{bad}%")],
+        );
+        let _ = conn.execute(
+            "UPDATE agent_messages SET generated_assets_json = REPLACE(generated_assets_json, ?1, ?2) WHERE generated_assets_json LIKE ?3",
+            params![bad, good_prefix, format!("%{bad}%")],
+        );
+        let _ = conn.execute(
+            "UPDATE documents_meta SET image_url = REPLACE(image_url, ?1, ?2) WHERE image_url LIKE ?3",
+            params![bad, good_prefix, format!("{bad}%")],
+        );
+        let _ = conn.execute(
+            "UPDATE article_quests SET cover_image_url = REPLACE(cover_image_url, ?1, ?2) WHERE cover_image_url LIKE ?3",
+            params![bad, good_prefix, format!("{bad}%")],
+        );
+        let _ = conn.execute(
+            "UPDATE article_quests SET badge_image_url = REPLACE(badge_image_url, ?1, ?2) WHERE badge_image_url LIKE ?3",
+            params![bad, good_prefix, format!("{bad}%")],
+        );
+    }
+}
+
+fn normalize_existing_timestamps_in_place(conn: &Connection) -> Result<()> {
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let res: Result<()> = (|| {
+        {
+            let mut sel_hl = conn.prepare("SELECT id, created_at FROM highlights")?;
+            let rows: Vec<(String, String)> = sel_hl
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .filter_map(|r| r.ok())
+                .collect();
+            let mut upd_hl =
+                conn.prepare("UPDATE highlights SET created_at = ?2 WHERE id = ?1")?;
+            for (id, ca) in rows {
+                let norm = normalize_iso_utc(&ca);
+                if !norm.is_empty() && norm != ca {
+                    upd_hl.execute(params![id, norm])?;
+                }
+            }
+        }
+        {
+            let mut sel_doc = conn.prepare(
+                "SELECT id, COALESCE(created_at, ''), COALESCE(updated_at, ''), COALESCE(saved_at, ''), last_activity_at FROM documents_meta",
+            )?;
+            let rows: Vec<(String, String, String, String, String)> = sel_doc
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            let mut upd_doc = conn.prepare(
+                "UPDATE documents_meta
+                 SET created_at = CASE WHEN ?2 != '' THEN ?2 ELSE created_at END,
+                     updated_at = CASE WHEN ?3 != '' THEN ?3 ELSE updated_at END,
+                     saved_at = CASE WHEN ?4 != '' THEN ?4 ELSE saved_at END,
+                     last_activity_at = CASE WHEN ?5 != '' THEN ?5 ELSE last_activity_at END
+                 WHERE id = ?1",
+            )?;
+            for (id, ca, ua, sa, la) in rows {
+                let n_ca = normalize_iso_utc(&ca);
+                let n_ua = normalize_iso_utc(&ua);
+                let raw_sa = if sa.trim().is_empty() { &ca } else { &sa };
+                let n_sa = normalize_iso_utc(raw_sa);
+                let n_la = normalize_iso_utc(&la);
+                if n_ca != ca || n_ua != ua || n_sa != sa || n_la != la {
+                    upd_doc.execute(params![id, n_ca, n_ua, n_sa, n_la])?;
+                }
+            }
+        }
+        conn.execute_batch(
+            "UPDATE documents_meta
+             SET highlights_count = (SELECT COUNT(*) FROM highlights h WHERE h.document_id = documents_meta.id),
+                 last_highlighted_at = COALESCE(
+                     (SELECT MAX(created_at) FROM highlights h WHERE h.document_id = documents_meta.id),
+                     ''
+                 );",
+        )?;
+        Ok(())
+    })();
+
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 /// Parse all 3 historical tag formats (`{"tag": 1}`, `["tag"]`, `{"tag": {"name": "tag"}}`) cleanly.
@@ -546,13 +719,13 @@ pub fn upsert_documents_batch(
             INSERT INTO documents_meta (
                 id, url, source_url, title, author, source, category, location,
                 site_name, word_count, reading_time, created_at, updated_at,
-                published_date, summary, notes, image_url, parent_id,
+                published_date, saved_at, summary, notes, image_url, parent_id,
                 reading_progress, last_activity_at, has_body, has_blog, tags_csv, synced_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22, ?23, ?24
+                ?14, ?15, ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23, ?24, ?25
             )
             ON CONFLICT(id) DO UPDATE SET
                 url = COALESCE(excluded.url, documents_meta.url),
@@ -574,12 +747,16 @@ pub fn upsert_documents_batch(
                 site_name = COALESCE(excluded.site_name, documents_meta.site_name),
                 word_count = CASE WHEN excluded.word_count > 0 THEN excluded.word_count ELSE documents_meta.word_count END,
                 reading_time = COALESCE(excluded.reading_time, documents_meta.reading_time),
-                created_at = COALESCE(excluded.created_at, documents_meta.created_at),
-                updated_at = COALESCE(excluded.updated_at, documents_meta.updated_at),
+                created_at = COALESCE(NULLIF(excluded.created_at, ''), documents_meta.created_at),
+                updated_at = COALESCE(NULLIF(excluded.updated_at, ''), documents_meta.updated_at),
                 published_date = COALESCE(excluded.published_date, documents_meta.published_date),
+                saved_at = COALESCE(NULLIF(excluded.saved_at, ''), NULLIF(documents_meta.saved_at, ''), COALESCE(NULLIF(excluded.created_at, ''), '')),
                 summary = COALESCE(excluded.summary, documents_meta.summary),
                 notes = COALESCE(excluded.notes, documents_meta.notes),
-                image_url = COALESCE(excluded.image_url, documents_meta.image_url),
+                image_url = CASE
+                    WHEN documents_meta.custom_cover_locked = 1 THEN documents_meta.image_url
+                    ELSE COALESCE(NULLIF(excluded.image_url, ''), documents_meta.image_url)
+                END,
                 parent_id = COALESCE(excluded.parent_id, documents_meta.parent_id),
                 reading_progress = MAX(documents_meta.reading_progress, excluded.reading_progress),
                 last_activity_at = MAX(documents_meta.last_activity_at, excluded.last_activity_at),
@@ -631,11 +808,29 @@ pub fn upsert_documents_batch(
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("new");
+            let norm_created_opt = doc
+                .created_at
+                .as_deref()
+                .map(normalize_iso_utc)
+                .filter(|s| !s.is_empty());
+            let norm_updated_opt = doc
+                .updated_at
+                .as_deref()
+                .map(normalize_iso_utc)
+                .filter(|s| !s.is_empty());
+            let norm_saved = doc
+                .saved_at
+                .as_deref()
+                .map(normalize_iso_utc)
+                .filter(|s| !s.is_empty())
+                .or_else(|| norm_created_opt.clone())
+                .unwrap_or_default();
+
             let raw_activity = doc
                 .saved_at
                 .as_deref()
-                .or(doc.updated_at.as_deref())
                 .or(doc.created_at.as_deref())
+                .or(doc.updated_at.as_deref())
                 .unwrap_or(&now);
             let normalized_act = normalize_iso_utc(raw_activity);
             let activity = if normalized_act.is_empty() {
@@ -669,9 +864,10 @@ pub fn upsert_documents_batch(
                 doc.site_name,
                 doc.word_count.unwrap_or(0),
                 doc.reading_time,
-                doc.created_at,
-                doc.updated_at,
+                norm_created_opt,
+                norm_updated_opt,
                 doc.published_date,
+                norm_saved,
                 doc.summary,
                 doc.notes,
                 doc.image_url,
@@ -808,6 +1004,7 @@ pub fn upsert_highlights_batch(
                 color = COALESCE(excluded.color, highlights.color),
                 location_start = COALESCE(excluded.location_start, highlights.location_start),
                 location_end = COALESCE(excluded.location_end, highlights.location_end),
+                created_at = excluded.created_at,
                 updated_at = excluded.updated_at,
                 readwise_highlight_id = COALESCE(excluded.readwise_highlight_id, highlights.readwise_highlight_id),
                 tags_csv = excluded.tags_csv
@@ -958,9 +1155,9 @@ pub fn upsert_highlights_batch(
             "
             UPDATE documents_meta
             SET highlights_count = (SELECT COUNT(*) FROM highlights WHERE document_id = ?1),
-                last_highlighted_at = MAX(
-                    documents_meta.last_highlighted_at,
-                    COALESCE((SELECT MAX(created_at) FROM highlights WHERE document_id = ?1), '')
+                last_highlighted_at = COALESCE(
+                    (SELECT MAX(created_at) FROM highlights WHERE document_id = ?1),
+                    ''
                 ),
                 last_activity_at = MAX(
                     documents_meta.last_activity_at,
@@ -983,21 +1180,13 @@ pub fn query_documents(conn: &Connection, q: &DocumentQuery) -> Result<Vec<Docum
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).max(0);
 
-    let mut sql = String::from(
-        "SELECT d.id, d.url, d.source_url, d.title, d.author, d.source, d.category, d.location,
-                d.site_name, d.word_count, d.reading_time, d.created_at, d.updated_at,
-                d.published_date, d.summary, d.notes, d.image_url, d.parent_id,
-                d.reading_progress, d.last_activity_at, d.highlights_count,
-                d.has_body, d.has_blog, d.has_subtitles, d.tags_csv, d.last_highlighted_at
-         FROM documents_meta d ",
-    );
-
+    let mut from_and_joins = String::from("FROM documents_meta d ");
     let mut where_clauses = vec!["d.parent_id IS NULL".to_string(), "d.title != ''".to_string()];
     let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
 
     // Tag join (uses covering index idx_doctags_tag!)
     if let Some(ref tag) = q.tag.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        sql.push_str("INNER JOIN document_tags dt ON dt.document_id = d.id ");
+        from_and_joins.push_str("INNER JOIN document_tags dt ON dt.document_id = d.id ");
         bind_values.push(rusqlite::types::Value::Text(tag.to_lowercase()));
         where_clauses.push(format!("dt.tag_key = ?{}", bind_values.len()));
     }
@@ -1058,41 +1247,90 @@ pub fn query_documents(conn: &Connection, q: &DocumentQuery) -> Result<Vec<Docum
         where_clauses.push("d.reading_progress < 0.85".to_string());
     }
 
-    sql.push_str("WHERE ");
-    sql.push_str(&where_clauses.join(" AND "));
+    let where_sql = where_clauses.join(" AND ");
+    let base_cols = "d.id, d.url, d.source_url, d.title, d.author, d.source, d.category, d.location,
+                     d.site_name, d.word_count, d.reading_time, d.created_at, d.updated_at,
+                     d.published_date, d.summary, d.notes, d.image_url, d.parent_id,
+                     d.reading_progress, d.last_activity_at, d.highlights_count,
+                     d.has_body, d.has_blog, d.has_subtitles, d.tags_csv, d.last_highlighted_at";
 
-    match explicit_loc {
+    let mut sql = match explicit_loc {
         Some("archive") | Some("trash") => {
-            sql.push_str(" ORDER BY d.last_activity_at DESC");
+            format!(
+                "SELECT {base_cols} {from_and_joins} WHERE {where_sql}
+                 ORDER BY COALESCE(NULLIF(d.updated_at, ''), d.last_activity_at) DESC, d.id DESC"
+            )
         }
         Some("feed") => {
-            sql.push_str(
-                " ORDER BY
+            format!(
+                "SELECT {base_cols} {from_and_joins} WHERE {where_sql}
+                 ORDER BY
                     (CASE WHEN d.highlights_count > 0 AND d.last_highlighted_at != '' THEN 0 ELSE 1 END) ASC,
                     (CASE WHEN d.highlights_count > 0 AND d.last_highlighted_at != '' THEN d.last_highlighted_at ELSE '' END) DESC,
-                    COALESCE(NULLIF(d.published_date, ''), NULLIF(d.created_at, ''), d.last_activity_at) DESC,
-                    d.last_activity_at DESC",
-            );
+                    COALESCE(NULLIF(d.published_date, ''), NULLIF(d.saved_at, ''), NULLIF(d.created_at, ''), d.last_activity_at) DESC,
+                    d.id DESC"
+            )
         }
-        _ => {
-            if q.prioritize_inbox == Some(true) {
-                sql.push_str(
-                    " ORDER BY
-                        (CASE WHEN d.highlights_count > 0 AND d.last_highlighted_at != '' THEN 0 ELSE 1 END) ASC,
-                        (CASE WHEN d.highlights_count > 0 AND d.last_highlighted_at != '' THEN d.last_highlighted_at ELSE '' END) DESC,
-                        (CASE WHEN d.location = 'new' THEN 0 ELSE 1 END) ASC,
-                        d.last_activity_at DESC",
-                );
+        Some(_) => {
+            // Explicit Inbox (`new`), Later (`later`), or Shortlist (`shortlist`):
+            // Pure cloud saved_at / created_at order so macOS & iOS Library tabs match 100%!
+            if q.only_with_highlights == Some(true) {
+                format!(
+                    "SELECT {base_cols} {from_and_joins} WHERE {where_sql}
+                     ORDER BY d.last_highlighted_at DESC, COALESCE(NULLIF(d.saved_at, ''), NULLIF(d.created_at, ''), '') DESC, d.id DESC"
+                )
             } else {
-                sql.push_str(
-                    " ORDER BY
-                        (CASE WHEN d.highlights_count > 0 AND d.last_highlighted_at != '' THEN 0 ELSE 1 END) ASC,
-                        (CASE WHEN d.highlights_count > 0 AND d.last_highlighted_at != '' THEN d.last_highlighted_at ELSE '' END) DESC,
-                        d.last_activity_at DESC",
-                );
+                format!(
+                    "SELECT {base_cols} {from_and_joins} WHERE {where_sql}
+                     ORDER BY COALESCE(NULLIF(d.saved_at, ''), NULLIF(d.created_at, ''), '') DESC, d.id DESC"
+                )
             }
         }
-    }
+        None => {
+            if q.only_with_highlights == Some(true) {
+                format!(
+                    "SELECT {base_cols} {from_and_joins} WHERE {where_sql}
+                     ORDER BY d.last_highlighted_at DESC, d.id DESC"
+                )
+            } else {
+                // Curated Home Stream (`探索`: Top 6 `今日精选` = top 6 most recently highlighted;
+                // Row 7+ `探索馆藏` = pure cloud `saved_at / created_at` DESC so 2024 highlighted books
+                // never bury newly saved 2026 articles, and macOS & iOS stay 100% identical!)
+                let inbox_tier = if q.prioritize_inbox == Some(true) {
+                    "(CASE WHEN location = 'new' THEN 0 ELSE 1 END) ASC,"
+                } else {
+                    ""
+                };
+                format!(
+                    "WITH filtered AS (
+                        SELECT {base_cols}, d.saved_at,
+                               CASE
+                                   WHEN d.highlights_count > 0 AND d.last_highlighted_at != ''
+                                   THEN ROW_NUMBER() OVER (
+                                       PARTITION BY (CASE WHEN d.highlights_count > 0 AND d.last_highlighted_at != '' THEN 1 ELSE 0 END)
+                                       ORDER BY d.last_highlighted_at DESC, d.id DESC
+                                   )
+                                   ELSE 999999
+                               END AS hl_rank
+                        {from_and_joins}
+                        WHERE {where_sql}
+                    )
+                    SELECT id, url, source_url, title, author, source, category, location,
+                           site_name, word_count, reading_time, created_at, updated_at,
+                           published_date, summary, notes, image_url, parent_id,
+                           reading_progress, last_activity_at, highlights_count,
+                           has_body, has_blog, has_subtitles, tags_csv, last_highlighted_at
+                    FROM filtered
+                    ORDER BY
+                        (CASE WHEN hl_rank <= 6 THEN 0 ELSE 1 END) ASC,
+                        (CASE WHEN hl_rank <= 6 THEN hl_rank ELSE 999999 END) ASC,
+                        {inbox_tier}
+                        COALESCE(NULLIF(saved_at, ''), NULLIF(created_at, ''), '') DESC,
+                        id DESC"
+                )
+            }
+        }
+    };
 
     let active_feed_filter = q
         .feed_filter
@@ -1679,9 +1917,11 @@ pub fn update_reading_progress(conn: &Connection, doc_id: &str, progress: f64) -
     }
 
     let now = now_iso_utc();
+    // Do NOT overwrite `last_activity_at` on local scroll so opening/scrolling an article on one device
+    // never scrambles document ordering relative to other devices!
     conn.execute(
-        "UPDATE documents_meta SET reading_progress = MAX(reading_progress, ?2), last_activity_at = ?3 WHERE id = ?1",
-        params![doc_id, clamped, now],
+        "UPDATE documents_meta SET reading_progress = MAX(reading_progress, ?2) WHERE id = ?1",
+        params![doc_id, clamped],
     )?;
 
     if !doc_id.starts_with("rw_book_") {
@@ -1887,6 +2127,87 @@ pub fn update_document_metadata(
     .map_err(Into::into)
 }
 
+/// Sets or restores a custom cover image on `doc_id`:
+/// - First time a custom cover is set (`custom_cover_locked == 0`), backs up existing `image_url` into `original_image_url`.
+/// - Locks `custom_cover_locked = 1` so Readwise delta/reconcile sync never overwrites it with an older RSS/article thumbnail.
+/// - Enqueues `outbox_mutations` (`action = 'update'`, `{"image_url": ...}`) so Readwise Cloud V3 updates too!
+/// - When `restore_default == true`, restores `original_image_url` and clears `custom_cover_locked = 0`.
+pub fn apply_document_custom_cover(
+    conn: &mut Connection,
+    doc_id: &str,
+    new_image_url: Option<&str>,
+    restore_default: bool,
+) -> Result<(Option<String>, bool)> {
+    let tx = conn.transaction()?;
+    let now = now_iso_utc();
+
+    let existing_row: Option<(Option<String>, Option<String>, i64)> = tx
+        .query_row(
+            "SELECT image_url, original_image_url, custom_cover_locked FROM documents_meta WHERE id = ?1",
+            params![doc_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((cur_img, orig_img, cur_locked)) = existing_row else {
+        anyhow::bail!("未找到对应文章 ({doc_id})");
+    };
+
+    let (effective_img, next_locked) = if restore_default {
+        let restored = orig_img
+            .and_then(|s| {
+                let t = s.trim().to_string();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t)
+                }
+            });
+        tx.execute(
+            "UPDATE documents_meta
+             SET image_url = ?2, custom_cover_locked = 0, updated_at = ?3
+             WHERE id = ?1",
+            params![doc_id, restored, now],
+        )?;
+        (restored, false)
+    } else {
+        let url_clean = new_image_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("封面图片地址为空"))?
+            .to_string();
+        let backup_orig = if cur_locked == 0 && orig_img.is_none() {
+            Some(cur_img.unwrap_or_default())
+        } else {
+            orig_img
+        };
+        tx.execute(
+            "UPDATE documents_meta
+             SET image_url = ?2, original_image_url = ?3, custom_cover_locked = 1, updated_at = ?4
+             WHERE id = ?1",
+            params![doc_id, url_clean, backup_orig, now],
+        )?;
+        (Some(url_clean), true)
+    };
+
+    if !doc_id.starts_with("rw_book_") && !doc_id.starts_with("local_") {
+        let sync_url = effective_img.as_deref().unwrap_or("");
+        if restore_default || sync_url.starts_with("http://") || sync_url.starts_with("https://") {
+            let payload_json = serde_json::json!({
+                "image_url": sync_url
+            })
+            .to_string();
+            let _ = tx.execute(
+                "INSERT INTO outbox_mutations (entity_type, entity_id, action, payload_json, created_at)
+                 VALUES ('document', ?1, 'update', ?2, ?3)",
+                params![doc_id, payload_json, now],
+            );
+        }
+    }
+
+    tx.commit()?;
+    Ok((effective_img, next_locked))
+}
+
 pub fn move_documents(conn: &mut Connection, ids: &[String], location: &str) -> Result<usize> {
     let tx = conn.transaction()?;
     let now = now_iso_utc();
@@ -1953,6 +2274,11 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
         for r in rows {
             let (k, v) = r?;
             let unquoted = serde_json::from_str::<String>(&v).unwrap_or(v);
+            if unquoted.trim().eq_ignore_ascii_case("null")
+                || unquoted.trim().eq_ignore_ascii_case("undefined")
+            {
+                continue;
+            }
             map.insert(k, unquoted);
         }
     }
@@ -2179,6 +2505,14 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
             .get("mobile_gateway_url")
             .cloned()
             .filter(|s| !s.is_empty()),
+        tailscale_gateway_url: map
+            .get("tailscale_gateway_url")
+            .cloned()
+            .filter(|s| !s.is_empty()),
+        oss_relay_enabled: map
+            .get("oss_relay_enabled")
+            .map(|s| s != "false")
+            .unwrap_or(true),
         work_watch_dirs_json: map
             .get("work_watch_dirs_json")
             .cloned()
@@ -2571,11 +2905,8 @@ pub fn get_widget_briefing(conn: &Connection) -> Result<serde_json::Value> {
         "{select_cols}
          WHERE parent_id IS NULL AND title != ''
            AND location NOT IN ('trash', 'archive')
-           AND (highlights_count > 0 OR (reading_progress >= 0.02 AND reading_progress < 0.96))
-         ORDER BY
-           (CASE WHEN highlights_count > 0 AND last_highlighted_at != '' THEN 0 ELSE 1 END) ASC,
-           (CASE WHEN highlights_count > 0 AND last_highlighted_at != '' THEN last_highlighted_at ELSE '' END) DESC,
-           last_activity_at DESC
+           AND highlights_count > 0 AND last_highlighted_at != ''
+         ORDER BY last_highlighted_at DESC, id DESC
          LIMIT 6"
     ))?;
     let reading_docs: Vec<DocumentMeta> = reading_stmt
@@ -2621,9 +2952,9 @@ pub fn get_widget_briefing(conn: &Connection) -> Result<serde_json::Value> {
          WHERE parent_id IS NULL AND title != ''
            AND location NOT IN ('trash', 'archive')
          ORDER BY
-           CASE WHEN location IN ('new', 'later', 'shortlist') THEN 0 ELSE 1 END ASC,
-           COALESCE(created_at, last_activity_at) DESC,
-           last_activity_at DESC
+           CASE WHEN location = 'new' THEN 0 WHEN location IN ('later', 'shortlist') THEN 1 ELSE 2 END ASC,
+           COALESCE(NULLIF(saved_at, ''), NULLIF(created_at, ''), '') DESC,
+           id DESC
          LIMIT 60"
     ))?;
     let candidates: Vec<DocumentMeta> = latest_stmt
@@ -2706,7 +3037,12 @@ pub fn get_offline_and_sync_status(conn: &Connection) -> Result<serde_json::Valu
     let last_v3_sync = read_sync_key("last_v3_sync");
     let last_v2_sync = read_sync_key("last_v2_sync");
     let last_cloud_probe_at = read_sync_key("last_cloud_probe_at");
-    let v2_full_aligned = read_sync_key("v2_full_aligned").as_deref() == Some("1");
+    let v2_full_aligned = read_sync_key("v2_full_aligned").as_deref() == Some("3");
+    let has_v2_cursor = read_sync_key("v2_cursor").is_some();
+    let curated_reconcile_v2 = read_sync_key("curated_reconcile_ver").as_deref() == Some("2");
+    let last_curated_reconcile_epoch: i64 = read_sync_key("last_curated_reconcile_epoch")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
     let cached_cloud: Option<serde_json::Value> = read_sync_key("cached_cloud_counts")
         .and_then(|raw| serde_json::from_str(&raw).ok());
 
@@ -2792,11 +3128,18 @@ pub fn get_offline_and_sync_status(conn: &Connection) -> Result<serde_json::Valu
         }
     }
 
+    let now_epoch = Utc::now().timestamp();
+    let needs_curated_reconcile =
+        !curated_reconcile_v2 || (now_epoch - last_curated_reconcile_epoch) > 900;
+    let needs_highlights_alignment = has_v2_cursor || !v2_full_aligned;
+
     Ok(serde_json::json!({
         "last_v3_sync": last_v3_sync,
         "last_v2_sync": last_v2_sync,
         "last_cloud_probe_at": last_cloud_probe_at,
         "v2_full_aligned": v2_full_aligned,
+        "needs_curated_reconcile": needs_curated_reconcile,
+        "needs_highlights_alignment": needs_highlights_alignment,
         "local_total_docs": local_total_docs,
         "local_virtual_books": local_virtual_books,
         "local_highlights": local_highlights,

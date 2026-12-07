@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'readerq_ffi'
-  s.version          = '2.0.3'
+  s.version          = '2.0.4'
   s.summary          = 'ReaderQ Rust Core FFI Bridge for iOS & iPadOS'
   s.description      = 'Links libreaderq_core static archive for iPhone and iPad.'
   s.homepage         = 'https://github.com/qxk2005/readerq'

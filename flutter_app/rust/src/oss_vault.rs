@@ -78,12 +78,24 @@ pub fn oss_config_from_settings(s: &AppSettings) -> Result<OssConfig> {
         .unwrap_or("readerq")
         .trim_matches('/')
         .to_string();
+    let custom_domain = s
+        .oss_custom_domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| {
+            !v.is_empty()
+                && !v.eq_ignore_ascii_case("null")
+                && !v.eq_ignore_ascii_case("none")
+                && !v.eq_ignore_ascii_case("undefined")
+                && v.contains('.')
+        })
+        .map(|v| v.to_string());
     Ok(OssConfig {
         region,
         bucket,
         access_key_id,
         access_key_secret,
-        custom_domain: s.oss_custom_domain.clone().filter(|v| !v.trim().is_empty()),
+        custom_domain,
         path_prefix,
     })
 }
@@ -119,12 +131,35 @@ fn oss_internal_endpoint(cfg: &OssConfig, object_key: &str) -> String {
 pub fn oss_public_url(cfg: &OssConfig, object_key: &str) -> String {
     if let Some(ref domain) = cfg.custom_domain {
         let d = domain.trim_end_matches('/');
-        if d.starts_with("http://") || d.starts_with("https://") {
-            return format!("{}/{}", d, object_key.trim_start_matches('/'));
+        if !d.is_empty() && !d.eq_ignore_ascii_case("null") && d.contains('.') {
+            if d.starts_with("http://") || d.starts_with("https://") {
+                return format!("{}/{}", d, object_key.trim_start_matches('/'));
+            }
+            return format!("https://{}/{}", d, object_key.trim_start_matches('/'));
         }
-        return format!("https://{}/{}", d, object_key.trim_start_matches('/'));
     }
     oss_internal_endpoint(cfg, object_key)
+}
+
+/// Repairs any historical `https://null/<key>` or `http://null/<key>` URL generated when
+/// `oss_custom_domain` contained the literal `"null"` string.
+pub fn heal_oss_url_with_settings(raw_url: &str, s: &AppSettings) -> String {
+    let trimmed = raw_url.trim();
+    for bad_prefix in ["https://null/", "http://null/"] {
+        if let Some(rest) = trimmed.strip_prefix(bad_prefix) {
+            if let Ok(cfg) = oss_config_from_settings(s) {
+                return oss_public_url(&cfg, rest);
+            }
+            if let (Some(bucket), Some(region)) = (
+                s.oss_bucket.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+                s.oss_region.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+            ) {
+                let clean_reg = region.trim_end_matches(".aliyuncs.com");
+                return format!("https://{bucket}.{clean_reg}.aliyuncs.com/{rest}");
+            }
+        }
+    }
+    trimmed.to_string()
 }
 
 /// Signed OSS PUT (always authenticates against standard OSS bucket endpoint so CNAME mismatch never breaks auth!).
@@ -462,6 +497,16 @@ pub struct CloudSyncProfile {
     pub article_quests: HashMap<String, ArticleQuest>,
     #[serde(default)]
     pub generated_assets: HashMap<String, GeneratedAsset>,
+    #[serde(default)]
+    pub custom_covers: HashMap<String, CloudCustomCover>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudCustomCover {
+    pub image_url: Option<String>,
+    pub original_image_url: Option<String>,
+    pub locked: bool,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -548,6 +593,11 @@ pub fn export_local_cloud_profile(conn: &rusqlite::Connection) -> Result<CloudSy
         for r in rows {
             let (k, v) = r?;
             let unquoted = serde_json::from_str::<String>(&v).unwrap_or(v);
+            if unquoted.trim().eq_ignore_ascii_case("null")
+                || unquoted.trim().eq_ignore_ascii_case("undefined")
+            {
+                continue;
+            }
             settings_map.insert(k, unquoted);
         }
         profile.prefs_updated_ms = settings_map
@@ -584,8 +634,36 @@ pub fn export_local_cloud_profile(conn: &rusqlite::Connection) -> Result<CloudSy
         }
     }
     if let Ok(assets) = crate::agent_store::export_syncable_assets(conn, 250) {
-        for a in assets {
+        let app_s = crate::db::get_settings(conn).ok();
+        for mut a in assets {
+            if let (Some(ref u), Some(ref s)) = (&a.oss_url, &app_s) {
+                let healed = heal_oss_url_with_settings(u, s);
+                if healed != *u {
+                    a.oss_url = Some(healed);
+                }
+            }
             profile.generated_assets.insert(a.id.clone(), a);
+        }
+    }
+    {
+        let mut s = conn.prepare(
+            "SELECT id, image_url, original_image_url, custom_cover_locked, COALESCE(updated_at, '')
+             FROM documents_meta
+             WHERE custom_cover_locked = 1 OR original_image_url IS NOT NULL",
+        )?;
+        let rows = s.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                CloudCustomCover {
+                    image_url: r.get(1)?,
+                    original_image_url: r.get(2)?,
+                    locked: r.get::<_, i64>(3).unwrap_or(0) != 0,
+                    updated_at: r.get(4)?,
+                },
+            ))
+        })?;
+        for r in rows.flatten() {
+            profile.custom_covers.insert(r.0, r.1);
         }
     }
 
@@ -683,17 +761,37 @@ pub fn merge_cloud_profiles(local: &CloudSyncProfile, remote: &CloudSyncProfile)
         }
     }
 
-    // Union merge for Generated Assets
+    // Union merge for Generated Assets (preferring valid non-`https://null/` URLs!)
     for (aid, r_asset) in &remote.generated_assets {
         merged
             .generated_assets
             .entry(aid.clone())
             .and_modify(|l_asset| {
-                if l_asset.oss_url.is_none() && r_asset.oss_url.is_some() {
+                let l_bad = l_asset
+                    .oss_url
+                    .as_deref()
+                    .map(|u| u.is_empty() || u.contains("://null/"))
+                    .unwrap_or(true);
+                let r_good = r_asset
+                    .oss_url
+                    .as_deref()
+                    .map(|u| !u.is_empty() && !u.contains("://null/"))
+                    .unwrap_or(false);
+                if l_bad && r_good {
                     l_asset.oss_url = r_asset.oss_url.clone();
                 }
             })
             .or_insert_with(|| r_asset.clone());
+    }
+
+    // LWW merge for Custom Article Covers across all 6 platforms
+    for (did, r_cov) in &remote.custom_covers {
+        match merged.custom_covers.get(did) {
+            Some(l_cov) if l_cov.updated_at >= r_cov.updated_at => {}
+            _ => {
+                merged.custom_covers.insert(did.clone(), r_cov.clone());
+            }
+        }
     }
 
     merged
@@ -774,6 +872,28 @@ pub fn apply_merged_profile_to_db(
     }
     for asset in merged.generated_assets.values() {
         crate::agent_store::merge_remote_asset(&tx, asset)?;
+    }
+    for (doc_id, cov) in &merged.custom_covers {
+        tx.execute(
+            "UPDATE documents_meta
+             SET image_url = CASE
+                     WHEN COALESCE(updated_at, '') <= ?4 THEN ?2
+                     ELSE image_url
+                 END,
+                 original_image_url = COALESCE(original_image_url, ?3),
+                 custom_cover_locked = CASE
+                     WHEN COALESCE(updated_at, '') <= ?4 THEN ?5
+                     ELSE custom_cover_locked
+                 END
+             WHERE id = ?1",
+            rusqlite::params![
+                doc_id,
+                cov.image_url,
+                cov.original_image_url,
+                cov.updated_at,
+                if cov.locked { 1i64 } else { 0i64 },
+            ],
+        )?;
     }
 
     tx.commit()?;
