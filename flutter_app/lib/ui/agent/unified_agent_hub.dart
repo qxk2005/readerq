@@ -215,11 +215,13 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
     _scrollToBottom();
 
     try {
+      final allowAutoVisual = ref.read(settingsProvider).agentAutoVisual;
       final task = ReaderQCoreBridge.instance.invokeStream('stream_agent_rag', {
         'session_id': sessionId,
         'document_id': effectiveDocId,
         'scope': _scope,
         'question': q,
+        'allow_auto_visual': allowAutoVisual,
       });
       _cancelStream = task.cancel;
 
@@ -679,7 +681,7 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
         Container(
           padding: EdgeInsets.fromLTRB(
             12,
-            8,
+            7,
             12,
             8 +
                 (widget.isSheet
@@ -694,69 +696,189 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
                 : palette.surface,
             border: Border(top: BorderSide(color: palette.border)),
           ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (activeDoc != null && !widget.isGlobalModal)
-                IconButton(
-                  tooltip: '一键绘制本文概念图解',
-                  onPressed: _isGeneratingQuickAsset
-                      ? null
-                      : _generateArticleVisualDiagram,
-                  icon: _isGeneratingQuickAsset
-                      ? SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(
-                              strokeWidth: 2, color: palette.accent),
-                        )
-                      : Icon(LucideIcons.imagePlus,
-                          size: 18, color: palette.accent),
-                ),
-              Expanded(
-                child: TextField(
-                  controller: _inputCtrl,
-                  minLines: 1,
-                  maxLines: 4,
-                  textInputAction: TextInputAction.send,
-                  onSubmitted: (_) => _sendPrompt(),
-                  style: TextStyle(fontSize: 13.5, color: palette.textPrimary),
-                  decoration: InputDecoration(
-                    hintText: activeDoc != null && _scope != 'global_library'
-                        ? '向 Codex / Readwise 知识库提问（支持溯源与画图）…'
-                        : '跨全库划线与历史文章提问（句句可溯源）…',
-                    hintStyle:
-                        TextStyle(fontSize: 12.5, color: palette.textMuted),
-                    filled: true,
-                    fillColor: palette.surfaceElevated,
-                    isDense: true,
-                    contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12, vertical: 10),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(color: palette.border),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(color: palette.border),
-                    ),
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      Builder(
+                        builder: (context) {
+                          final autoVisualOn =
+                              ref.watch(settingsProvider).agentAutoVisual;
+                          return Tooltip(
+                            message: autoVisualOn
+                                ? '已开启智能主动配图：遇到架构分层、工作流或对比矩阵时将自动调用 Codex image-2 绘制配套中文示意图'
+                                : '默认仅在您提问要求画图/示意图时生图；点击开启后智能体将按回答复杂度主动配图',
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(999),
+                              onTap: () {
+                                ReaderHaptics.selectionTick();
+                                unawaited(
+                                  ref
+                                      .read(settingsProvider.notifier)
+                                      .updateMap({
+                                    'agent_auto_visual':
+                                        (!autoVisualOn).toString(),
+                                  }),
+                                );
+                              },
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 160),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                  vertical: 3.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: autoVisualOn
+                                      ? palette.accentSoft
+                                      : palette.surfaceElevated,
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(
+                                    color: autoVisualOn
+                                        ? palette.accent.withValues(alpha: 0.65)
+                                        : palette.border,
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      LucideIcons.palette,
+                                      size: 12.5,
+                                      color: autoVisualOn
+                                          ? palette.accent
+                                          : palette.textSecondary,
+                                    ),
+                                    const SizedBox(width: 4.5),
+                                    Text(
+                                      autoVisualOn ? '按需配图 · 已开启' : '按需配图',
+                                      style: TextStyle(
+                                        fontSize: 11.2,
+                                        fontWeight: autoVisualOn
+                                            ? FontWeight.w700
+                                            : FontWeight.w500,
+                                        color: autoVisualOn
+                                            ? palette.accent
+                                            : palette.textSecondary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                      if (activeDoc != null && !widget.isGlobalModal) ...[
+                        const SizedBox(width: 6),
+                        InkWell(
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: _isGeneratingQuickAsset
+                              ? null
+                              : _generateArticleVisualDiagram,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 3.5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: palette.surfaceElevated,
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(color: palette.border),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (_isGeneratingQuickAsset)
+                                  SizedBox(
+                                    width: 11,
+                                    height: 11,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 1.8,
+                                      color: palette.accent,
+                                    ),
+                                  )
+                                else
+                                  Icon(
+                                    LucideIcons.imagePlus,
+                                    size: 12.5,
+                                    color: palette.accent,
+                                  ),
+                                const SizedBox(width: 4.5),
+                                Text(
+                                  '一键图解本文',
+                                  style: TextStyle(
+                                    fontSize: 11.2,
+                                    fontWeight: FontWeight.w500,
+                                    color: palette.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                 ),
               ),
-              const SizedBox(width: 6),
-              if (_isStreaming)
-                IconButton.filledTonal(
-                  tooltip: '停止生成',
-                  onPressed: () => _cancelStream?.call(),
-                  icon: const Icon(LucideIcons.square, size: 15),
-                )
-              else
-                IconButton.filled(
-                  style: IconButton.styleFrom(backgroundColor: palette.accent),
-                  onPressed: _sendPrompt,
-                  icon: const Icon(LucideIcons.arrowUp,
-                      size: 16, color: Colors.white),
-                ),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _inputCtrl,
+                      minLines: 1,
+                      maxLines: 4,
+                      textInputAction: TextInputAction.send,
+                      onSubmitted: (_) => _sendPrompt(),
+                      style:
+                          TextStyle(fontSize: 13.5, color: palette.textPrimary),
+                      decoration: InputDecoration(
+                        hintText: activeDoc != null &&
+                                _scope != 'global_library'
+                            ? '向 Codex / Readwise 知识库提问（支持溯源与画图）…'
+                            : '跨全库划线与历史文章提问（句句可溯源）…',
+                        hintStyle:
+                            TextStyle(fontSize: 12.5, color: palette.textMuted),
+                        filled: true,
+                        fillColor: palette.surfaceElevated,
+                        isDense: true,
+                        contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 10),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          borderSide: BorderSide(color: palette.border),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          borderSide: BorderSide(color: palette.border),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  if (_isStreaming)
+                    IconButton.filledTonal(
+                      tooltip: '停止生成',
+                      onPressed: () => _cancelStream?.call(),
+                      icon: const Icon(LucideIcons.square, size: 15),
+                    )
+                  else
+                    IconButton.filled(
+                      style: IconButton.styleFrom(
+                          backgroundColor: palette.accent),
+                      onPressed: _sendPrompt,
+                      icon: const Icon(LucideIcons.arrowUp,
+                          size: 16, color: Colors.white),
+                    ),
+                ],
+              ),
             ],
           ),
         ),

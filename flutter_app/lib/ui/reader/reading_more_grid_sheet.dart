@@ -454,6 +454,63 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                             ),
                           ],
                         ),
+                        if (!meta.isVideo) ...[
+                          const SizedBox(height: 7),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: _MoreGridTile(
+                                  key: const ValueKey('more_grid_clean_noise'),
+                                  icon: activeState.isCleaningNoise
+                                      ? LucideIcons.sparkles
+                                      : (doc?.isCleaned == true
+                                          ? LucideIcons.sparkles
+                                          : LucideIcons.wandSparkles),
+                                  title: activeState.isCleaningNoise
+                                      ? '正在智能净化…'
+                                      : (doc?.isCleaned == true
+                                          ? '已净化正文（切回原版）'
+                                          : (doc?.hasCleanCache == true
+                                              ? '恢复纯净版排版'
+                                              : '智能净化正文噪音')),
+                                  badge: doc?.isCleaned == true
+                                      ? '-${doc!.cleanedRemovedCount}'
+                                      : null,
+                                  isActive: activeState.isCleaningNoise ||
+                                      doc?.isCleaned == true,
+                                  palette: palette,
+                                  onTap: () {
+                                    if (activeState.isCleaningNoise) return;
+                                    ReaderHaptics.mediumConfirm();
+                                    Navigator.of(context).pop();
+                                    final notifier = ref.read(
+                                      activeDocumentProvider.notifier,
+                                    );
+                                    if (doc?.isCleaned == true) {
+                                      unawaited(
+                                        notifier.toggleActiveArticleCleanMode(
+                                          false,
+                                        ),
+                                      );
+                                    } else if (doc?.hasCleanCache == true) {
+                                      unawaited(
+                                        notifier.toggleActiveArticleCleanMode(
+                                          true,
+                                        ),
+                                      );
+                                    } else {
+                                      unawaited(
+                                        notifier.cleanActiveArticleNoise(
+                                          force: true,
+                                        ),
+                                      );
+                                    }
+                                  },
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
 
                         Padding(
                           padding: const EdgeInsets.symmetric(vertical: 9),

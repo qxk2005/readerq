@@ -1257,3 +1257,1001 @@ pub fn align_highlights_to_plain_text(plain_text: &str, highlights: &mut [Highli
         }
     }
 }
+
+static COUNTER_NOISE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)^\s*\d+[\d,\.\s]*(?:k|w|万)?\s*(?:浏览|次浏览|阅读|人阅读|收藏|人收藏|点赞|赞|评论|条评论|分享|views?|likes?|bookmarks?|comments?)\s*$"
+    )
+    .unwrap()
+});
+
+static READING_DURATION_ONLY_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)^\s*(?:预计阅读|阅读时长[:：]?\s*)?\d+\s*(?:分钟|min|mins|minutes)\s*$")
+        .unwrap()
+});
+
+fn fnv1a32_hex(raw: &str) -> String {
+    let mut h: u32 = 0x811c9dc5;
+    for &b in raw.trim().as_bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    format!("{:08x}", h)
+}
+
+pub fn block_char_range(block: &ArticleBlock) -> Option<(usize, usize)> {
+    match block {
+        ArticleBlock::Heading {
+            char_start,
+            char_end,
+            ..
+        }
+        | ArticleBlock::Paragraph {
+            char_start,
+            char_end,
+            ..
+        }
+        | ArticleBlock::Blockquote {
+            char_start,
+            char_end,
+            ..
+        }
+        | ArticleBlock::ListItem {
+            char_start,
+            char_end,
+            ..
+        }
+        | ArticleBlock::CodeBlock {
+            char_start,
+            char_end,
+            ..
+        }
+        | ArticleBlock::MathBlock {
+            char_start,
+            char_end,
+            ..
+        }
+        | ArticleBlock::Table {
+            char_start,
+            char_end,
+            ..
+        } => Some((*char_start, *char_end)),
+        ArticleBlock::Image { .. } | ArticleBlock::Divider => None,
+    }
+}
+
+pub fn block_plain_text(block: &ArticleBlock) -> String {
+    match block {
+        ArticleBlock::Heading { text, .. }
+        | ArticleBlock::Paragraph { text, .. }
+        | ArticleBlock::Blockquote { text, .. }
+        | ArticleBlock::ListItem { text, .. } => text.clone(),
+        ArticleBlock::CodeBlock { code, .. } => code.clone(),
+        ArticleBlock::MathBlock { latex, .. } => latex.clone(),
+        ArticleBlock::Image { alt, .. } => alt.clone(),
+        ArticleBlock::Table { headers, rows, .. } => headers
+            .iter()
+            .cloned()
+            .chain(rows.iter().flatten().cloned())
+            .collect::<Vec<_>>()
+            .join(" | "),
+        ArticleBlock::Divider => String::new(),
+    }
+}
+
+fn block_link_stats(block: &ArticleBlock) -> (usize, usize) {
+    let spans = match block {
+        ArticleBlock::Heading { spans, .. }
+        | ArticleBlock::Paragraph { spans, .. }
+        | ArticleBlock::Blockquote { spans, .. }
+        | ArticleBlock::ListItem { spans, .. } => Some(spans.as_slice()),
+        _ => None,
+    };
+    let Some(spans) = spans else {
+        return (0, 0);
+    };
+    let mut link_count = 0usize;
+    let mut linked_chars = 0usize;
+    let mut prev_link: Option<&str> = None;
+    for sp in spans {
+        if let Some(l) = sp.link.as_deref() {
+            let trimmed = sp.text.trim();
+            if !trimmed.is_empty() {
+                linked_chars += trimmed.chars().count();
+                if prev_link != Some(l) {
+                    link_count += 1;
+                    prev_link = Some(l);
+                }
+            }
+        } else if !sp.text.trim().is_empty() {
+            prev_link = None;
+        }
+    }
+    (link_count, linked_chars)
+}
+
+/// Identifies block indices in `raw_blocks` that overlap any user highlight (text OR image).
+/// These blocks are strictly protected so noise cleaning can NEVER delete highlighted content.
+pub fn protected_highlight_block_indices(
+    raw_plain: &str,
+    raw_blocks: &[ArticleBlock],
+    highlights: &[Highlight],
+) -> HashSet<usize> {
+    let mut protected = HashSet::new();
+    if raw_blocks.is_empty() || highlights.is_empty() {
+        return protected;
+    }
+
+    let mut aligned: Vec<Highlight> = highlights
+        .iter()
+        .filter(|h| !h.tags.iter().any(|t| t.trim().eq_ignore_ascii_case("ai_blog")))
+        .cloned()
+        .collect();
+    if aligned.is_empty() {
+        return protected;
+    }
+
+    align_highlights_to_plain_text(raw_plain, &mut aligned);
+
+    // Collect highlighted image URLs & `-src<fnv1a>-` fingerprints
+    let mut hl_img_urls: HashSet<String> = HashSet::new();
+    let mut hl_img_fps: HashSet<String> = HashSet::new();
+    for hl in &aligned {
+        for cap in MD_IMG_RE.captures_iter(&hl.text) {
+            if let Some(m) = cap.get(2) {
+                let u = m.as_str().trim();
+                if !u.is_empty() {
+                    hl_img_urls.insert(u.to_string());
+                    if let Some(pos) = u.find("-src") {
+                        let rest = &u[pos + 4..];
+                        if rest.len() >= 9 && rest.as_bytes()[8] == b'-' {
+                            hl_img_fps.insert(rest[..8].to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (idx, block) in raw_blocks.iter().enumerate() {
+        match block {
+            ArticleBlock::Image { src, .. } => {
+                let s = src.trim();
+                if !s.is_empty() {
+                    let fp = fnv1a32_hex(s);
+                    if hl_img_urls.contains(s) || hl_img_fps.contains(&fp) {
+                        protected.insert(idx);
+                    }
+                }
+            }
+            _ => {
+                if let Some((bs, be)) = block_char_range(block) {
+                    if be > bs {
+                        for hl in &aligned {
+                            if let (Some(hs), Some(he)) = (hl.location_start, hl.location_end) {
+                                if hs >= 0 && he > hs {
+                                    let h_s = hs as usize;
+                                    let h_e = he as usize;
+                                    if bs < h_e && be > h_s {
+                                        protected.insert(idx);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    protected
+}
+
+/// Rebuilds `(plain_text, blocks)` excluding `remove_set`, shifting every block and `InlineSpan`
+/// UTF-16 offset cleanly with zero drift.
+pub fn rebuild_blocks_excluding_indices(
+    raw_blocks: &[ArticleBlock],
+    remove_set: &HashSet<usize>,
+) -> (String, Vec<ArticleBlock>) {
+    let mut plain_buf = String::new();
+    let mut cursor = 0usize;
+    let mut out_blocks: Vec<ArticleBlock> = Vec::with_capacity(raw_blocks.len());
+
+    fn push_rebuilt_plain(plain_buf: &mut String, cursor: &mut usize, text: &str) -> (usize, usize) {
+        if !plain_buf.is_empty() && !text.is_empty() {
+            plain_buf.push('\n');
+            *cursor += 1;
+        }
+        let start = *cursor;
+        plain_buf.push_str(text);
+        *cursor += utf16_len(text);
+        (start, *cursor)
+    }
+
+    fn shift_spans(old_start: usize, new_start: usize, spans: &[InlineSpan]) -> Vec<InlineSpan> {
+        spans
+            .iter()
+            .map(|sp| {
+                let rel_s = sp.char_start.saturating_sub(old_start);
+                let rel_e = sp.char_end.saturating_sub(old_start);
+                InlineSpan {
+                    text: sp.text.clone(),
+                    bold: sp.bold,
+                    italic: sp.italic,
+                    code: sp.code,
+                    math: sp.math,
+                    link: sp.link.clone(),
+                    char_start: new_start + rel_s,
+                    char_end: new_start + rel_e,
+                }
+            })
+            .collect()
+    }
+
+    for (idx, block) in raw_blocks.iter().enumerate() {
+        if remove_set.contains(&idx) {
+            continue;
+        }
+        match block {
+            ArticleBlock::Heading {
+                level,
+                text,
+                char_start,
+                spans,
+                ..
+            } => {
+                let (s, e) = push_rebuilt_plain(&mut plain_buf, &mut cursor, text);
+                out_blocks.push(ArticleBlock::Heading {
+                    level: *level,
+                    text: text.clone(),
+                    char_start: s,
+                    char_end: e,
+                    spans: shift_spans(*char_start, s, spans),
+                });
+            }
+            ArticleBlock::Paragraph {
+                text,
+                char_start,
+                spans,
+                ..
+            } => {
+                let (s, e) = push_rebuilt_plain(&mut plain_buf, &mut cursor, text);
+                out_blocks.push(ArticleBlock::Paragraph {
+                    text: text.clone(),
+                    char_start: s,
+                    char_end: e,
+                    spans: shift_spans(*char_start, s, spans),
+                });
+            }
+            ArticleBlock::Blockquote {
+                text,
+                char_start,
+                spans,
+                ..
+            } => {
+                let (s, e) = push_rebuilt_plain(&mut plain_buf, &mut cursor, text);
+                out_blocks.push(ArticleBlock::Blockquote {
+                    text: text.clone(),
+                    char_start: s,
+                    char_end: e,
+                    spans: shift_spans(*char_start, s, spans),
+                });
+            }
+            ArticleBlock::ListItem {
+                ordered,
+                index,
+                text,
+                char_start,
+                spans,
+                ..
+            } => {
+                let (s, e) = push_rebuilt_plain(&mut plain_buf, &mut cursor, text);
+                out_blocks.push(ArticleBlock::ListItem {
+                    ordered: *ordered,
+                    index: *index,
+                    text: text.clone(),
+                    char_start: s,
+                    char_end: e,
+                    spans: shift_spans(*char_start, s, spans),
+                });
+            }
+            ArticleBlock::CodeBlock { language, code, .. } => {
+                let (s, e) = push_rebuilt_plain(&mut plain_buf, &mut cursor, code);
+                out_blocks.push(ArticleBlock::CodeBlock {
+                    language: language.clone(),
+                    code: code.clone(),
+                    char_start: s,
+                    char_end: e,
+                });
+            }
+            ArticleBlock::MathBlock { latex, .. } => {
+                let (s, e) = push_rebuilt_plain(&mut plain_buf, &mut cursor, latex);
+                out_blocks.push(ArticleBlock::MathBlock {
+                    latex: latex.clone(),
+                    char_start: s,
+                    char_end: e,
+                });
+            }
+            ArticleBlock::Image { src, alt, .. } => {
+                out_blocks.push(ArticleBlock::Image {
+                    src: src.clone(),
+                    alt: alt.clone(),
+                    char_start: cursor,
+                    char_end: cursor,
+                });
+            }
+            ArticleBlock::Table { headers, rows, .. } => {
+                let flat = headers
+                    .iter()
+                    .cloned()
+                    .chain(rows.iter().flatten().cloned())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                let (s, e) = push_rebuilt_plain(&mut plain_buf, &mut cursor, &flat);
+                out_blocks.push(ArticleBlock::Table {
+                    headers: headers.clone(),
+                    rows: rows.clone(),
+                    char_start: s,
+                    char_end: e,
+                });
+            }
+            ArticleBlock::Divider => {
+                if !out_blocks.is_empty() && !matches!(out_blocks.last(), Some(ArticleBlock::Divider))
+                {
+                    out_blocks.push(ArticleBlock::Divider);
+                }
+            }
+        }
+    }
+
+    while matches!(out_blocks.last(), Some(ArticleBlock::Divider)) {
+        out_blocks.pop();
+    }
+
+    // Safety fallback: never wipe out the entire article!
+    if out_blocks.is_empty() && !raw_blocks.is_empty() {
+        return rebuild_blocks_excluding_indices(raw_blocks, &HashSet::new());
+    }
+
+    (plain_buf, out_blocks)
+}
+
+fn is_logo_or_ad_banner_image(src: &str, alt: &str, idx: usize, total: usize) -> bool {
+    let sl = src.to_ascii_lowercase();
+    let al = alt.trim().to_lowercase();
+    if idx <= 90
+        && (sl.contains("/logo.")
+            || sl.contains("/images/logo")
+            || sl.ends_with("logo.png")
+            || sl.ends_with("logo.svg")
+            || sl.contains("site-logo")
+            || sl.ends_with("/vip.svg")
+            || sl.contains("appdownload")
+            || sl.contains("avatar_")
+            || sl.contains("/tag/")
+            || al == "logo")
+    {
+        return true;
+    }
+    if (idx <= 90 || idx + 45 >= total)
+        && (sl.contains("qrcode")
+            || sl.contains("qr_code")
+            || sl.contains("wx_qr")
+            || sl.contains("appdownload")
+            || al == "公众号"
+            || al == "视频号"
+            || al.contains("二维码")
+            || al.contains("扫码关注")
+            || al.contains("下载app"))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_duplicate_title_block(text: &str, doc_title: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+    let nt = norm(text);
+    let ndt = norm(doc_title);
+    if ndt.chars().count() < 6 || nt.chars().count() < ndt.chars().count() {
+        return false;
+    }
+    if nt == ndt {
+        return true;
+    }
+    if let Some(rest) = nt.strip_prefix(&ndt) {
+        return rest.starts_with('|')
+            || rest.starts_with('-')
+            || rest.starts_with('—')
+            || rest.starts_with('_')
+            || rest.starts_with('丨');
+    }
+    false
+}
+
+fn is_portal_header_chrome_line(
+    text: &str,
+    idx: usize,
+    total: usize,
+    links: usize,
+    linked_chars: usize,
+) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let char_len = t.chars().count();
+
+    // ICP / telecom license / copyright footer lines
+    if (idx + 60 >= total || idx <= 10)
+        && (t.contains("ICP备")
+            || t.contains("公网安备")
+            || t.contains("增值电信业务经营许可证")
+            || t.contains("广播电视节目制作经营许可证")
+            || (t.contains("版权所有") && (t.contains("©") || t.contains("公司")))
+            || t.starts_with("旗下品牌:")
+            || t.starts_with("旗下品牌："))
+    {
+        return true;
+    }
+
+    // Portal header menus, VIP modals, login modals & article metadata counters (can span 0..90 on scraped portals!)
+    if idx <= 90 {
+        if matches!(
+            t,
+            "首页"
+                | "分类浏览"
+                | "培训课程"
+                | "活动讲座"
+                | "企业培训"
+                | "问答"
+                | "AI社区"
+                | "摸鱼"
+                | "客户端"
+                | "APP"
+                | "APP下载"
+                | "搜索"
+                | "发布"
+                | "登录"
+                | "注册"
+                | "登录 / 注册"
+                | "注册 | 登录"
+                | "立即登录"
+                | "点我注册"
+                | "首次使用？"
+                | "投稿"
+                | "起点课堂会员权益"
+                | "会员专属社群"
+                | "荣耀标识"
+                | "开通会员"
+        ) {
+            return true;
+        }
+        if t.contains("userInfo.member")
+            || t.contains("即可获得以下权益")
+            || t.contains("起点课堂会员")
+            || t.contains("体系课特权")
+            || t.contains("行业大会特权")
+            || t.contains("专项技能课")
+            || t.contains("职场软技能直播")
+            || t.contains("求职辅导直播")
+            || t.contains("专业技能直播")
+            || (t.contains("注册 | 登录") && char_len <= 160)
+            || (t.contains("首次使用？") && t.contains("点我注册"))
+        {
+            return true;
+        }
+        if links >= 3
+            && linked_chars * 10 >= char_len.max(1) * 5
+            && (t.starts_with("培训课程")
+                || t.starts_with("分类浏览")
+                || t.contains("篇文章")
+                || t.contains("查看更多")
+                || t.contains("特训营")
+                || t.contains("私教课"))
+        {
+            return true;
+        }
+        if COUNTER_NOISE_RE.is_match(t) {
+            return true;
+        }
+    }
+
+    // Footer markers (about site, partners, friend links, policy links, follow QR labels)
+    if idx + 80 >= total {
+        if matches!(
+            t,
+            "友情链接"
+                | "合作伙伴"
+                | "隐私政策"
+                | "投稿须知"
+                | "意见反馈"
+                | "帮助中心"
+                | "相关推荐"
+                | "相关阅读"
+                | "推荐阅读"
+                | "延伸阅读"
+                | "公众号"
+                | "视频号"
+        ) {
+            return true;
+        }
+        if t.starts_with("关于 ") && (t.contains("平台") || t.contains("woshipm") || t.contains("学习、交流")) {
+            return true;
+        }
+    }
+
+    // Promo / QR follow / reprint boilerplate near article boundaries
+    if (idx <= 12 || idx + 35 >= total)
+        && char_len <= 120
+        && (t.contains("长按识别二维码")
+            || t.contains("扫码关注公众号")
+            || t.contains("点击上方蓝字关注")
+            || t.contains("未经许可，禁止转载")
+            || t.contains("未经许可禁止转载")
+            || t.contains("添加微信领取")
+            || t.contains("回复关键词领取"))
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Fast O(N) detector deciding whether an article exhibits scraped web-chrome / ad / menu clutter
+/// worth purifying via Codex Agent on open.
+pub fn detect_article_noise_hint(raw_blocks: &[ArticleBlock], doc_title: &str) -> bool {
+    let total = raw_blocks.len();
+    if total < 4 {
+        return false;
+    }
+
+    let mut score = 0usize;
+    let mut consecutive_short_link_items = 0usize;
+
+    for (idx, block) in raw_blocks.iter().enumerate() {
+        match block {
+            ArticleBlock::Image { src, alt, .. } => {
+                if is_logo_or_ad_banner_image(src, alt, idx, total) {
+                    score += 2;
+                }
+            }
+            _ => {
+                let text = block_plain_text(block);
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if idx <= 80 && is_duplicate_title_block(trimmed, doc_title) {
+                    score += 1;
+                }
+                let (links, linked_chars) = block_link_stats(block);
+                if is_portal_header_chrome_line(trimmed, idx, total, links, linked_chars) {
+                    score += 2;
+                }
+
+                let char_len = trimmed.chars().count();
+                let is_pure_short_link_li = matches!(block, ArticleBlock::ListItem { ordered: false, .. })
+                    && char_len <= 24
+                    && links >= 1
+                    && linked_chars * 10 >= char_len.max(1) * 7;
+                if (idx <= 55 || idx + 80 >= total) && is_pure_short_link_li {
+                    consecutive_short_link_items += 1;
+                    if consecutive_short_link_items == 4 {
+                        score += 2;
+                    }
+                } else {
+                    consecutive_short_link_items = 0;
+                }
+            }
+        }
+        if score >= 2 {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Deterministic surgical boundary-aware fallback cleaner (used ONLY if Codex & cloud LLM are offline).
+/// Sweeps contiguous portal headers (0..body_start) and portal footers (footer_start..total) cleanly
+/// instead of leaving fragmented VIP/APP/QR crumbs behind.
+pub fn heuristic_clean_noise_indices(
+    raw_blocks: &[ArticleBlock],
+    doc_title: &str,
+    protected: &HashSet<usize>,
+) -> Vec<usize> {
+    let total = raw_blocks.len();
+    if total < 4 {
+        return Vec::new();
+    }
+
+    let mut candidate: HashSet<usize> = HashSet::new();
+    let mut header_chrome_hits = 0usize;
+    let mut last_header_anchor: Option<usize> = None;
+    let header_scan_limit = (total * 45 / 100).min(95);
+
+    // 1. Direct chrome, logo, counter, and duplicate-title detection
+    for (idx, block) in raw_blocks.iter().enumerate() {
+        if protected.contains(&idx) {
+            continue;
+        }
+        match block {
+            ArticleBlock::Image { src, alt, .. } => {
+                if is_logo_or_ad_banner_image(src, alt, idx, total) {
+                    candidate.insert(idx);
+                    if idx <= header_scan_limit {
+                        header_chrome_hits += 1;
+                        last_header_anchor = Some(idx);
+                    }
+                }
+            }
+            _ => {
+                let text = block_plain_text(block);
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if idx <= header_scan_limit && is_duplicate_title_block(trimmed, doc_title) {
+                    candidate.insert(idx);
+                    if idx > 0 && header_chrome_hits >= 2 {
+                        last_header_anchor = Some(idx);
+                    }
+                    continue;
+                }
+                let (links, linked_chars) = block_link_stats(block);
+                if is_portal_header_chrome_line(trimmed, idx, total, links, linked_chars) {
+                    candidate.insert(idx);
+                    if idx <= header_scan_limit {
+                        header_chrome_hits += 1;
+                        last_header_anchor = Some(idx);
+                    }
+                    continue;
+                }
+                // Bare "36 分钟" or ISO date right next to scraped header chrome / counters
+                if idx <= header_scan_limit
+                    && (READING_DURATION_ONLY_RE.is_match(trimmed)
+                        || (trimmed.len() == 10
+                            && trimmed.chars().nth(4) == Some('-')
+                            && trimmed.chars().nth(7) == Some('-')))
+                    && header_chrome_hits >= 2
+                {
+                    candidate.insert(idx);
+                    last_header_anchor = Some(idx);
+                }
+            }
+        }
+    }
+
+    // 2. Header boundary sweep: when >= 3 portal chrome blocks precede a header boundary anchor
+    //    (e.g. nav menu + VIP modal + login modal + duplicate title + view counters), sweep ALL blocks
+    //    from `0..=anchor` (stopping before any genuine long prose paragraph > 95 chars with low link density!).
+    if header_chrome_hits >= 3 {
+        if let Some(anchor) = last_header_anchor {
+            let mut safe_end = anchor;
+            for k in 0..=anchor {
+                if protected.contains(&k) {
+                    safe_end = k.saturating_sub(1);
+                    break;
+                }
+                let text = block_plain_text(&raw_blocks[k]);
+                let trimmed = text.trim();
+                let clen = trimmed.chars().count();
+                let (links, linked_chars) = block_link_stats(&raw_blocks[k]);
+                let is_long_prose = matches!(
+                    raw_blocks[k],
+                    ArticleBlock::Paragraph { .. } | ArticleBlock::Blockquote { .. }
+                ) && clen >= 95
+                    && linked_chars * 10 < clen * 4
+                    && !is_portal_header_chrome_line(trimmed, k, total, links, linked_chars);
+                if is_long_prose {
+                    safe_end = k.saturating_sub(1);
+                    break;
+                }
+            }
+            for k in 0..=safe_end {
+                if !protected.contains(&k) {
+                    candidate.insert(k);
+                }
+            }
+            // Also sweep immediate trailing metadata counters right after `safe_end` (author, date, views, mins)
+            let mut cursor = safe_end + 1;
+            let max_trail = (safe_end + 10).min(total);
+            while cursor < max_trail {
+                if protected.contains(&cursor) {
+                    break;
+                }
+                match &raw_blocks[cursor] {
+                    ArticleBlock::Image { src, alt, .. }
+                        if is_logo_or_ad_banner_image(src, alt, cursor, total) =>
+                    {
+                        candidate.insert(cursor);
+                        cursor += 1;
+                    }
+                    b => {
+                        let t = block_plain_text(b);
+                        let tr = t.trim();
+                        let clen = tr.chars().count();
+                        let (links, linked_chars) = block_link_stats(b);
+                        let is_meta_crumb = tr.is_empty()
+                            || COUNTER_NOISE_RE.is_match(tr)
+                            || READING_DURATION_ONLY_RE.is_match(tr)
+                            || is_portal_header_chrome_line(tr, cursor, total, links, linked_chars)
+                            || (clen <= 16
+                                && (tr.len() == 10 && tr.chars().nth(4) == Some('-')))
+                            || (clen <= 18 && links >= 1 && linked_chars * 10 >= clen.max(1) * 7);
+                        if is_meta_crumb {
+                            candidate.insert(cursor);
+                            cursor += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Footer boundary sweep: find earliest unmistakable portal footer marker in the last 45%
+    //    and sweep everything from that marker to `total - 1` (never crossing a protected highlight!).
+    let footer_min_idx = (total * 55 / 100).max(2);
+    let mut footer_cut: Option<usize> = None;
+    for idx in footer_min_idx..total {
+        let text = block_plain_text(&raw_blocks[idx]);
+        let trimmed = text.trim();
+        let is_footer_start = matches!(
+            trimmed,
+            "合作伙伴" | "友情链接" | "相关推荐" | "相关阅读" | "推荐阅读"
+        ) || trimmed.starts_with("旗下品牌:")
+            || trimmed.starts_with("旗下品牌：")
+            || trimmed.contains("ICP备")
+            || trimmed.contains("公网安备")
+            || (trimmed == "关于"
+                && idx + 1 < total
+                && block_plain_text(&raw_blocks[idx + 1]).contains("平台"));
+        if is_footer_start {
+            footer_cut = Some(idx);
+            break;
+        }
+    }
+    if let Some(cut) = footer_cut {
+        // Only sweep down if no protected highlight sits inside `cut..total`
+        let has_prot_after = (cut..total).any(|k| protected.contains(&k));
+        if !has_prot_after {
+            for k in cut..total {
+                candidate.insert(k);
+            }
+        }
+    }
+
+    // 4. Contiguous unordered link-directory clusters (>= 4 short linked list items in header/footer)
+    let mut run_start: Option<usize> = None;
+    for idx in 0..=total {
+        let is_nav_li = if idx < total && (idx <= 55 || idx + 110 >= total) {
+            match &raw_blocks[idx] {
+                ArticleBlock::ListItem {
+                    ordered: false,
+                    text,
+                    ..
+                } => {
+                    let t = text.trim();
+                    let clen = t.chars().count();
+                    let (links, linked_chars) = block_link_stats(&raw_blocks[idx]);
+                    (clen <= 36 && links >= 1 && linked_chars * 10 >= clen.max(1) * 6)
+                        || candidate.contains(&idx)
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+
+        if is_nav_li {
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
+        } else if let Some(st) = run_start.take() {
+            if idx - st >= 4 {
+                for k in st..idx {
+                    if !protected.contains(&k) {
+                        candidate.insert(k);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sorted: Vec<usize> = candidate.into_iter().collect();
+    sorted.sort_unstable();
+    sorted
+}
+
+/// Formats `raw_blocks` into a compact indexed outline for Codex surgical noise cleaning.
+pub fn format_blocks_outline_for_cleaner(
+    raw_blocks: &[ArticleBlock],
+    protected: &HashSet<usize>,
+) -> String {
+    let mut out = String::with_capacity(raw_blocks.len() * 64);
+    for (idx, block) in raw_blocks.iter().enumerate() {
+        let prot_tag = if protected.contains(&idx) {
+            " [PROTECTED_HIGHLIGHT]"
+        } else {
+            ""
+        };
+        match block {
+            ArticleBlock::Image { src, alt, .. } => {
+                let short_src: String = src.chars().rev().take(56).collect::<Vec<_>>().into_iter().rev().collect();
+                let short_alt: String = alt.trim().chars().take(40).collect();
+                out.push_str(&format!(
+                    "[{idx}] image{prot_tag} alt=\"{short_alt}\" src=\"...{short_src}\"\n"
+                ));
+            }
+            ArticleBlock::Divider => {
+                out.push_str(&format!("[{idx}] divider{prot_tag}\n"));
+            }
+            _ => {
+                let kind = match block {
+                    ArticleBlock::Heading { level, .. } => format!("h{level}"),
+                    ArticleBlock::Paragraph { .. } => "p".to_string(),
+                    ArticleBlock::Blockquote { .. } => "quote".to_string(),
+                    ArticleBlock::ListItem { ordered: true, .. } => "oli".to_string(),
+                    ArticleBlock::ListItem { ordered: false, .. } => "uli".to_string(),
+                    ArticleBlock::CodeBlock { .. } => "code".to_string(),
+                    ArticleBlock::MathBlock { .. } => "math".to_string(),
+                    ArticleBlock::Table { .. } => "table".to_string(),
+                    _ => "block".to_string(),
+                };
+                let text = block_plain_text(block).replace('\n', " ");
+                let trimmed = text.trim();
+                let clen = trimmed.chars().count();
+                let (links, linked_chars) = block_link_stats(block);
+                let preview: String = if clen <= 110 {
+                    trimmed.to_string()
+                } else {
+                    let head: String = trimmed.chars().take(74).collect();
+                    let tail: String = trimmed
+                        .chars()
+                        .rev()
+                        .take(26)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    format!("{head} … {tail}")
+                };
+                if links > 0 {
+                    out.push_str(&format!(
+                        "[{idx}] {kind}(len={clen},links={links},link_chars={linked_chars}){prot_tag}: {preview}\n"
+                    ));
+                } else {
+                    out.push_str(&format!("[{idx}] {kind}(len={clen}){prot_tag}: {preview}\n"));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod noise_clean_tests {
+    use super::*;
+
+    #[test]
+    fn test_woshipm_noise_detection_and_lossless_block_rebuild() {
+        let sample_html = r#"
+            <div>对话OpenRouter CEO：Harness 正在取代超级 App | 人人都是产品经理</div>
+            <p><img src="https://image.woshipm.com/fp/images/logo.png" alt="人人都是产品经理" /></p>
+            <ul>
+                <li><a href="https://www.woshipm.com/">首页</a></li>
+                <li><a>培训课程</a> <a href="https://qidianla.com/a">名师辅导课</a> <a href="https://qidianla.com/b">AI产品经理特训营</a> <a href="https://qidianla.com/c">查看更多</a></li>
+                <li><a>分类浏览</a> <a href="https://woshipm.com/1">业界动态 31502篇文章</a> <a href="https://woshipm.com/2">产品设计 19591篇文章</a> <a href="https://woshipm.com/3">产品运营 15377篇文章</a></li>
+                <li><a href="https://woshipm.com/act">活动讲座</a></li>
+                <li><a href="https://woshipm.com/qa">问答</a></li>
+            </ul>
+            <div><a href="https://api.woshipm.com/search">搜索</a></div>
+            <div>APP <img src="https://image.woshipm.com/build/img/footer-appdownload.png" /></div>
+            <div><img src="https://image.woshipm.com/VIP.svg" /></div>
+            <div>起点课堂会员权益</div>
+            <div>注册 | 登录</div>
+            <div>登录人人都是产品经理即可获得以下权益</div>
+            <h2>对话OpenRouter CEO：Harness 正在取代超级 App</h2>
+            <p>872 浏览</p>
+            <p>2 收藏</p>
+            <p>36 分钟</p>
+            <p><img src="https://image.woshipm.com/2026/09/openrouter-hero.png" alt="OpenRouter CEO" /></p>
+            <p>在创办 OpenRouter 之前，Alex Atallah 最广为人知的身份，是 <strong>OpenSea</strong> 的联合创始人。</p>
+            <p>如今，Alex 把这套经验带到了 OpenRouter，连接不同模型与推理服务商。</p>
+            <div>合作伙伴</div>
+            <ul>
+                <li><a href="https://pm265.com">PM265</a></li>
+                <li><a href="https://pmbaobao.com">产品经理导航</a></li>
+                <li><a href="https://qidianla.com">起点课堂</a></li>
+                <li><a href="https://zbj.com">猪八戒网</a></li>
+                <li><a href="https://imooc.com">慕课网</a></li>
+            </ul>
+            <p>©2010-2024 - 人人都是产品经理 - 粤ICP备14037330号 版权所有 © 深圳聚力创想信息科技有限公司</p>
+        "#;
+
+        let title = "对话OpenRouter CEO：Harness 正在取代超级 App";
+        let (raw_plain, raw_blocks) = parse_html_to_blocks(sample_html, Some("https://www.woshipm.com"));
+        assert!(detect_article_noise_hint(&raw_blocks, title));
+
+        // Add a user highlight on a paragraph + intentionally also test protecting a block
+        let mut hls = vec![Highlight {
+            id: "hl_1".to_string(),
+            document_id: "doc_1".to_string(),
+            text: "OpenSea 的联合创始人".to_string(),
+            note: String::new(),
+            color: "yellow".to_string(),
+            location_start: None,
+            location_end: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            readwise_highlight_id: None,
+            tags: Vec::new(),
+            document_title: None,
+            document_author: None,
+            source_url: None,
+            category: None,
+            fsrs_stability: 0.0,
+            fsrs_difficulty: 5.0,
+            fsrs_due_at: None,
+            fsrs_reps: 0,
+            fsrs_lapses: 0,
+            fsrs_state: 0,
+        }];
+
+        let protected = protected_highlight_block_indices(&raw_plain, &raw_blocks, &hls);
+        assert_eq!(protected.len(), 1);
+
+        let remove_vec = heuristic_clean_noise_indices(&raw_blocks, title, &protected);
+        let remove_set: HashSet<usize> = remove_vec.into_iter().collect();
+        assert!(!remove_set.is_empty());
+
+        let (clean_plain, clean_blocks) = rebuild_blocks_excluding_indices(&raw_blocks, &remove_set);
+        assert!(!clean_plain.contains("培训课程"));
+        assert!(!clean_plain.contains("分类浏览"));
+        assert!(!clean_plain.contains("起点课堂会员权益"));
+        assert!(!clean_plain.contains("注册 | 登录"));
+        assert!(!clean_plain.contains("872 浏览"));
+        assert!(!clean_plain.contains("合作伙伴"));
+        assert!(!clean_plain.contains("粤ICP备"));
+        assert!(!clean_plain.contains("猪八戒网"));
+        assert!(clean_plain.contains("在创办 OpenRouter 之前"));
+        assert!(clean_plain.contains("如今，Alex 把这套经验带到了 OpenRouter"));
+
+        // Verify hero image is preserved while site logo is removed
+        let imgs: Vec<&str> = clean_blocks
+            .iter()
+            .filter_map(|b| match b {
+                ArticleBlock::Image { src, .. } => Some(src.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(imgs, vec!["https://image.woshipm.com/2026/09/openrouter-hero.png"]);
+
+        // Verify zero UTF-16 span drift on rebuilt blocks and highlight re-alignment!
+        let clean_u16: Vec<u16> = clean_plain.encode_utf16().collect();
+        for b in &clean_blocks {
+            if let ArticleBlock::Paragraph { spans, .. } = b {
+                for sp in spans {
+                    let sliced = String::from_utf16(&clean_u16[sp.char_start..sp.char_end]).unwrap();
+                    assert_eq!(sliced, sp.text);
+                }
+            }
+        }
+        align_highlights_to_plain_text(&clean_plain, &mut hls);
+        let hs = hls[0].location_start.unwrap() as usize;
+        let he = hls[0].location_end.unwrap() as usize;
+        assert_eq!(
+            String::from_utf16(&clean_u16[hs..he]).unwrap(),
+            "OpenSea 的联合创始人"
+        );
+    }
+}

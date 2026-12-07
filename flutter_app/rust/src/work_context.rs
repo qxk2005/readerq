@@ -3,10 +3,12 @@ use crate::agent_store::{
     compute_work_profile_hash, get_doc_work_insight, list_work_topics, upsert_doc_work_insight,
     upsert_work_topic,
 };
-use crate::db::{get_document_full, get_settings, open_db, query_documents};
+use crate::db::{
+    get_document_full, get_settings, open_db, query_work_topic_candidates,
+};
 use crate::models::{
-    AppSettings, BlockWorkAnnotation, DocWorkInsight, DocumentMeta, DocumentQuery,
-    WorkRecommendationItem, WorkTopic,
+    AppSettings, BlockWorkAnnotation, DocWorkInsight, DocumentMeta, WorkRecommendationItem,
+    WorkTopic,
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -653,7 +655,23 @@ where
     })
 }
 
-/// Gold-mines local Readwise Library (Inbox / Later / Archive Gems) + RSS Feeds for articles matching active Work/Research Topics!
+fn canonical_doc_sort_date(doc: &DocumentMeta) -> &str {
+    doc.published_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            doc.created_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+}
+
+/// Gold-mines local Readwise Library (Inbox / Later) + RSS Feeds for articles matching active Work/Research Topics!
+/// Uses 100% cross-device deterministic metadata matching & canonical sorting (`score DESC -> published_date DESC -> id DESC`)
+/// with ZERO dependence on local `reading_progress`, local `last_activity_at`, or locally cached body text.
 pub fn recommend_work_articles(
     conn: &Connection,
     location_filter: Option<&str>,
@@ -666,23 +684,18 @@ pub fn recommend_work_articles(
 
     let mut candidate_map: HashMap<String, DocumentMeta> = HashMap::new();
 
-    // 1. Pull candidate documents via fast FTS5 keyword queries per topic
+    // 1. Pull candidate documents via pure-metadata queries ordered strictly by cloud published_date/saved_at
     for t in &topics {
         let mut terms = t.keywords.clone();
         terms.push(t.title.clone());
-        for kw in terms.iter().take(5) {
-            if kw.trim().chars().count() < 2 {
+        let mut seen_terms: HashSet<String> = HashSet::new();
+        for kw in terms.iter() {
+            let trimmed = kw.trim();
+            if trimmed.chars().count() < 2 || !seen_terms.insert(trimmed.to_lowercase()) {
                 continue;
             }
-            if let Ok(found) = query_documents(
-                conn,
-                &DocumentQuery {
-                    location: location_filter.map(|s| s.to_string()),
-                    search: Some(kw.trim().to_string()),
-                    limit: Some(15),
-                    ..Default::default()
-                },
-            ) {
+            if let Ok(found) = query_work_topic_candidates(conn, Some(trimmed), location_filter, 80)
+            {
                 for d in found {
                     if d.location != "trash" {
                         candidate_map.entry(d.id.clone()).or_insert(d);
@@ -692,16 +705,8 @@ pub fn recommend_work_articles(
         }
     }
 
-    // 2. Also include recent unread Inbox / Later / RSS items in case summary/title matches
-    if let Ok(recent) = query_documents(
-        conn,
-        &DocumentQuery {
-            location: location_filter.map(|s| s.to_string()),
-            unread_only: Some(true),
-            limit: Some(80),
-            ..Default::default()
-        },
-    ) {
+    // 2. Also scan recent cloud-dated items across Inbox / Later / RSS in case multi-term metadata matches
+    if let Ok(recent) = query_work_topic_candidates(conn, None, location_filter, 120) {
         for d in recent {
             if d.location != "trash" {
                 candidate_map.entry(d.id.clone()).or_insert(d);
@@ -715,9 +720,8 @@ pub fn recommend_work_articles(
         if score < 18 || matched.is_empty() {
             continue;
         }
-        // Slight boost for unread items so fresh discoveries surface first
-        let unread_boost = if doc.reading_progress < 0.15 { 8 } else { 0 };
-        let final_score = (score + unread_boost).clamp(1, 99);
+        // Strictly stable score (NO volatile `unread_boost` so opening/reading never reshuffles the queue!)
+        let final_score = score.clamp(1, 99);
         let best = &matched[0];
         let kw_display = if best.2.is_empty() {
             best.1.clone()
@@ -741,10 +745,14 @@ pub fn recommend_work_articles(
         });
     }
 
+    // Strictly deterministic cross-device total order: score DESC -> published/created date DESC -> id DESC
     scored.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
-            .then_with(|| b.document.last_activity_at.cmp(&a.document.last_activity_at))
+            .then_with(|| {
+                canonical_doc_sort_date(&b.document).cmp(canonical_doc_sort_date(&a.document))
+            })
+            .then_with(|| b.document.id.cmp(&a.document.id))
     });
     scored.truncate(limit.max(1));
     Ok(scored)

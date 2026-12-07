@@ -1,7 +1,7 @@
 use crate::compression::{compress_text, decompress_text};
 use crate::models::{
-    AppSettings, ArticleQuest, DocWorkInsight, GeneratedAsset, OssConfig, SubtitleSegment,
-    WorkTopic,
+    AppSettings, ArticleQuest, CleanedBodySpec, DocWorkInsight, DocumentMeta, GeneratedAsset,
+    OssConfig, SubtitleSegment, WorkTopic,
 };
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -499,6 +499,27 @@ pub struct CloudSyncProfile {
     pub generated_assets: HashMap<String, GeneratedAsset>,
     #[serde(default)]
     pub custom_covers: HashMap<String, CloudCustomCover>,
+    #[serde(default)]
+    pub cleaned_specs: HashMap<String, CleanedBodySpec>,
+    /// Union of top active-topic recommended article metadata across devices so Mac & iPhone duo
+    /// always share the exact same candidate pool even when local RSS sync windows differ.
+    #[serde(default)]
+    pub work_rec_docs: HashMap<String, DocumentMeta>,
+}
+
+/// Upgrade-aware conflict resolution for purified article specs:
+/// a genuine Codex/AI purification ALWAYS beats an offline `heuristic_fallback` spec;
+/// within the same quality tier, Last-Write-Wins by `updated_at`.
+pub fn cleaned_spec_supersedes(candidate: &CleanedBodySpec, existing: &CleanedBodySpec) -> bool {
+    let cand_heur = candidate.engine_used.to_ascii_lowercase().contains("heuristic");
+    let exist_heur = existing.engine_used.to_ascii_lowercase().contains("heuristic");
+    if !cand_heur && exist_heur {
+        return true;
+    }
+    if cand_heur && !exist_heur {
+        return false;
+    }
+    candidate.updated_at > existing.updated_at
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -666,6 +687,38 @@ pub fn export_local_cloud_profile(conn: &rusqlite::Connection) -> Result<CloudSy
             profile.custom_covers.insert(r.0, r.1);
         }
     }
+    // Export up to 600 recent lossless article purification specs (preferring real Codex/AI specs)
+    {
+        let mut s = conn.prepare(
+            "SELECT document_id, cleaned_blocks_z
+             FROM document_bodies
+             WHERE cleaned_blocks_z IS NOT NULL AND length(cleaned_blocks_z) > 0
+             ORDER BY updated_at DESC
+             LIMIT 600",
+        )?;
+        let rows = s.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        for r in rows.flatten() {
+            let (doc_id, blob) = r;
+            if let Ok(json_str) = decompress_text(&blob) {
+                if let Ok(spec) = serde_json::from_str::<CleanedBodySpec>(&json_str) {
+                    if !spec.engine_used.to_ascii_lowercase().contains("heuristic")
+                        || !spec.remove_indices.is_empty()
+                    {
+                        profile.cleaned_specs.insert(doc_id, spec);
+                    }
+                }
+            }
+        }
+    }
+    // Export top 24 active-topic recommended document metadata so all devices share an identical
+    // topic candidate pool even if one device hasn't backfilled older RSS feed pages yet!
+    if let Ok(recs) = crate::work_context::recommend_work_articles(conn, None, 24) {
+        for r in recs {
+            profile.work_rec_docs.insert(r.document.id.clone(), r.document);
+        }
+    }
 
     Ok(profile)
 }
@@ -794,6 +847,52 @@ pub fn merge_cloud_profiles(local: &CloudSyncProfile, remote: &CloudSyncProfile)
         }
     }
 
+    // Upgrade-precedence + LWW merge for Lossless Article Purification specs across all 6 platforms
+    for (did, r_spec) in &remote.cleaned_specs {
+        match merged.cleaned_specs.get(did) {
+            Some(l_spec) if !cleaned_spec_supersedes(r_spec, l_spec) => {}
+            _ => {
+                merged.cleaned_specs.insert(did.clone(), r_spec.clone());
+            }
+        }
+    }
+
+    // Union merge for cross-device Work Topic recommendation candidate metadata (capped at 60 newest)
+    for (did, r_doc) in &remote.work_rec_docs {
+        match merged.work_rec_docs.get(did) {
+            Some(l_doc) => {
+                let l_upd = l_doc.updated_at.as_deref().unwrap_or("");
+                let r_upd = r_doc.updated_at.as_deref().unwrap_or("");
+                if r_upd > l_upd {
+                    merged.work_rec_docs.insert(did.clone(), r_doc.clone());
+                }
+            }
+            None => {
+                merged.work_rec_docs.insert(did.clone(), r_doc.clone());
+            }
+        }
+    }
+    if merged.work_rec_docs.len() > 60 {
+        let mut sorted_ids: Vec<(String, String)> = merged
+            .work_rec_docs
+            .iter()
+            .map(|(id, d)| {
+                let dt = d
+                    .published_date
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(d.created_at.as_deref())
+                    .unwrap_or("")
+                    .to_string();
+                (id.clone(), dt)
+            })
+            .collect();
+        sorted_ids.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        let keep: std::collections::HashSet<String> =
+            sorted_ids.into_iter().take(60).map(|(id, _)| id).collect();
+        merged.work_rec_docs.retain(|id, _| keep.contains(id));
+    }
+
     merged
 }
 
@@ -801,6 +900,54 @@ pub fn apply_merged_profile_to_db(
     conn: &mut rusqlite::Connection,
     merged: &CloudSyncProfile,
 ) -> Result<()> {
+    // Backfill any missing topic-recommended document metadata FIRST so subsequent
+    // `reading_progress`, `custom_covers`, and `cleaned_specs` attach immediately in one pass!
+    if !merged.work_rec_docs.is_empty() {
+        let mut missing_inputs: Vec<crate::db::DocumentInput> = Vec::new();
+        for (doc_id, d) in &merged.work_rec_docs {
+            if d.location == "trash" {
+                continue;
+            }
+            let exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM documents_meta WHERE id = ?1",
+                    rusqlite::params![doc_id],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            if !exists {
+                missing_inputs.push(crate::db::DocumentInput {
+                    id: d.id.clone(),
+                    url: d.url.clone(),
+                    source_url: d.source_url.clone(),
+                    title: Some(d.title.clone()),
+                    author: d.author.clone(),
+                    source: d.source.clone(),
+                    category: Some(d.category.clone()),
+                    location: Some(d.location.clone()),
+                    site_name: d.site_name.clone(),
+                    word_count: Some(d.word_count),
+                    reading_time: d.reading_time.clone(),
+                    created_at: d.created_at.clone(),
+                    updated_at: d.updated_at.clone(),
+                    published_date: d.published_date.clone(),
+                    saved_at: d.created_at.clone(),
+                    parent_id: None,
+                    summary: d.summary.clone(),
+                    notes: d.notes.clone(),
+                    image_url: d.image_url.clone(),
+                    reading_progress: Some(d.reading_progress),
+                    html_content: None,
+                    blog_markdown: None,
+                    tags: d.tags.clone(),
+                });
+            }
+        }
+        if !missing_inputs.is_empty() {
+            let _ = crate::db::upsert_documents_batch(conn, &missing_inputs);
+        }
+    }
+
     let tx = conn.transaction()?;
     for (doc_id, zr) in &merged.zen_ratings {
         tx.execute(
@@ -896,7 +1043,75 @@ pub fn apply_merged_profile_to_db(
         )?;
     }
 
+    for (doc_id, spec) in &merged.cleaned_specs {
+        let doc_exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM documents_meta WHERE id = ?1",
+                rusqlite::params![doc_id],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        if !doc_exists {
+            continue;
+        }
+        let local_existing: Option<CleanedBodySpec> = tx
+            .query_row(
+                "SELECT cleaned_blocks_z FROM document_bodies WHERE document_id = ?1",
+                rusqlite::params![doc_id],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .ok()
+            .flatten()
+            .filter(|b| !b.is_empty())
+            .and_then(|b| decompress_text(&b).ok())
+            .and_then(|s| serde_json::from_str::<CleanedBodySpec>(&s).ok());
+
+        let should_apply = match local_existing.as_ref() {
+            Some(l_spec) => cleaned_spec_supersedes(spec, l_spec),
+            None => true,
+        };
+        if should_apply {
+            if let Ok(json_str) = serde_json::to_string(spec) {
+                if let Ok(encoded) = compress_text(&json_str) {
+                    let ts = if spec.updated_at.trim().is_empty() {
+                        Utc::now().to_rfc3339()
+                    } else {
+                        spec.updated_at.clone()
+                    };
+                    tx.execute(
+                        "INSERT INTO document_bodies (document_id, cleaned_blocks_z, html_bytes, last_accessed_at, pinned, updated_at)
+                         VALUES (?1, ?2, 0, ?3, 0, ?3)
+                         ON CONFLICT(document_id) DO UPDATE SET
+                            cleaned_blocks_z = excluded.cleaned_blocks_z,
+                            updated_at = MAX(document_bodies.updated_at, excluded.updated_at)",
+                        rusqlite::params![doc_id, encoded, ts],
+                    )?;
+                }
+            }
+        }
+    }
+
     tx.commit()?;
+    Ok(())
+}
+
+/// Non-blocking best-effort OSS profile sync helper invoked after Codex purification or clean toggle.
+pub async fn sync_local_profile_with_oss_best_effort(db_path: &std::path::Path) -> Result<()> {
+    let (settings, local_prof) = {
+        let conn = crate::db::open_db(db_path)?;
+        let s = crate::db::get_settings(&conn)?;
+        let p = export_local_cloud_profile(&conn)?;
+        (s, p)
+    };
+    let Ok(cfg) = oss_config_from_settings(&settings) else {
+        return Ok(());
+    };
+    let client = build_http_client()?;
+    if let Ok(merged) = sync_profile_with_oss(&client, &cfg, &local_prof).await {
+        if let Ok(mut conn) = crate::db::open_db(db_path) {
+            let _ = apply_merged_profile_to_db(&mut conn, &merged);
+        }
+    }
     Ok(())
 }
 
@@ -1157,5 +1372,216 @@ mod tests {
         assert_eq!(loaded.theme, "zen");
         assert_eq!(loaded.home_unfolded_columns, 6);
         assert_eq!(loaded.openai_api_key.as_deref(), Some("sk_secret_456"));
+    }
+
+    #[test]
+    fn test_oss_profile_cleaned_specs_sync_and_codex_upgrade_precedence() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "readerq_oss_clean_test_{}.db",
+            rand::random::<u64>()
+        ));
+        let mut conn = crate::db::open_db(&tmp_path).unwrap();
+        crate::db::upsert_documents_batch(
+            &mut conn,
+            &[crate::db::DocumentInput {
+                id: "doc_woshipm".to_string(),
+                url: Some("https://www.woshipm.com/ai/612345.html".to_string()),
+                source_url: Some("https://www.woshipm.com/ai/612345.html".to_string()),
+                title: Some("对话OpenRouter CEO".to_string()),
+                author: Some("Z Finance".to_string()),
+                source: Some("woshipm.com".to_string()),
+                category: Some("article".to_string()),
+                location: Some("new".to_string()),
+                site_name: Some("woshipm.com".to_string()),
+                word_count: Some(987),
+                reading_time: Some("4 mins".to_string()),
+                created_at: None,
+                updated_at: None,
+                published_date: None,
+                saved_at: None,
+                parent_id: None,
+                summary: None,
+                notes: None,
+                image_url: None,
+                reading_progress: Some(0.1),
+                html_content: None,
+                blog_markdown: None,
+                tags: vec![],
+            }],
+        )
+        .unwrap();
+
+        let heur_spec = CleanedBodySpec {
+            remove_indices: vec![0, 1, 2],
+            active: true,
+            engine_used: "heuristic_fallback".to_string(),
+            summary_reason: "离线临时兜底".to_string(),
+            raw_block_count: 100,
+            updated_at: "2026-12-07T12:00:00Z".to_string(),
+        };
+        crate::db::save_cleaned_body_spec(&conn, "doc_woshipm", &heur_spec).unwrap();
+
+        let exported = export_local_cloud_profile(&conn).unwrap();
+        assert!(exported.cleaned_specs.contains_key("doc_woshipm"));
+
+        // Remote Codex spec MUST supersede local heuristic_fallback even with an earlier timestamp!
+        let codex_spec = CleanedBodySpec {
+            remove_indices: (0..48).collect(),
+            active: true,
+            engine_used: "codex_cli".to_string(),
+            summary_reason: "Codex 已切除顶部整站导航与底部友情链接".to_string(),
+            raw_block_count: 100,
+            updated_at: "2026-12-07T11:55:00Z".to_string(),
+        };
+        let mut remote = CloudSyncProfile::default();
+        remote
+            .cleaned_specs
+            .insert("doc_woshipm".to_string(), codex_spec.clone());
+        // Unknown remote doc not yet in local `documents_meta` MUST NOT cause a FK error!
+        remote
+            .cleaned_specs
+            .insert("doc_not_synced_yet".to_string(), codex_spec.clone());
+
+        let merged = merge_cloud_profiles(&exported, &remote);
+        assert_eq!(
+            merged.cleaned_specs.get("doc_woshipm").unwrap().engine_used,
+            "codex_cli"
+        );
+        assert_eq!(
+            merged
+                .cleaned_specs
+                .get("doc_woshipm")
+                .unwrap()
+                .remove_indices
+                .len(),
+            48
+        );
+
+        apply_merged_profile_to_db(&mut conn, &merged).unwrap();
+        let reloaded = crate::db::load_cleaned_body_spec(&conn, "doc_woshipm").unwrap();
+        assert_eq!(reloaded.engine_used, "codex_cli");
+        assert_eq!(reloaded.remove_indices.len(), 48);
+
+        // Conversely, a newer heuristic_fallback from another offline device MUST NOT downgrade Codex!
+        let mut newer_heur_remote = CloudSyncProfile::default();
+        newer_heur_remote.cleaned_specs.insert(
+            "doc_woshipm".to_string(),
+            CleanedBodySpec {
+                updated_at: "2026-12-07T15:00:00Z".to_string(),
+                ..heur_spec
+            },
+        );
+        let merged2 = merge_cloud_profiles(&merged, &newer_heur_remote);
+        assert_eq!(
+            merged2.cleaned_specs.get("doc_woshipm").unwrap().engine_used,
+            "codex_cli"
+        );
+    }
+
+    #[test]
+    fn test_cross_device_work_topic_order_is_100_percent_identical_after_oss_sync() {
+        let mac_path = std::env::temp_dir().join(format!(
+            "readerq_mac_topic_sync_{}.db",
+            rand::random::<u64>()
+        ));
+        let ios_path = std::env::temp_dir().join(format!(
+            "readerq_ios_topic_sync_{}.db",
+            rand::random::<u64>()
+        ));
+        let mut mac_conn = crate::db::open_db(&mac_path).unwrap();
+        let mut ios_conn = crate::db::open_db(&ios_path).unwrap();
+
+        let topic = WorkTopic {
+            id: "topic_router".to_string(),
+            title: "智能路由".to_string(),
+            description: "多模型路由与成本控制".to_string(),
+            keywords: vec![
+                "智能路由".to_string(),
+                "openrouter".to_string(),
+                "router".to_string(),
+            ],
+            source_type: "manual".to_string(),
+            priority: 5,
+            status: "active".to_string(),
+            updated_at: "2026-12-07T06:00:00Z".to_string(),
+        };
+        crate::agent_store::upsert_work_topic(&mac_conn, &topic).unwrap();
+        crate::agent_store::upsert_work_topic(&ios_conn, &topic).unwrap();
+
+        let mk_doc = |id: &str, title: &str, pub_dt: &str, prog: f64, updated: &str| {
+            crate::db::DocumentInput {
+                id: id.to_string(),
+                url: Some(format!("https://example.com/{id}")),
+                source_url: Some(format!("https://example.com/{id}")),
+                title: Some(title.to_string()),
+                author: Some("Author".to_string()),
+                source: Some("example.com".to_string()),
+                category: Some("article".to_string()),
+                location: Some("feed".to_string()),
+                site_name: Some("example.com".to_string()),
+                word_count: Some(1200),
+                reading_time: Some("4 mins".to_string()),
+                created_at: Some(format!("{pub_dt}T08:00:00Z")),
+                updated_at: Some(updated.to_string()),
+                published_date: Some(pub_dt.to_string()),
+                saved_at: Some(format!("{pub_dt}T08:00:00Z")),
+                parent_id: None,
+                summary: Some("深入拆解智能路由与 OpenRouter 实践。".to_string()),
+                notes: None,
+                image_url: None,
+                reading_progress: Some(prog),
+                html_content: None,
+                blog_markdown: None,
+                tags: vec!["AI".to_string()],
+            }
+        };
+
+        // Mac has doc_a (read 95%, recently tapped!) + doc_b (older), missing doc_c (Nov 24 RSS)
+        crate::db::upsert_documents_batch(
+            &mut mac_conn,
+            &[
+                mk_doc("doc_a", "对话 OpenRouter CEO：智能路由实践", "2026-09-07", 0.95, "2026-12-07T13:00:00Z"),
+                mk_doc("doc_b", "谷歌押注 OpenRouter 与智能路由", "2026-07-22", 0.0, "2026-07-22T12:00:00Z"),
+            ],
+        )
+        .unwrap();
+
+        // iPhone duo has doc_b (read 0%) + doc_c (Nov 24 OpenRouter RSS), missing doc_a
+        crate::db::upsert_documents_batch(
+            &mut ios_conn,
+            &[
+                mk_doc("doc_b", "谷歌押注 OpenRouter 与智能路由", "2026-07-22", 0.0, "2026-12-07T10:00:00Z"),
+                mk_doc("doc_c", "OpenRouter 2026年11月智能路由报告", "2026-11-24", 0.0, "2026-11-24T10:00:00Z"),
+            ],
+        )
+        .unwrap();
+
+        // Both devices sync through OSS CloudSyncProfile!
+        let mac_prof = export_local_cloud_profile(&mac_conn).unwrap();
+        let ios_prof = export_local_cloud_profile(&ios_conn).unwrap();
+        let merged = merge_cloud_profiles(&mac_prof, &ios_prof);
+        apply_merged_profile_to_db(&mut mac_conn, &merged).unwrap();
+        apply_merged_profile_to_db(&mut ios_conn, &merged).unwrap();
+
+        let mac_recs =
+            crate::work_context::recommend_work_articles(&mac_conn, None, 12).unwrap();
+        let ios_recs =
+            crate::work_context::recommend_work_articles(&ios_conn, None, 12).unwrap();
+
+        let mac_order: Vec<(String, i64)> = mac_recs
+            .iter()
+            .map(|r| (r.document.id.clone(), r.score))
+            .collect();
+        let ios_order: Vec<(String, i64)> = ios_recs
+            .iter()
+            .map(|r| (r.document.id.clone(), r.score))
+            .collect();
+
+        // 100% IDENTICAL article set, scores, and deterministic order (Nov 24 -> Sep 07 -> Jul 22)!
+        assert_eq!(mac_order, ios_order);
+        assert_eq!(
+            mac_order.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+            vec!["doc_c", "doc_a", "doc_b"]
+        );
     }
 }

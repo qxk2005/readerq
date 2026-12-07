@@ -7,7 +7,28 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show ScrollDirection;
+import 'package:flutter/rendering.dart'
+    show
+        DirectionallyExtendSelectionEvent,
+        GranularlyExtendSelectionEvent,
+        LeaderLayer,
+        RenderProxyBox,
+        ScrollDirection,
+        SelectParagraphSelectionEvent,
+        SelectWordSelectionEvent,
+        Selectable,
+        SelectedContent,
+        SelectionEdgeUpdateEvent,
+        SelectionEvent,
+        SelectionEventType,
+        SelectionExtendDirection,
+        SelectionGeometry,
+        SelectionPoint,
+        SelectionRegistrar,
+        SelectionRegistrant,
+        SelectionResult,
+        SelectionStatus,
+        SelectionUtils;
 import 'package:flutter/services.dart';
 import '../common/native_latex_math.dart';
 import '../common/native_markdown_view.dart';
@@ -85,11 +106,23 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   DocWorkInsightModel? _workInsight;
   bool _isAnalyzingWorkInsight = false;
   String? _workInsightDocId;
+  String? _autoCleanEvaluatedDocId;
 
   // Typography Popover
   final ShadPopoverController _typoPopoverController = ShadPopoverController();
 
   // Drag Selection & Point-to-Point Highlight Picker State
+  final GlobalKey<SelectionAreaState> _readerSelectionKey =
+      GlobalKey<SelectionAreaState>();
+  final GlobalKey<SelectionAreaState> _blogSelectionKey =
+      GlobalKey<SelectionAreaState>();
+  final OverlayPortalController _desktopReaderMenuCtrl =
+      OverlayPortalController();
+  final OverlayPortalController _desktopBlogMenuCtrl =
+      OverlayPortalController();
+  Offset? _selectionPointerDownPos;
+  int _selectionPointerDownButtons = 0;
+  String _selectionTextAtPointerDown = '';
   String _activeSelectionText = '';
   int _lastSelectionHapticLen = 0;
   bool _isPickerMode = false;
@@ -283,14 +316,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       _workInsightDocId = nextId;
       _workInsight = null;
       _isAnalyzingWorkInsight = false;
-      if (doc != null && doc.blocks.isNotEmpty) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
-            _loadOrAnalyzeWorkInsight(doc, force: false);
-          }
-        });
-      }
     }
+    _maybeEvaluateAutoCleanAndWorkInsight(doc);
     final cachedLive = nextId != null ? _liveScrollRatioByDocId[nextId] : null;
     final initProg =
         (cachedLive ?? doc?.meta.readingProgress ?? 0.0).clamp(0.0, 1.0);
@@ -324,6 +351,122 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     } else if (_readerScrollController.hasClients) {
       _readerScrollController.jumpTo(0);
     }
+  }
+
+  void _maybeEvaluateAutoCleanAndWorkInsight(DocumentFull? doc) {
+    if (doc == null || doc.blocks.isEmpty) return;
+    final docId = doc.meta.id;
+    if (_autoCleanEvaluatedDocId == docId) return;
+    _autoCleanEvaluatedDocId = docId;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted || _currentDocId != docId) return;
+      final settings = ref.read(settingsProvider);
+      final shouldAutoClean = ReaderQCoreBridge.instance.isInitialized &&
+          !doc.meta.isVideo &&
+          doc.hasNoiseHint &&
+          !doc.cleanInspected &&
+          settings.autoCleanArticleNoise;
+      if (shouldAutoClean) {
+        final cleaned = await ref
+            .read(activeDocumentProvider.notifier)
+            .cleanActiveArticleNoise(force: false);
+        if (!mounted || _currentDocId != docId) return;
+        final targetDoc = cleaned ?? ref.read(activeDocumentProvider).doc ?? doc;
+        _syncTtsIfSpeakingCleanedDoc(targetDoc);
+        if (cleaned != null && cleaned.isCleaned && cleaned.cleanedRemovedCount > 0) {
+          _workInsight = null;
+        }
+        await _loadOrAnalyzeWorkInsight(targetDoc, force: false);
+      } else {
+        await _loadOrAnalyzeWorkInsight(doc, force: false);
+      }
+    });
+  }
+
+  void _syncTtsIfSpeakingCleanedDoc(DocumentFull updatedDoc) {
+    final ttsCtrl = ref.read(ttsControllerProvider);
+    final st = ttsCtrl.value;
+    if (st.isActive &&
+        st.documentId == updatedDoc.meta.id &&
+        st.sourceMode == 'reader') {
+      final wasPlaying = st.isPlaying;
+      final settings = ref.read(settingsProvider);
+      if (wasPlaying) {
+        ttsCtrl.startDocument(
+          updatedDoc,
+          speed: settings.ttsSpeed,
+          sourceMode: 'reader',
+        );
+      } else if (st.currentBlockIndex >= updatedDoc.blocks.length) {
+        ttsCtrl.stop();
+      }
+    }
+  }
+
+  Future<void> _handleSmartCleanAction(
+    DocumentFull doc, {
+    bool forceReClean = false,
+  }) async {
+    final activeState = ref.read(activeDocumentProvider);
+    if (activeState.isCleaningNoise) return;
+    ReaderHaptics.mediumConfirm();
+
+    if (!forceReClean && doc.isCleaned) {
+      final orig = await ref
+          .read(activeDocumentProvider.notifier)
+          .toggleActiveArticleCleanMode(false);
+      if (!mounted || orig == null) return;
+      _syncTtsIfSpeakingCleanedDoc(orig);
+      setState(() => _workInsight = null);
+      unawaited(_loadOrAnalyzeWorkInsight(orig, force: false));
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(
+          content: Text('已切换至未净化原始网页排版（再次点击可一键恢复纯净版）'),
+          duration: Duration(milliseconds: 1600),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+
+    if (!forceReClean && doc.hasCleanCache && !doc.isCleaned) {
+      final restored = await ref
+          .read(activeDocumentProvider.notifier)
+          .toggleActiveArticleCleanMode(true);
+      if (!mounted || restored == null) return;
+      _syncTtsIfSpeakingCleanedDoc(restored);
+      setState(() => _workInsight = null);
+      unawaited(_loadOrAnalyzeWorkInsight(restored, force: false));
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(
+          content: Text(
+            '✨ 已恢复纯净版（已隐藏 ${restored.cleanedRemovedCount} 处无关栏目与推广噪音）',
+          ),
+          duration: const Duration(milliseconds: 1500),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+
+    final cleaned = await ref
+        .read(activeDocumentProvider.notifier)
+        .cleanActiveArticleNoise(force: true);
+    if (!mounted || cleaned == null) return;
+    _syncTtsIfSpeakingCleanedDoc(cleaned);
+    setState(() => _workInsight = null);
+    unawaited(_loadOrAnalyzeWorkInsight(cleaned, force: false));
+    final msg = cleaned.cleanedRemovedCount > 0
+        ? '✨ 已剔除 ${cleaned.cleanedRemovedCount} 处无关栏目与噪音（点击按钮可随时切回原版）'
+        : '✨ 智能体已核验：本文正文已十分清爽，未发现栏目或推广噪音';
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        content: Text(msg),
+        duration: const Duration(milliseconds: 1900),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
   }
 
   Future<void> _loadOrAnalyzeWorkInsight(
@@ -598,11 +741,13 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     ref.read(rightInspectorTabProvider.notifier).state = 'ai';
   }
 
-  /// Resolves a drag-selected text snippet across multiple AST blocks AND automatically
-  /// detects any interleaved `image` blocks (`文字 + 一张或多张含图注/无图注图片 + 文字`)!
+  /// Resolves a drag-selected text/image snippet across multiple AST blocks AND automatically
+  /// detects any selected or interleaved `image` blocks (`图+文`, `文+图`, `文+多图+文`, or standalone `图`)!
   ({
     int? start,
     int? end,
+    int? textStart,
+    int? textEnd,
     int? firstBlockIdx,
     int? lastBlockIdx,
     List<ArticleBlockModel> interleavedImages,
@@ -651,42 +796,182 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     }
   }
 
-  /// Builds rich Markdown combining partial/full text blocks + uploaded OSS image URLs across `[firstBlockIdx..lastBlockIdx]`.
-  Future<String> _assembleMixedTextAndImageMarkdown({
-    required DocumentFull doc,
+  /// Synchronously (0ms) assembles rich Markdown combining partial/full text blocks + image Markdown
+  /// across `[firstBlockIdx..lastBlockIdx]`, preserving exact partial-sentence boundaries (`textStart..textEnd`).
+  String _assembleImmediateMixedMarkdown({
     required List<ArticleBlockModel> blocks,
     required int firstBlockIdx,
     required int lastBlockIdx,
-    required int startOffset,
-    required int endOffset,
-  }) async {
+    int? textStart,
+    int? textEnd,
+  }) {
     final parts = <String>[];
+    int? firstTextIdx;
+    int? lastTextIdx;
     for (var idx = firstBlockIdx; idx <= lastBlockIdx; idx++) {
+      if (idx < 0 || idx >= blocks.length) continue;
+      final b = blocks[idx];
+      if (b.kind != 'divider' &&
+          b.kind != 'image' &&
+          b.readableSentence.trim().isNotEmpty) {
+        firstTextIdx ??= idx;
+        lastTextIdx = idx;
+      }
+    }
+
+    for (var idx = firstBlockIdx; idx <= lastBlockIdx; idx++) {
+      if (idx < 0 || idx >= blocks.length) continue;
       final b = blocks[idx];
       if (b.kind == 'divider') continue;
       if (b.kind == 'image') {
         if (b.src.trim().isEmpty) continue;
-        final up = await _uploadSingleImageToOssIfConfigured(
-          doc: doc,
-          imageUrl: b.src,
-        );
         final altClean = b.alt.trim();
-        parts.add('![$altClean](${up.url})');
+        parts.add('![$altClean](${b.src.trim()})');
         continue;
       }
 
       final rawTxt = b.readableSentence;
       if (rawTxt.trim().isEmpty) continue;
-      final localStart = (startOffset - b.charStart).clamp(0, rawTxt.length);
-      final localEnd = (endOffset - b.charStart).clamp(0, rawTxt.length);
-      if (localEnd > localStart) {
-        final slice = rawTxt.substring(localStart, localEnd).trim();
-        if (slice.isNotEmpty) parts.add(slice);
+      String slice = rawTxt;
+      if (textStart != null &&
+          textEnd != null &&
+          (idx == firstTextIdx || idx == lastTextIdx)) {
+        final localStart = idx == firstTextIdx
+            ? (textStart - b.charStart).clamp(0, rawTxt.length)
+            : 0;
+        final localEnd = idx == lastTextIdx
+            ? (textEnd - b.charStart).clamp(0, rawTxt.length)
+            : rawTxt.length;
+        if (localEnd > localStart) {
+          slice = rawTxt.substring(localStart, localEnd);
+        }
+      }
+      final trimmed =
+          DocumentHighlightAnchorMap.trimAllUnicodeWhitespace(slice);
+      if (trimmed.isEmpty) continue;
+      if (b.kind == 'list_item') {
+        final prefix = b.ordered ? '${b.listIndex}. ' : '- ';
+        parts.add(trimmed.startsWith(prefix.trim()) ? trimmed : '$prefix$trimmed');
       } else {
-        parts.add(rawTxt.trim());
+        parts.add(trimmed);
       }
     }
     return parts.join('\n\n');
+  }
+
+  /// Formats any live `SelectionArea` selection (including mixed `图+文` / `文+图` / `文+图+文`)
+  /// into clean Markdown for `复制` (Clipboard), `问 AI`, and `图解`.
+  String _formatSelectionForClipboardOrAi(
+    DocumentFull doc,
+    String rawSelectedText, {
+    bool isAiBlog = false,
+  }) {
+    final clean =
+        DocumentHighlightAnchorMap.trimAllUnicodeWhitespace(rawSelectedText);
+    if (clean.isEmpty) return '';
+    final activeBlocks = isAiBlog ? doc.blogBlocks : doc.blocks;
+    final resolved = _resolveSelectionAcrossBlocks(
+      doc,
+      clean,
+      isAiBlog: isAiBlog,
+    );
+    if (resolved.interleavedImages.isNotEmpty &&
+        resolved.firstBlockIdx != null &&
+        resolved.lastBlockIdx != null) {
+      final mixed = _assembleImmediateMixedMarkdown(
+        blocks: activeBlocks,
+        firstBlockIdx: resolved.firstBlockIdx!,
+        lastBlockIdx: resolved.lastBlockIdx!,
+        textStart: resolved.textStart,
+        textEnd: resolved.textEnd,
+      );
+      if (mixed.trim().isNotEmpty) return mixed.trim();
+    } else if (resolved.firstBlockIdx != null &&
+        resolved.lastBlockIdx != null &&
+        resolved.lastBlockIdx! > resolved.firstBlockIdx! &&
+        resolved.start != null &&
+        resolved.end != null) {
+      return _formatCleanMultiBlockSelection(
+        blocks: activeBlocks,
+        firstBlockIdx: resolved.firstBlockIdx!,
+        lastBlockIdx: resolved.lastBlockIdx!,
+        startOffset: resolved.textStart ?? resolved.start!,
+        endOffset: resolved.textEnd ?? resolved.end!,
+        fallbackText: clean,
+      );
+    }
+    return clean;
+  }
+
+  /// Silently upgrades any external image URLs (`![alt](https://...)`) inside an already-created
+  /// 0ms optimistic highlight to permanent Aliyun OSS URLs in the background without blocking reading!
+  Future<void> _upgradeHighlightImagesToOssSilently({
+    required DocumentFull doc,
+    required String highlightId,
+    required String initialMarkdown,
+  }) async {
+    final settings = ref.read(settingsProvider);
+    final hasOss = settings.ossBucket != null &&
+        settings.ossBucket!.trim().isNotEmpty &&
+        settings.ossAccessKeyId != null &&
+        settings.ossAccessKeyId!.trim().isNotEmpty;
+    if (!hasOss) return;
+
+    final matches =
+        DocumentHighlightAnchorMap._mdImageRe.allMatches(initialMarkdown).toList();
+    if (matches.isEmpty) return;
+
+    final ossBucketHint = settings.ossBucket!.trim().toLowerCase();
+    final ossDomainHint = (settings.ossCustomDomain ?? '').trim().toLowerCase();
+    final urlRewrites = <String, String>{};
+
+    for (final m in matches) {
+      final origUrl = (m.group(2) ?? '').trim();
+      if (origUrl.isEmpty || urlRewrites.containsKey(origUrl)) continue;
+      final low = origUrl.toLowerCase();
+      final alreadyOss = low.contains(ossBucketHint) ||
+          (ossDomainHint.isNotEmpty &&
+              ossDomainHint != 'null' &&
+              low.contains(ossDomainHint)) ||
+          low.contains('/highlights/');
+      if (alreadyOss) continue;
+
+      if (mounted) {
+        setState(() => _uploadingImageSrcs.add(origUrl));
+      }
+      final up = await _uploadSingleImageToOssIfConfigured(
+        doc: doc,
+        imageUrl: origUrl,
+      );
+      if (mounted) {
+        setState(() => _uploadingImageSrcs.remove(origUrl));
+      }
+      if (up.uploadedToOss && up.url.isNotEmpty && up.url != origUrl) {
+        urlRewrites[origUrl] = up.url;
+      }
+    }
+
+    if (urlRewrites.isEmpty || !mounted) return;
+    final latestDoc = ref.read(activeDocumentProvider).doc;
+    if (latestDoc == null || latestDoc.meta.id != doc.meta.id) return;
+    final curHl =
+        latestDoc.highlights.where((h) => h.id == highlightId).firstOrNull;
+    if (curHl == null) return;
+
+    var upgradedText = curHl.text;
+    for (final entry in urlRewrites.entries) {
+      upgradedText =
+          upgradedText.replaceAll('](${entry.key})', '](${entry.value})');
+    }
+    if (upgradedText == curHl.text) return;
+
+    await ref.read(activeDocumentProvider.notifier).updateHighlight(
+          highlightId: curHl.id,
+          text: upgradedText,
+          note: curHl.note,
+          color: curHl.color,
+          tags: curHl.tags,
+        );
   }
 
   /// Formats a pure-text multi-block selection cleanly with `\n\n` paragraph breaks
@@ -755,28 +1040,17 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
 
     if (resolved.interleavedImages.isNotEmpty &&
         resolved.firstBlockIdx != null &&
-        resolved.lastBlockIdx != null &&
-        resolved.start != null &&
-        resolved.end != null) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              '正在转存选区内的 ${resolved.interleavedImages.length} 张图片并合成图文高亮...',
-            ),
-            duration: const Duration(milliseconds: 1500),
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
-      finalQuote = await _assembleMixedTextAndImageMarkdown(
-        doc: liveDoc,
+        resolved.lastBlockIdx != null) {
+      final mixed = _assembleImmediateMixedMarkdown(
         blocks: activeBlocks,
         firstBlockIdx: resolved.firstBlockIdx!,
         lastBlockIdx: resolved.lastBlockIdx!,
-        startOffset: resolved.start!,
-        endOffset: resolved.end!,
+        textStart: resolved.textStart,
+        textEnd: resolved.textEnd,
       );
+      if (mixed.trim().isNotEmpty) {
+        finalQuote = mixed.trim();
+      }
     } else if (resolved.firstBlockIdx != null &&
         resolved.lastBlockIdx != null &&
         resolved.lastBlockIdx! > resolved.firstBlockIdx! &&
@@ -786,8 +1060,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         blocks: activeBlocks,
         firstBlockIdx: resolved.firstBlockIdx!,
         lastBlockIdx: resolved.lastBlockIdx!,
-        startOffset: resolved.start!,
-        endOffset: resolved.end!,
+        startOffset: resolved.textStart ?? resolved.start!,
+        endOffset: resolved.textEnd ?? resolved.end!,
         fallbackText: clean,
       );
     }
@@ -865,7 +1139,16 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       if (mounted) {
         setState(() {});
       }
-      await persistFuture;
+      final createdHl = await persistFuture;
+      if (createdHl != null && clean.contains('![')) {
+        unawaited(
+          _upgradeHighlightImagesToOssSilently(
+            doc: liveDoc,
+            highlightId: createdHl.id,
+            initialMarkdown: clean,
+          ),
+        );
+      }
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -1268,26 +1551,12 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
 
     setState(() => _pickerStartBlockIdx = null);
 
-    final hasAnyImage = activeBlocks
-        .sublist(firstIdx, lastIdx + 1)
-        .any((b) => b.kind == 'image' && b.src.trim().isNotEmpty);
-    if (hasAnyImage && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('正在转存区间图片至图床并生成图文摘录预览...'),
-          duration: Duration(milliseconds: 1500),
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
-    }
-
-    final extracted = await _assembleMixedTextAndImageMarkdown(
-      doc: doc,
+    final extracted = _assembleImmediateMixedMarkdown(
       blocks: activeBlocks,
       firstBlockIdx: firstIdx,
       lastBlockIdx: lastIdx,
-      startOffset: startOffset,
-      endOffset: endOffset,
+      textStart: startOffset,
+      textEnd: endOffset,
     );
 
     if (!mounted) return;
@@ -1928,6 +2197,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     final doc = activeState.doc;
     _bindTtsFollowScrollListener(ttsCtrl);
     _syncDocTransition(doc);
+    _maybeEvaluateAutoCleanAndWorkInsight(doc);
 
     ref.listen<String>(duoReaderViewModeProvider, (_, nextMode) {
       if (mounted && _viewMode != nextMode) {
@@ -2062,6 +2332,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             _buildDuoPinnedQuickCapsuleBar(
               context: context,
               doc: doc,
+              activeState: activeState,
               palette: palette,
               settings: settings,
               ttsCtrl: ttsCtrl,
@@ -2071,6 +2342,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             _buildStickyToolbar(
               context: context,
               doc: doc,
+              activeState: activeState,
               palette: palette,
               settings: settings,
               ttsCtrl: ttsCtrl,
@@ -2089,7 +2361,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
               ),
             )
           else
-            Divider(height: 1, thickness: 1, color: palette.border),
+            Divider(height: 2, thickness: 1, color: palette.border),
 
           // Point-to-Point Highlight Picker Guidance Banner
           if (_isPickerMode && _viewMode == 'reader')
@@ -2154,6 +2426,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   Widget _buildDuoPinnedQuickCapsuleBar({
     required BuildContext context,
     required DocumentFull doc,
+    required ActiveDocumentState activeState,
     required ReaderPalette palette,
     required AppSettings settings,
     required TtsAudiobookController ttsCtrl,
@@ -2272,6 +2545,31 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                         onTap: () => _setPickerMode(!_isPickerMode),
                       ),
                     ],
+                    if (!doc.meta.isVideo && _viewMode == 'reader') ...[
+                      const SizedBox(width: 6),
+                      _QuickHeaderCapsuleChip(
+                        key: const ValueKey('duo_reader_clean_noise_btn'),
+                        icon: activeState.isCleaningNoise
+                            ? LucideIcons.sparkles
+                            : (doc.isCleaned
+                                ? LucideIcons.sparkles
+                                : LucideIcons.wandSparkles),
+                        label: activeState.isCleaningNoise
+                            ? '净化中'
+                            : (doc.isCleaned
+                                ? '已净${doc.cleanedRemovedCount}'
+                                : (doc.hasCleanCache ? '恢复净化' : '净化')),
+                        active: activeState.isCleaningNoise || doc.isCleaned,
+                        palette: palette,
+                        pillFill: pillFill,
+                        tooltip: doc.isCleaned
+                            ? '${doc.cleanSummaryReason ?? "已自动剔除无关栏目与推广噪音"}（点按切回原版 · 长按重净）'
+                            : '调用 Codex 智能体剔除网站菜单与广告噪音',
+                        onTap: () => _handleSmartCleanAction(doc),
+                        onLongPress: () =>
+                            _handleSmartCleanAction(doc, forceReClean: true),
+                      ),
+                    ],
                     if (!doc.meta.isVideo && _viewMode != 'web') ...[
                       const SizedBox(width: 6),
                       ValueListenableBuilder<TtsPlaybackState>(
@@ -2366,6 +2664,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   Widget _buildStickyToolbar({
     required BuildContext context,
     required DocumentFull doc,
+    required ActiveDocumentState activeState,
     required ReaderPalette palette,
     required AppSettings settings,
     required TtsAudiobookController ttsCtrl,
@@ -2400,11 +2699,14 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         : palette.surfaceElevated;
 
     return Container(
+      key: const ValueKey('reader_sticky_toolbar'),
       padding: EdgeInsets.fromLTRB(12, topPad, rightPad, 8),
       color: glassActive
           ? palette.surface.withValues(alpha: palette.isDark ? 0.34 : 0.44)
           : palette.surface,
-      child: Row(
+      child: SizedBox(
+        height: 34,
+        child: Row(
         children: [
           if (widget.onBack != null) ...[
             Tooltip(
@@ -2557,6 +2859,36 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                           palette: palette,
                           pillFill: pillFill,
                           onTap: () => _setPickerMode(!_isPickerMode),
+                        ),
+                        const SizedBox(width: 6),
+                      ],
+
+                      if (!doc.meta.isVideo && _viewMode == 'reader') ...[
+                        _QuickHeaderCapsuleChip(
+                          key: const ValueKey('reader_clean_noise_btn'),
+                          icon: activeState.isCleaningNoise
+                              ? LucideIcons.sparkles
+                              : (doc.isCleaned
+                                  ? LucideIcons.sparkles
+                                  : LucideIcons.wandSparkles),
+                          label: activeState.isCleaningNoise
+                              ? (useCompactLabels ? '净化中' : '净化中…')
+                              : (doc.isCleaned
+                                  ? (useCompactLabels
+                                      ? '已净${doc.cleanedRemovedCount}'
+                                      : '已净 ${doc.cleanedRemovedCount} 处')
+                                  : (doc.hasCleanCache
+                                      ? (useCompactLabels ? '恢复净化' : '恢复纯净版')
+                                      : (useCompactLabels ? '净化' : '净化正文'))),
+                          active: activeState.isCleaningNoise || doc.isCleaned,
+                          palette: palette,
+                          pillFill: pillFill,
+                          tooltip: doc.isCleaned
+                              ? '${doc.cleanSummaryReason ?? "已自动剔除无关栏目与推广噪音"}\n点击切回原版 · 长按重新调用 Codex 深度净化'
+                              : '调用 Codex 智能体手术刀式剔除网站导航菜单、计数器与推广噪音',
+                          onTap: () => _handleSmartCleanAction(doc),
+                          onLongPress: () =>
+                              _handleSmartCleanAction(doc, forceReClean: true),
                         ),
                         const SizedBox(width: 6),
                       ],
@@ -2753,6 +3085,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             ),
           ],
         ],
+        ),
       ),
     );
   }
@@ -2944,6 +3277,260 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     );
   }
 
+  Widget _wrapSelectionAreaWithMouseAutoToolbar({
+    required GlobalKey<SelectionAreaState> selectionKey,
+    required OverlayPortalController portalCtrl,
+    required DocumentFull doc,
+    required ReaderPalette palette,
+    required bool isAiBlog,
+    required Widget selectionArea,
+  }) {
+    void dismissAllSelectionMenus() {
+      if (portalCtrl.isShowing) {
+        portalCtrl.hide();
+      }
+      final reg = selectionKey.currentState?.selectableRegion;
+      reg?.hideToolbar();
+      reg?.clearSelection();
+    }
+
+    return OverlayPortal(
+      controller: portalCtrl,
+      overlayChildBuilder: (overlayCtx) {
+        final reg = selectionKey.currentState?.selectableRegion;
+        if (reg == null || _activeSelectionText.trim().isEmpty) {
+          return const SizedBox.shrink();
+        }
+        final anchors = reg.contextMenuAnchors;
+        return _ReaderSelectionToolbar(
+          anchorAbove: anchors.primaryAnchor,
+          anchorBelow: anchors.secondaryAnchor ?? anchors.primaryAnchor,
+          palette: palette,
+          colorDots: _highlightColors,
+          onQuickColor: (colorId) {
+            final text = _activeSelectionText;
+            dismissAllSelectionMenus();
+            _handleSelectionHighlight(
+              doc: doc,
+              rawSelectedText: text,
+              openAnnotationDialog: false,
+              color: colorId,
+              forceAiBlog: isAiBlog ? true : null,
+            );
+          },
+          onAnnotateHighlight: () {
+            final text = _activeSelectionText;
+            dismissAllSelectionMenus();
+            _handleSelectionHighlight(
+              doc: doc,
+              rawSelectedText: text,
+              openAnnotationDialog: true,
+              forceAiBlog: isAiBlog ? true : null,
+            );
+          },
+          onAskAi: () {
+            final formatted = _formatSelectionForClipboardOrAi(
+              doc,
+              _activeSelectionText,
+              isAiBlog: isAiBlog,
+            );
+            dismissAllSelectionMenus();
+            _askGhostReaderAboutSelection(context, formatted);
+          },
+          onGenerateVisual: () {
+            final formatted = _formatSelectionForClipboardOrAi(
+              doc,
+              _activeSelectionText,
+              isAiBlog: isAiBlog,
+            );
+            dismissAllSelectionMenus();
+            showVisualStudioDialog(
+              context,
+              documentId: doc.meta.id,
+              documentTitle: doc.meta.title,
+              selectedQuote: formatted,
+            );
+          },
+          onCopy: () {
+            final formatted = _formatSelectionForClipboardOrAi(
+              doc,
+              _activeSelectionText,
+              isAiBlog: isAiBlog,
+            );
+            Clipboard.setData(ClipboardData(text: formatted));
+            dismissAllSelectionMenus();
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  formatted.contains('![')
+                      ? '已复制图文 Markdown 内容'
+                      : '已复制选中文本',
+                ),
+                duration: const Duration(milliseconds: 1000),
+                behavior: SnackBarBehavior.floating,
+              ),
+            );
+          },
+        );
+      },
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (evt) {
+          if (evt.kind == PointerDeviceKind.mouse ||
+              evt.kind == PointerDeviceKind.trackpad ||
+              evt.kind == PointerDeviceKind.stylus) {
+            _selectionPointerDownPos = evt.position;
+            _selectionPointerDownButtons = evt.buttons;
+            _selectionTextAtPointerDown = _activeSelectionText;
+            if ((evt.buttons & kSecondaryMouseButton) != 0 &&
+                portalCtrl.isShowing) {
+              portalCtrl.hide();
+            }
+          }
+        },
+        onPointerUp: (evt) {
+          if (evt.kind != PointerDeviceKind.mouse &&
+              evt.kind != PointerDeviceKind.trackpad &&
+              evt.kind != PointerDeviceKind.stylus) {
+            return;
+          }
+          if ((_selectionPointerDownButtons & kSecondaryMouseButton) != 0) {
+            return;
+          }
+          final downPos = _selectionPointerDownPos;
+          final prevTxt = _selectionTextAtPointerDown;
+          _selectionPointerDownPos = null;
+          final dragged =
+              downPos != null && (evt.position - downPos).distance > 4.0;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            final cur = _activeSelectionText.trim();
+            if (cur.isEmpty) {
+              if (portalCtrl.isShowing) portalCtrl.hide();
+              return;
+            }
+            if (dragged || cur != prevTxt.trim()) {
+              if (!portalCtrl.isShowing) {
+                portalCtrl.show();
+              } else {
+                setState(() {});
+              }
+            }
+          });
+        },
+        child: selectionArea,
+      ),
+    );
+  }
+
+  Widget _buildInlineCleanNoiseBanner({
+    required DocumentFull doc,
+    required ActiveDocumentState activeState,
+    required ReaderPalette palette,
+  }) {
+    final isCleaning = activeState.isCleaningNoise;
+    final reasonSuffix = doc.cleanSummaryReason != null &&
+            doc.cleanSummaryReason!.trim().isNotEmpty
+        ? ' · ${doc.cleanSummaryReason!.trim()}'
+        : '';
+    final isCodexEngine =
+        (doc.cleanEngineUsed ?? '').toLowerCase().contains('codex');
+    final label = isCleaning
+        ? (activeState.cleaningStatusLabel ??
+            '✨ Codex 智能体正在定位正文起止边界并清理噪音…')
+        : (doc.isCleanHeuristicFallback
+            ? '⚡ 规则临时净化 ${doc.cleanedRemovedCount} 处（点击右侧「重净」升级为 Codex 智能体）'
+            : (isCodexEngine
+                ? '✨ Codex 智能体已净化 ${doc.cleanedRemovedCount} 处（已跨端同步）$reasonSuffix'
+                : '✨ 已自动净化 ${doc.cleanedRemovedCount} 处无关栏目与噪音$reasonSuffix'));
+
+    return SelectionContainer.disabled(
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: Container(
+          key: const ValueKey('reader_inline_clean_banner'),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7.5),
+        decoration: BoxDecoration(
+          color: palette.accentSoft.withValues(
+            alpha: palette.isDark ? 0.42 : 0.65,
+          ),
+          borderRadius: BorderRadius.circular(11),
+          border: Border.all(
+            color: palette.accent.withValues(alpha: 0.28),
+          ),
+        ),
+        child: Row(
+          children: [
+            if (isCleaning)
+              SizedBox(
+                width: 13,
+                height: 13,
+                child: CircularProgressIndicator(
+                  strokeWidth: 1.9,
+                  color: palette.accent,
+                ),
+              )
+            else
+              Icon(LucideIcons.sparkles, size: 13.5, color: palette.accent),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: palette.textSecondary,
+                ),
+              ),
+            ),
+            if (!isCleaning) ...[
+              const SizedBox(width: 8),
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => _handleSmartCleanAction(doc),
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                  child: Text(
+                    '查看原版',
+                    style: TextStyle(
+                      fontSize: 11.8,
+                      fontWeight: FontWeight.w700,
+                      color: palette.accent,
+                    ),
+                  ),
+                ),
+              ),
+              Text(
+                '·',
+                style: TextStyle(fontSize: 12, color: palette.textMuted),
+              ),
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => _handleSmartCleanAction(doc, forceReClean: true),
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                  child: Text(
+                    '重净',
+                    style: TextStyle(
+                      fontSize: 11.8,
+                      fontWeight: FontWeight.w600,
+                      color: palette.textMuted,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+        ),
+      ),
+    );
+  }
+
   // ===========================================================================
   // MODE 1: 100% NATIVE 120Hz `原文精读` (`SuperSliverList` + `SelectionArea`)
   // ===========================================================================
@@ -2991,6 +3578,14 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                           settings: settings,
                           inlineHeaderStrip: null,
                         ),
+                        if (!doc.meta.isVideo &&
+                            (activeState.isCleaningNoise ||
+                                (doc.isCleaned && doc.cleanedRemovedCount > 0)))
+                          _buildInlineCleanNoiseBanner(
+                            doc: doc,
+                            activeState: activeState,
+                            palette: palette,
+                          ),
                         if (_workInsight != null)
                           TopicResonanceHeaderCard(
                             insight: _workInsight!,
@@ -3160,18 +3755,32 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       return scrollView;
     }
 
-    return SelectionArea(
-      onSelectionChanged: (selectedContent) {
-        final next = selectedContent?.plainText ?? '';
-        _activeSelectionText = next;
-        final nextLen = next.trim().length;
-        if (nextLen == 0) {
-          _lastSelectionHapticLen = 0;
-        } else if ((nextLen - _lastSelectionHapticLen).abs() >= 2) {
-          _lastSelectionHapticLen = nextLen;
-          ReaderHaptics.selectionTick();
-        }
-      },
+    return _wrapSelectionAreaWithMouseAutoToolbar(
+      selectionKey: _readerSelectionKey,
+      portalCtrl: _desktopReaderMenuCtrl,
+      doc: doc,
+      palette: palette,
+      isAiBlog: false,
+      selectionArea: SelectionArea(
+        key: _readerSelectionKey,
+        onSelectionChanged: (selectedContent) {
+          final next = selectedContent?.plainText ?? '';
+          _activeSelectionText = next;
+          final nextLen = next.trim().length;
+          if (nextLen == 0) {
+            _lastSelectionHapticLen = 0;
+            if (_desktopReaderMenuCtrl.isShowing) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted && _desktopReaderMenuCtrl.isShowing) {
+                  _desktopReaderMenuCtrl.hide();
+                }
+              });
+            }
+          } else if ((nextLen - _lastSelectionHapticLen).abs() >= 2) {
+            _lastSelectionHapticLen = nextLen;
+            ReaderHaptics.selectionTick();
+          }
+        },
       contextMenuBuilder: (menuCtx, selectableRegionState) {
         return _ReaderSelectionToolbar(
           anchorAbove: selectableRegionState.contextMenuAnchors.primaryAnchor,
@@ -3201,38 +3810,52 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             );
           },
           onAskAi: () {
-            final text = _activeSelectionText;
+            final formatted = _formatSelectionForClipboardOrAi(
+              doc,
+              _activeSelectionText,
+            );
             selectableRegionState.hideToolbar();
             selectableRegionState.clearSelection();
-            _askGhostReaderAboutSelection(context, text);
+            _askGhostReaderAboutSelection(context, formatted);
           },
           onGenerateVisual: () {
-            final text = _activeSelectionText;
+            final formatted = _formatSelectionForClipboardOrAi(
+              doc,
+              _activeSelectionText,
+            );
             selectableRegionState.hideToolbar();
             selectableRegionState.clearSelection();
             showVisualStudioDialog(
               context,
               documentId: doc.meta.id,
               documentTitle: doc.meta.title,
-              selectedQuote: text,
+              selectedQuote: formatted,
             );
           },
           onCopy: () {
-            final text = _activeSelectionText;
-            Clipboard.setData(ClipboardData(text: text));
+            final formatted = _formatSelectionForClipboardOrAi(
+              doc,
+              _activeSelectionText,
+            );
+            Clipboard.setData(ClipboardData(text: formatted));
             selectableRegionState.hideToolbar();
             selectableRegionState.clearSelection();
             ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('已复制选中文本'),
-                duration: Duration(milliseconds: 1000),
+              SnackBar(
+                content: Text(
+                  formatted.contains('![')
+                      ? '已复制图文 Markdown 内容'
+                      : '已复制选中文本',
+                ),
+                duration: const Duration(milliseconds: 1000),
                 behavior: SnackBarBehavior.floating,
               ),
             );
           },
         );
       },
-      child: scrollView,
+        child: scrollView,
+      ),
     );
   }
 
@@ -3666,18 +4289,32 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       return blogScrollView;
     }
 
-    return SelectionArea(
-      onSelectionChanged: (selectedContent) {
-        final next = selectedContent?.plainText ?? '';
-        _activeSelectionText = next;
-        final nextLen = next.trim().length;
-        if (nextLen == 0) {
-          _lastSelectionHapticLen = 0;
-        } else if ((nextLen - _lastSelectionHapticLen).abs() >= 2) {
-          _lastSelectionHapticLen = nextLen;
-          ReaderHaptics.selectionTick();
-        }
-      },
+    return _wrapSelectionAreaWithMouseAutoToolbar(
+      selectionKey: _blogSelectionKey,
+      portalCtrl: _desktopBlogMenuCtrl,
+      doc: doc,
+      palette: palette,
+      isAiBlog: true,
+      selectionArea: SelectionArea(
+        key: _blogSelectionKey,
+        onSelectionChanged: (selectedContent) {
+          final next = selectedContent?.plainText ?? '';
+          _activeSelectionText = next;
+          final nextLen = next.trim().length;
+          if (nextLen == 0) {
+            _lastSelectionHapticLen = 0;
+            if (_desktopBlogMenuCtrl.isShowing) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted && _desktopBlogMenuCtrl.isShowing) {
+                  _desktopBlogMenuCtrl.hide();
+                }
+              });
+            }
+          } else if ((nextLen - _lastSelectionHapticLen).abs() >= 2) {
+            _lastSelectionHapticLen = nextLen;
+            ReaderHaptics.selectionTick();
+          }
+        },
       contextMenuBuilder: (menuCtx, selectableRegionState) {
         return _ReaderSelectionToolbar(
           anchorAbove: selectableRegionState.contextMenuAnchors.primaryAnchor,
@@ -3709,38 +4346,55 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             );
           },
           onAskAi: () {
-            final text = _activeSelectionText;
+            final formatted = _formatSelectionForClipboardOrAi(
+              doc,
+              _activeSelectionText,
+              isAiBlog: true,
+            );
             selectableRegionState.hideToolbar();
             selectableRegionState.clearSelection();
-            _askGhostReaderAboutSelection(context, text);
+            _askGhostReaderAboutSelection(context, formatted);
           },
           onGenerateVisual: () {
-            final text = _activeSelectionText;
+            final formatted = _formatSelectionForClipboardOrAi(
+              doc,
+              _activeSelectionText,
+              isAiBlog: true,
+            );
             selectableRegionState.hideToolbar();
             selectableRegionState.clearSelection();
             showVisualStudioDialog(
               context,
               documentId: doc.meta.id,
               documentTitle: doc.meta.title,
-              selectedQuote: text,
+              selectedQuote: formatted,
             );
           },
           onCopy: () {
-            final text = _activeSelectionText;
-            Clipboard.setData(ClipboardData(text: text));
+            final formatted = _formatSelectionForClipboardOrAi(
+              doc,
+              _activeSelectionText,
+              isAiBlog: true,
+            );
+            Clipboard.setData(ClipboardData(text: formatted));
             selectableRegionState.hideToolbar();
             selectableRegionState.clearSelection();
             ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('已复制选中文本'),
-                duration: Duration(milliseconds: 1000),
+              SnackBar(
+                content: Text(
+                  formatted.contains('![')
+                      ? '已复制图文 Markdown 内容'
+                      : '已复制选中文本',
+                ),
+                duration: const Duration(milliseconds: 1000),
                 behavior: SnackBarBehavior.floating,
               ),
             );
           },
         );
       },
-      child: blogScrollView,
+        child: blogScrollView,
+      ),
     );
   }
 }
@@ -4263,13 +4917,16 @@ class DocumentHighlightAnchorMap {
     return null;
   }
 
-  /// Resolves a drag-selected text snippet across AST blocks, handling:
+  /// Resolves a drag-selected text/image snippet across AST blocks, handling:
+  /// - native `_SelectableImageSurface` Markdown tokens (`![alt](url)`) for `图+文`, `文+图`, `文+多图+文`, or standalone `图`
   /// - full-width spaces (`\u3000`) & Unicode whitespace indentation (`woshipm.com`, WeChat, etc.)
   /// - `SelectionArea` unseparated multi-paragraph concatenations & `list_item` bullets (`1.`, `•`)
   /// - selections across captioned or captionless `image` blocks!
   static ({
     int? start,
     int? end,
+    int? textStart,
+    int? textEnd,
     int? firstBlockIdx,
     int? lastBlockIdx,
     List<ArticleBlockModel> interleavedImages,
@@ -4283,13 +4940,67 @@ class DocumentHighlightAnchorMap {
       return (
         start: null,
         end: null,
+        textStart: null,
+        textEnd: null,
         firstBlockIdx: null,
         lastBlockIdx: null,
         interleavedImages: const [],
       );
     }
 
-    final normQuery = _normalizeQueryForStream(clean);
+    final mdMatches = _mdImageRe.allMatches(clean).toList();
+    final explicitImgIndices = <int>[];
+    if (mdMatches.isNotEmpty) {
+      final mdUrls = mdMatches
+          .map((m) => (m.group(2) ?? '').trim())
+          .where((u) => u.isNotEmpty)
+          .toList();
+      final mdAlts = mdMatches
+          .map((m) => (m.group(1) ?? '').trim())
+          .where((a) => a.isNotEmpty)
+          .toList();
+      for (var bIdx = 0; bIdx < blocks.length; bIdx++) {
+        final b = blocks[bIdx];
+        if (b.kind != 'image' || b.src.trim().isEmpty) continue;
+        final fpToken = '-src${fnv1a32Hex(b.src)}-';
+        if (mdUrls.any((u) => u == b.src || u.contains(fpToken)) ||
+            (b.alt.trim().isNotEmpty && mdAlts.contains(b.alt.trim()))) {
+          explicitImgIndices.add(bIdx);
+        }
+      }
+    }
+
+    final textOnly =
+        trimAllUnicodeWhitespace(clean.replaceAll(_mdImageRe, ''));
+
+    // Pure image drag-selection (no surrounding text selected)
+    if (textOnly.isEmpty && explicitImgIndices.isNotEmpty) {
+      final firstB = explicitImgIndices.first;
+      final lastB = explicitImgIndices.last;
+      final imgs = <ArticleBlockModel>[
+        for (var k = firstB; k <= lastB; k++)
+          if (blocks[k].kind == 'image' && blocks[k].src.trim().isNotEmpty)
+            blocks[k],
+      ];
+      final sOff = blocks[firstB].charStart;
+      final eOff = math.max(blocks[lastB].charEnd, sOff + 1);
+      return (
+        start: sOff,
+        end: eOff,
+        textStart: null,
+        textEnd: null,
+        firstBlockIdx: firstB,
+        lastBlockIdx: lastB,
+        interleavedImages: imgs,
+      );
+    }
+
+    final normQuery = _normalizeQueryForStream(
+      textOnly.isNotEmpty ? textOnly : clean,
+    );
+    final hintOffset = explicitImgIndices.isNotEmpty
+        ? blocks[explicitImgIndices.first].charStart
+        : null;
 
     for (final cfg in const [
       (includeAlt: true, includeList: true),
@@ -4308,29 +5019,58 @@ class DocumentHighlightAnchorMap {
         charToDocOffset: stream.charToDocOffset,
         charToBlockIdx: stream.charToBlockIdx,
         normQuery: normQuery,
+        hintStart: hintOffset,
       );
       if (hit != null) {
+        var unionFirstB = hit.firstBlockIdx;
+        var unionLastB = hit.lastBlockIdx;
+        if (explicitImgIndices.isNotEmpty) {
+          // If an image URL repeats elsewhere in the document, bind only matched image blocks
+          // contiguous/nearest to the selected text span `[hit.firstBlockIdx..hit.lastBlockIdx]`!
+          for (final imgIdx in explicitImgIndices) {
+            if (imgIdx >= hit.firstBlockIdx - 4 &&
+                imgIdx <= hit.lastBlockIdx + 4) {
+              unionFirstB = math.min(unionFirstB, imgIdx);
+              unionLastB = math.max(unionLastB, imgIdx);
+            }
+          }
+          if (unionFirstB == hit.firstBlockIdx &&
+              unionLastB == hit.lastBlockIdx) {
+            unionFirstB = math.min(unionFirstB, explicitImgIndices.first);
+            unionLastB = math.max(unionLastB, explicitImgIndices.last);
+          }
+        }
         final imagesBetween = <ArticleBlockModel>[];
-        for (var k = hit.firstBlockIdx; k <= hit.lastBlockIdx; k++) {
+        for (var k = unionFirstB; k <= unionLastB; k++) {
           if (blocks[k].kind == 'image' && blocks[k].src.trim().isNotEmpty) {
             imagesBetween.add(blocks[k]);
           }
         }
+        final unionStart = math.min(hit.start, blocks[unionFirstB].charStart);
+        final unionEnd = math.max(
+          hit.end,
+          math.max(blocks[unionLastB].charEnd, unionStart + 1),
+        );
         return (
-          start: hit.start,
-          end: hit.end,
-          firstBlockIdx: hit.firstBlockIdx,
-          lastBlockIdx: hit.lastBlockIdx,
+          start: unionStart,
+          end: unionEnd,
+          textStart: hit.start,
+          textEnd: hit.end,
+          firstBlockIdx: unionFirstB,
+          lastBlockIdx: unionLastB,
           interleavedImages: imagesBetween,
         );
       }
     }
 
-    final directIdx = plainText.indexOf(clean);
+    final probeText = textOnly.isNotEmpty ? textOnly : clean;
+    final directIdx = plainText.indexOf(probeText);
     if (directIdx >= 0) {
       return (
         start: directIdx,
-        end: directIdx + clean.length,
+        end: directIdx + probeText.length,
+        textStart: directIdx,
+        textEnd: directIdx + probeText.length,
         firstBlockIdx: null,
         lastBlockIdx: null,
         interleavedImages: const [],
@@ -4339,6 +5079,8 @@ class DocumentHighlightAnchorMap {
     return (
       start: null,
       end: null,
+      textStart: null,
+      textEnd: null,
       firstBlockIdx: null,
       lastBlockIdx: null,
       interleavedImages: const [],
@@ -4497,20 +5239,30 @@ class DocumentHighlightAnchorMap {
         if (bestStart != null && bestEnd != null && bestEnd > bestStart) {
           resolvedRanges.add((start: bestStart, end: bestEnd, hl: hl));
 
-          // Mark interleaved images in mixed `文字 + 图 + 文字` highlights (both `![](url)` and caption-included!)
+          // Mark images in mixed `图+文`, `文+图`, and `文+图+文` highlights (matching original URL, OSS `-src<fnv1a>-` fingerprint, stored offsets, and between-blocks!)
           for (var bIdx = 0; bIdx < blocks.length; bIdx++) {
             final b = blocks[bIdx];
             if (b.kind != 'image' || b.src.isEmpty) continue;
+            final fpToken = '-src${fnv1a32Hex(b.src)}-';
             final urlMatched = mdImages.isNotEmpty &&
-                (mdImages.any((m) => m.url == b.src) ||
-                    hl.text.contains(b.src));
+                (mdImages.any(
+                      (m) =>
+                          m.url == b.src ||
+                          m.url.contains(fpToken) ||
+                          (b.alt.trim().isNotEmpty && m.alt == b.alt.trim()),
+                    ) ||
+                    hl.text.contains(b.src) ||
+                    hl.text.contains(fpToken));
             final betweenBlocks = firstMatchedBlock != null &&
                 lastMatchedBlock != null &&
                 bIdx >= firstMatchedBlock &&
                 bIdx <= lastMatchedBlock;
             final betweenOffsets = allowLocationOffsetFallback &&
-                b.charStart > bestStart &&
-                b.charStart < bestEnd;
+                ((b.charStart >= bestStart && b.charStart < bestEnd) ||
+                    (rawS != null &&
+                        rawE != null &&
+                        b.charStart >= rawS &&
+                        b.charStart < rawE));
             if (urlMatched || betweenBlocks || betweenOffsets) {
               resolvedImages.putIfAbsent(bIdx, () => hl);
             }
@@ -5325,12 +6077,18 @@ class _AstImageCard extends StatelessWidget {
     final hl = activeHighlight;
     final hlBorderCol =
         hl != null ? _resolveHighlightBorderColor(hl.color) : null;
+    final isMixedHighlight = hl != null &&
+        DocumentHighlightAnchorMap.trimAllUnicodeWhitespace(
+          hl.text.replaceAll(DocumentHighlightAnchorMap._mdImageRe, ''),
+        ).isNotEmpty;
 
-    return SelectionContainer.disabled(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          AnimatedContainer(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        _SelectableImageSurface(
+          key: ValueKey('selectable_img_${block.charStart}_${block.src}'),
+          markdownPayload: '\n![${block.alt.trim()}](${block.src.trim()})\n',
+          child: AnimatedContainer(
             duration: const Duration(milliseconds: 200),
             padding: hlBorderCol != null
                 ? const EdgeInsets.all(3)
@@ -5391,43 +6149,49 @@ class _AstImageCard extends StatelessWidget {
                     Positioned(
                       left: 10,
                       top: 10,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: onTapHighlightBadge,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 9,
-                            vertical: 5,
-                          ),
-                          decoration: BoxDecoration(
-                            color: hlBorderCol,
-                            borderRadius: BorderRadius.circular(999),
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.black.withValues(alpha: 0.28),
-                                blurRadius: 8,
-                                offset: const Offset(0, 2),
-                              ),
-                            ],
-                          ),
-                          child: const Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                LucideIcons.check,
-                                size: 12,
-                                color: Colors.white,
-                              ),
-                              SizedBox(width: 4),
-                              Text(
-                                '已摘录 · 查看批注',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w700,
+                      child: SelectionContainer.disabled(
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: onTapHighlightBadge,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: hlBorderCol,
+                              borderRadius: BorderRadius.circular(999),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: 0.28),
+                                  blurRadius: 8,
+                                  offset: const Offset(0, 2),
+                                ),
+                              ],
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  isMixedHighlight
+                                      ? LucideIcons.layers
+                                      : LucideIcons.check,
+                                  size: 12,
                                   color: Colors.white,
                                 ),
-                              ),
-                            ],
+                                const SizedBox(width: 4),
+                                Text(
+                                  isMixedHighlight
+                                      ? '图文融合已高亮 · 查看批注'
+                                      : '已摘录 · 查看批注',
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -5436,26 +6200,28 @@ class _AstImageCard extends StatelessWidget {
                     left: 10,
                     right: 12,
                     bottom: 10,
-                    child: Align(
-                      alignment: Alignment.bottomRight,
-                      child: Wrap(
-                        spacing: 8,
-                        runSpacing: 6,
-                        children: [
-                          _ImageActionPill(
-                            icon: LucideIcons.zoomIn,
-                            label: '放大',
-                            onTap: onZoom,
-                          ),
-                          _ImageActionPill(
-                            icon: LucideIcons.cloudUpload,
-                            label: isUploading
-                                ? '正在上传图床...'
-                                : (hl != null ? '再次上传摘录' : '上传图床并摘录'),
-                            isBusy: isUploading,
-                            onTap: onUploadAndHighlight,
-                          ),
-                        ],
+                    child: SelectionContainer.disabled(
+                      child: Align(
+                        alignment: Alignment.bottomRight,
+                        child: Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            _ImageActionPill(
+                              icon: LucideIcons.zoomIn,
+                              label: '放大',
+                              onTap: onZoom,
+                            ),
+                            _ImageActionPill(
+                              icon: LucideIcons.cloudUpload,
+                              label: isUploading
+                                  ? '正在上传图床...'
+                                  : (hl != null ? '再次上传摘录' : '上传图床并摘录'),
+                              isBusy: isUploading,
+                              onTap: onUploadAndHighlight,
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -5463,9 +6229,11 @@ class _AstImageCard extends StatelessWidget {
               ),
             ),
           ),
-          if (block.alt.trim().isNotEmpty) ...[
-            const SizedBox(height: 6),
-            Text(
+        ),
+        if (block.alt.trim().isNotEmpty) ...[
+          const SizedBox(height: 6),
+          SelectionContainer.disabled(
+            child: Text(
               block.alt.trim(),
               textAlign: TextAlign.center,
               style: TextStyle(
@@ -5473,10 +6241,418 @@ class _AstImageCard extends StatelessWidget {
                 color: palette.textMuted,
               ),
             ),
-          ],
+          ),
         ],
-      ),
+      ],
     );
+  }
+}
+
+/// First-class `SelectionArea` selectable adapter for article & AI-blog images:
+/// - Participates directly in mouse drag, mobile touch selection handles, long-press, and keyboard selection
+/// - Paints the SAME translucent selection color as selected text (`DefaultSelectionStyle`) over the whole
+///   image + a 3px selection-color frame + a `✓ 已选中图片` chip, live while dragging (before release!)
+/// - Counts as selected only once the drag edge crosses the image's vertical midline (or fully spans it,
+///   or the drag began inside the image), so brushing the top edge never drags an image in by accident
+/// - Emits clean `\n![alt](src)\n` Markdown into `SelectedContent` so `图+文`, `文+图`, `文+图+文`, and `Cmd+C` work natively!
+class _SelectableImageSurface extends StatelessWidget {
+  final String markdownPayload;
+  final Widget child;
+
+  const _SelectableImageSurface({
+    super.key,
+    required this.markdownPayload,
+    required this.child,
+  });
+
+  /// Resolves the exact color the surrounding `SelectionArea` uses to paint selected text.
+  static Color resolveTextSelectionColor(BuildContext context) {
+    final fromStyle = DefaultSelectionStyle.of(context).selectionColor;
+    if (fromStyle != null) return fromStyle;
+    final theme = Theme.of(context);
+    return theme.textSelectionTheme.selectionColor ??
+        theme.colorScheme.primary.withValues(alpha: 0.40);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final outerRegistrar = SelectionContainer.maybeOf(context);
+    return _SelectableImageRenderObjectWidget(
+      markdownPayload: markdownPayload,
+      selectionColor: resolveTextSelectionColor(context),
+      registrar: outerRegistrar,
+      child: SelectionContainer.disabled(child: child),
+    );
+  }
+}
+
+class _SelectableImageRenderObjectWidget extends SingleChildRenderObjectWidget {
+  final String markdownPayload;
+  final Color selectionColor;
+  final SelectionRegistrar? registrar;
+
+  const _SelectableImageRenderObjectWidget({
+    required this.markdownPayload,
+    required this.selectionColor,
+    required this.registrar,
+    required Widget super.child,
+  });
+
+  @override
+  RenderObject createRenderObject(BuildContext context) {
+    return _RenderSelectableImageBlock(
+      markdownPayload: markdownPayload,
+      selectionColor: selectionColor,
+      registrar: registrar,
+    );
+  }
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderSelectableImageBlock renderObject,
+  ) {
+    renderObject
+      ..markdownPayload = markdownPayload
+      ..selectionColor = selectionColor
+      ..registrar = registrar;
+  }
+}
+
+class _RenderSelectableImageBlock extends RenderProxyBox
+    with Selectable, SelectionRegistrant {
+  _RenderSelectableImageBlock({
+    required String markdownPayload,
+    required Color selectionColor,
+    required SelectionRegistrar? registrar,
+  })  : _markdownPayload = markdownPayload,
+        _selectionColor = selectionColor,
+        _geometry = ValueNotifier<SelectionGeometry>(_noSelection) {
+    this.registrar = registrar;
+    _geometry.addListener(markNeedsPaint);
+  }
+
+  static const SelectionGeometry _noSelection = SelectionGeometry(
+    status: SelectionStatus.none,
+    hasContent: true,
+  );
+
+  final ValueNotifier<SelectionGeometry> _geometry;
+
+  String _markdownPayload;
+  String get markdownPayload => _markdownPayload;
+  set markdownPayload(String value) {
+    if (_markdownPayload == value) return;
+    _markdownPayload = value;
+  }
+
+  Color _selectionColor;
+  Color get selectionColor => _selectionColor;
+  set selectionColor(Color value) {
+    if (_selectionColor == value) return;
+    _selectionColor = value;
+    if (_geometry.value.hasSelection) {
+      markNeedsPaint();
+    }
+  }
+
+  @override
+  void addListener(VoidCallback listener) => _geometry.addListener(listener);
+
+  @override
+  void removeListener(VoidCallback listener) =>
+      _geometry.removeListener(listener);
+
+  @override
+  SelectionGeometry get value => _geometry.value;
+
+  @override
+  List<Rect> get boundingBoxes => <Rect>[paintBounds];
+
+  Offset? _start;
+  Offset? _end;
+
+  /// Whether the selection anchor (drag origin) lies inside this image.
+  bool _anchorInside = false;
+
+  Rect _highlightRect() => Rect.fromLTWH(0, 0, size.width, size.height);
+
+  /// Whole-image selection rule (images can't be half-selected like text):
+  /// - drag began inside the image -> selected as soon as it moves > 2px
+  /// - otherwise the selected vertical span must cross the image's vertical midline
+  ///   (fully spanning text-above -> text-below always qualifies)
+  bool _spanSelectsImage(Rect boxRect) {
+    final s = _start!;
+    final e = _end!;
+    final dragDistance = (s - e).distance;
+    if (dragDistance <= 2.0) return false;
+    if (_anchorInside) return true;
+    final topY = math.min(s.dy, e.dy);
+    final bottomY = math.max(s.dy, e.dy);
+    final midY = boxRect.center.dy;
+    return topY <= midY && bottomY >= midY;
+  }
+
+  void _updateGeometry() {
+    if (_start == null || _end == null || !hasSize) {
+      _geometry.value = _noSelection;
+      return;
+    }
+    final boxRect = _highlightRect();
+    if (!_spanSelectsImage(boxRect)) {
+      _geometry.value = _noSelection;
+      return;
+    }
+
+    final firstPoint = SelectionPoint(
+      localPosition: boxRect.topLeft + Offset(0, math.min(24.0, boxRect.height)),
+      lineHeight: math.min(28.0, boxRect.height),
+      handleType: TextSelectionHandleType.left,
+    );
+    final secondPoint = SelectionPoint(
+      localPosition: boxRect.bottomRight,
+      lineHeight: math.min(28.0, boxRect.height),
+      handleType: TextSelectionHandleType.right,
+    );
+    final bool isReversed;
+    if (_start!.dy > _end!.dy) {
+      isReversed = true;
+    } else if (_start!.dy < _end!.dy) {
+      isReversed = false;
+    } else {
+      isReversed = _start!.dx > _end!.dx;
+    }
+
+    _geometry.value = SelectionGeometry(
+      status: SelectionStatus.uncollapsed,
+      hasContent: true,
+      startSelectionPoint: isReversed ? secondPoint : firstPoint,
+      endSelectionPoint: isReversed ? firstPoint : secondPoint,
+      selectionRects: <Rect>[boxRect],
+    );
+  }
+
+  @override
+  SelectionResult dispatchSelectionEvent(SelectionEvent event) {
+    if (!hasSize) return SelectionResult.none;
+    var result = SelectionResult.none;
+    final boxRect = _highlightRect();
+
+    switch (event.type) {
+      case SelectionEventType.startEdgeUpdate:
+      case SelectionEventType.endEdgeUpdate:
+        final edgeEvt = event as SelectionEdgeUpdateEvent;
+        final point = globalToLocal(edgeEvt.globalPosition);
+        final adjusted = SelectionUtils.adjustDragOffset(boxRect, point);
+        if (event.type == SelectionEventType.startEdgeUpdate) {
+          _start = adjusted;
+          _anchorInside = boxRect.deflate(1.0).contains(point);
+        } else {
+          _end = adjusted;
+        }
+        result = SelectionUtils.getResultBasedOnRect(boxRect, point);
+      case SelectionEventType.clear:
+        _start = null;
+        _end = null;
+        _anchorInside = false;
+      case SelectionEventType.selectAll:
+        _start = boxRect.topLeft;
+        _end = boxRect.bottomRight;
+        _anchorInside = false;
+      case SelectionEventType.selectWord:
+      case SelectionEventType.selectParagraph:
+        final globalPos = event is SelectWordSelectionEvent
+            ? event.globalPosition
+            : (event as SelectParagraphSelectionEvent).globalPosition;
+        final localPos = globalToLocal(globalPos);
+        if (boxRect.contains(localPos)) {
+          _start = boxRect.topLeft;
+          _end = boxRect.bottomRight;
+          _anchorInside = true;
+          result = SelectionResult.end;
+        }
+      case SelectionEventType.granularlyExtendSelection:
+        result = SelectionResult.end;
+        final ext = event as GranularlyExtendSelectionEvent;
+        if (_start == null || _end == null) {
+          _start = _end = ext.forward ? boxRect.topLeft : boxRect.bottomRight;
+        }
+        final nextOff = ext.forward ? boxRect.bottomRight : boxRect.topLeft;
+        if (ext.isEnd) {
+          if (nextOff == _end) {
+            result =
+                ext.forward ? SelectionResult.next : SelectionResult.previous;
+          }
+          _end = nextOff;
+        } else {
+          if (nextOff == _start) {
+            result =
+                ext.forward ? SelectionResult.next : SelectionResult.previous;
+          }
+          _start = nextOff;
+        }
+      case SelectionEventType.directionallyExtendSelection:
+        result = SelectionResult.end;
+        final dirEvt = event as DirectionallyExtendSelectionEvent;
+        final localDx = globalToLocal(Offset(dirEvt.dx, 0)).dx;
+        final Offset nextOff;
+        final bool forward;
+        switch (dirEvt.direction) {
+          case SelectionExtendDirection.backward:
+          case SelectionExtendDirection.previousLine:
+            forward = false;
+            if (_start == null || _end == null) {
+              _start = _end = boxRect.bottomRight;
+            }
+            nextOff = (dirEvt.direction ==
+                        SelectionExtendDirection.previousLine ||
+                    localDx < 0)
+                ? boxRect.topLeft
+                : boxRect.bottomRight;
+          case SelectionExtendDirection.nextLine:
+          case SelectionExtendDirection.forward:
+            forward = true;
+            if (_start == null || _end == null) {
+              _start = _end = boxRect.topLeft;
+            }
+            nextOff =
+                (dirEvt.direction == SelectionExtendDirection.nextLine ||
+                        localDx > size.width)
+                    ? boxRect.bottomRight
+                    : boxRect.topLeft;
+        }
+        if (dirEvt.isEnd) {
+          if (nextOff == _end) {
+            result =
+                forward ? SelectionResult.next : SelectionResult.previous;
+          }
+          _end = nextOff;
+        } else {
+          if (nextOff == _start) {
+            result =
+                forward ? SelectionResult.next : SelectionResult.previous;
+          }
+          _start = nextOff;
+        }
+    }
+    _updateGeometry();
+    return result;
+  }
+
+  @override
+  SelectedContent? getSelectedContent() {
+    return _geometry.value.hasSelection
+        ? SelectedContent(plainText: _markdownPayload)
+        : null;
+  }
+
+  LayerLink? _startHandle;
+  LayerLink? _endHandle;
+
+  @override
+  void pushHandleLayers(LayerLink? startHandle, LayerLink? endHandle) {
+    if (_startHandle == startHandle && _endHandle == endHandle) return;
+    _startHandle = startHandle;
+    _endHandle = endHandle;
+    markNeedsPaint();
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    super.paint(context, offset);
+    if (!_geometry.value.hasSelection) return;
+
+    final canvas = context.canvas;
+    final rect = _highlightRect().shift(offset);
+    final rrect = RRect.fromRectAndRadius(rect, const Radius.circular(12));
+
+    // 1. Same translucent wash as selected text (DefaultSelectionStyle), over the WHOLE image.
+    //    Guarantee visibility on busy photos even if the theme color is extremely faint.
+    final washAlpha = _selectionColor.a.clamp(0.34, 0.55);
+    final washPaint = Paint()
+      ..style = PaintingStyle.fill
+      ..color = _selectionColor.withValues(alpha: washAlpha);
+    canvas.drawRRect(rrect, washPaint);
+
+    // 2. Crisp 3px selection-color frame.
+    final solid = _selectionColor.withValues(alpha: 1.0);
+    final framePaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 3.0
+      ..color = solid;
+    canvas.drawRRect(rrect.deflate(1.5), framePaint);
+
+    // 3. `✓ 已选中图片` chip at top-left.
+    final onChip =
+        ThemeData.estimateBrightnessForColor(solid) == Brightness.dark
+            ? Colors.white
+            : const Color(0xFF1F1A14);
+    final labelPainter = TextPainter(
+      text: TextSpan(
+        text: '✓ 已选中图片',
+        style: TextStyle(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w700,
+          color: onChip,
+          height: 1.2,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    const chipPadH = 9.0;
+    const chipPadV = 5.0;
+    final chipW = labelPainter.width + chipPadH * 2;
+    final chipH = labelPainter.height + chipPadV * 2;
+    if (rect.width > chipW + 20 && rect.height > chipH + 20) {
+      final chipRect = Rect.fromLTWH(
+        rect.left + 10,
+        rect.top + 10,
+        chipW,
+        chipH,
+      );
+      final chipRRect =
+          RRect.fromRectAndRadius(chipRect, const Radius.circular(999));
+      canvas.drawRRect(
+        chipRRect.shift(const Offset(0, 1.5)),
+        Paint()
+          ..color = Colors.black.withValues(alpha: 0.22)
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3),
+      );
+      canvas.drawRRect(chipRRect, Paint()..color = solid);
+      labelPainter.paint(
+        canvas,
+        Offset(chipRect.left + chipPadH, chipRect.top + chipPadV),
+      );
+    }
+    labelPainter.dispose();
+
+    if (_startHandle != null && value.startSelectionPoint != null) {
+      context.pushLayer(
+        LeaderLayer(
+          link: _startHandle!,
+          offset: offset + value.startSelectionPoint!.localPosition,
+        ),
+        (_, __) {},
+        Offset.zero,
+      );
+    }
+    if (_endHandle != null && value.endSelectionPoint != null) {
+      context.pushLayer(
+        LeaderLayer(
+          link: _endHandle!,
+          offset: offset + value.endSelectionPoint!.localPosition,
+        ),
+        (_, __) {},
+        Offset.zero,
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _geometry.dispose();
+    super.dispose();
   }
 }
 
@@ -5730,6 +6906,7 @@ class _ReaderSelectionToolbar extends StatelessWidget {
                 (c) => Tooltip(
                   message: '一键${c.label}划线',
                   child: InkWell(
+                    key: ValueKey('selection_toolbar_color_${c.id}'),
                     onTap: () => onQuickColor(c.id),
                     customBorder: const CircleBorder(),
                     child: Container(
@@ -6557,26 +7734,37 @@ class _QuickHeaderCapsuleChip extends StatelessWidget {
   final bool active;
   final ReaderPalette palette;
   final Color pillFill;
+  final String? tooltip;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
 
   const _QuickHeaderCapsuleChip({
+    super.key,
     required this.icon,
     this.label,
     required this.active,
     required this.palette,
     required this.pillFill,
+    this.tooltip,
     required this.onTap,
+    this.onLongPress,
   });
 
   @override
   Widget build(BuildContext context) {
     final fg = active ? palette.onAccent : palette.textSecondary;
-    return GestureDetector(
+    Widget chip = GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: () {
         ReaderHaptics.lightTap();
         onTap();
       },
+      onLongPress: onLongPress == null
+          ? null
+          : () {
+              ReaderHaptics.mediumConfirm();
+              onLongPress!();
+            },
       child: Container(
         height: 33,
         padding: EdgeInsets.symmetric(horizontal: label != null ? 9.5 : 8.5),
@@ -6606,5 +7794,9 @@ class _QuickHeaderCapsuleChip extends StatelessWidget {
         ),
       ),
     );
+    if (tooltip != null && tooltip!.trim().isNotEmpty) {
+      chip = Tooltip(message: tooltip!, child: chip);
+    }
+    return chip;
   }
 }

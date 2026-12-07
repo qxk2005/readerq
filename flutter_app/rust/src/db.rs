@@ -1,9 +1,12 @@
 use crate::compression::{compress_text, decompress_text, text_fingerprint};
-use crate::html_ast::{align_highlights_to_plain_text, parse_html_to_blocks, parse_markdown_to_blocks};
+use crate::html_ast::{
+    align_highlights_to_plain_text, detect_article_noise_hint, parse_html_to_blocks,
+    parse_markdown_to_blocks, protected_highlight_block_indices, rebuild_blocks_excluding_indices,
+};
 use crate::models::{
-    AppSettings, DocumentFull, DocumentMeta, DocumentQuery, Highlight, LibraryStats,
-    MigrationReport, RssDirectoryTree, RssFeedGroupNode, RssFeedSourceNode, SubtitleSegment,
-    TagStat,
+    AppSettings, CleanedBodySpec, DocumentFull, DocumentMeta, DocumentQuery, Highlight,
+    LibraryStats, MigrationReport, RssDirectoryTree, RssFeedGroupNode, RssFeedSourceNode,
+    SubtitleSegment, TagStat,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -147,6 +150,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
             html_z BLOB,
             blog_z BLOB,
             subtitles_z BLOB,
+            cleaned_blocks_z BLOB,
             html_bytes INTEGER NOT NULL DEFAULT 0,
             last_accessed_at TEXT NOT NULL,
             pinned INTEGER NOT NULL DEFAULT 0,
@@ -409,6 +413,20 @@ fn init_schema(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    let has_cleaned_blocks_col: bool = {
+        let mut s = conn.prepare("PRAGMA table_info(document_bodies)")?;
+        let cols: Vec<String> = s
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        cols.iter().any(|c| c == "cleaned_blocks_z")
+    };
+    if !has_cleaned_blocks_col {
+        conn.execute_batch(
+            "ALTER TABLE document_bodies ADD COLUMN cleaned_blocks_z BLOB;",
+        )?;
+    }
+
     // Purge any literal `"null"` / `"undefined"` strings in optional settings & auto-heal `https://null/` asset URLs!
     conn.execute_batch(
         "DELETE FROM settings WHERE TRIM(value) IN ('null', '\"null\"', 'undefined', '\"undefined\"');",
@@ -487,7 +505,138 @@ fn init_schema(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    // Non-destructively repair any historical FTS5 rowid drift (e.g., from legacy update_highlight /
+    // update_document_metadata inserts that omitted `rowid`) so creating new highlights or syncing
+    // documents can never fail with SQLITE_CONSTRAINT (`constraint failed`).
+    let _ = heal_fts5_rowid_drift_in_db(conn);
+
     Ok(())
+}
+
+/// Non-destructively repairs any `highlights_fts` / `documents_fts` rowid drift so every FTS5 rowid
+/// matches its parent row's `rowid` 1:1. Leaves all user data tables untouched.
+pub fn heal_fts5_rowid_drift_in_db(conn: &Connection) -> Result<(usize, usize)> {
+    let hl_drifted: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM highlights_fts f
+                LEFT JOIN highlights h ON h.rowid = f.rowid
+                WHERE h.rowid IS NULL OR h.id != f.hl_id
+                LIMIT 1
+            ) OR EXISTS(
+                SELECT 1 FROM highlights h
+                LEFT JOIN highlights_fts f ON f.rowid = h.rowid
+                WHERE f.rowid IS NULL
+                LIMIT 1
+            )",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false);
+
+    let mut hl_healed = 0usize;
+    if hl_drifted {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res: Result<usize> = (|| {
+            let bad_rowids: Vec<i64> = {
+                let mut stmt = conn.prepare(
+                    "SELECT f.rowid FROM highlights_fts f
+                     LEFT JOIN highlights h ON h.rowid = f.rowid
+                     WHERE h.rowid IS NULL OR h.id != f.hl_id",
+                )?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
+            {
+                let mut del = conn.prepare("DELETE FROM highlights_fts WHERE rowid = ?1")?;
+                for rid in &bad_rowids {
+                    del.execute(params![rid])?;
+                }
+            }
+            let inserted = conn.execute(
+                "INSERT INTO highlights_fts (rowid, hl_id, doc_id, text, note, tags_text)
+                 SELECT h.rowid, h.id, h.document_id, h.text, h.note, REPLACE(h.tags_csv, char(9), ' ')
+                 FROM highlights h
+                 LEFT JOIN highlights_fts f ON f.rowid = h.rowid
+                 WHERE f.rowid IS NULL",
+                [],
+            )?;
+            Ok(bad_rowids.len() + inserted)
+        })();
+        match res {
+            Ok(n) => {
+                conn.execute_batch("COMMIT;")?;
+                hl_healed = n;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
+    }
+
+    let doc_drifted: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM documents_fts f
+                LEFT JOIN documents_meta d ON d.rowid = f.rowid
+                WHERE d.rowid IS NULL OR d.id != f.doc_id
+                LIMIT 1
+            ) OR EXISTS(
+                SELECT 1 FROM documents_meta d
+                LEFT JOIN documents_fts f ON f.rowid = d.rowid
+                WHERE f.rowid IS NULL
+                LIMIT 1
+            )",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false);
+
+    let mut doc_healed = 0usize;
+    if doc_drifted {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res: Result<usize> = (|| {
+            let bad_rowids: Vec<i64> = {
+                let mut stmt = conn.prepare(
+                    "SELECT f.rowid FROM documents_fts f
+                     LEFT JOIN documents_meta d ON d.rowid = f.rowid
+                     WHERE d.rowid IS NULL OR d.id != f.doc_id",
+                )?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
+            {
+                let mut del = conn.prepare("DELETE FROM documents_fts WHERE rowid = ?1")?;
+                for rid in &bad_rowids {
+                    del.execute(params![rid])?;
+                }
+            }
+            let inserted = conn.execute(
+                "INSERT INTO documents_fts (rowid, doc_id, title, author, summary, notes, tags_text)
+                 SELECT d.rowid, d.id, d.title, COALESCE(d.author, ''), COALESCE(d.summary, ''), COALESCE(d.notes, ''), REPLACE(d.tags_csv, char(9), ' ')
+                 FROM documents_meta d
+                 LEFT JOIN documents_fts f ON f.rowid = d.rowid
+                 WHERE f.rowid IS NULL",
+                [],
+            )?;
+            Ok(bad_rowids.len() + inserted)
+        })();
+        match res {
+            Ok(n) => {
+                conn.execute_batch("COMMIT;")?;
+                doc_healed = n;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
+    }
+
+    Ok((hl_healed, doc_healed))
 }
 
 /// Normalizes any ISO-8601 / RFC3339 timestamp to fixed UTC `YYYY-MM-DDTHH:MM:SS.sssZ`
@@ -768,7 +917,18 @@ pub fn upsert_documents_batch(
         )?;
 
         let mut del_fts = tx.prepare_cached(
-            "DELETE FROM documents_fts WHERE rowid = (SELECT rowid FROM documents_meta WHERE id = ?1)",
+            "DELETE FROM documents_fts WHERE doc_id = ?1 OR rowid = (SELECT rowid FROM documents_meta WHERE id = ?1)",
+        )?;
+        let mut find_colliding_doc_fts = tx.prepare_cached(
+            "SELECT doc_id FROM documents_fts
+             WHERE rowid = (SELECT rowid FROM documents_meta WHERE id = ?1) AND doc_id != ?1
+             LIMIT 1",
+        )?;
+        let mut reinsert_doc_fts = tx.prepare_cached(
+            "INSERT OR IGNORE INTO documents_fts (rowid, doc_id, title, author, summary, notes, tags_text)
+             SELECT d.rowid, d.id, d.title, COALESCE(d.author, ''), COALESCE(d.summary, ''), COALESCE(d.notes, ''), REPLACE(d.tags_csv, char(9), ' ')
+             FROM documents_meta d
+             WHERE d.id = ?1",
         )?;
         let mut ins_fts = tx.prepare_cached(
             "INSERT INTO documents_fts (rowid, doc_id, title, author, summary, notes, tags_text)
@@ -880,6 +1040,9 @@ pub fn upsert_documents_batch(
                 now,
             ])?;
 
+            let displaced_doc_id: Option<String> = find_colliding_doc_fts
+                .query_row(params![doc.id], |r| r.get(0))
+                .optional()?;
             del_fts.execute(params![doc.id])?;
             ins_fts.execute(params![
                 doc.id,
@@ -889,6 +1052,10 @@ pub fn upsert_documents_batch(
                 doc.notes.as_deref().unwrap_or(""),
                 tags_space,
             ])?;
+            if let Some(other_id) = displaced_doc_id {
+                let _ = del_fts.execute(params![other_id]);
+                let _ = reinsert_doc_fts.execute(params![other_id]);
+            }
 
             del_doc_tags.execute(params![doc.id])?;
             for t in &doc.tags {
@@ -1012,7 +1179,18 @@ pub fn upsert_highlights_batch(
         )?;
         let mut del_hl = tx.prepare_cached("DELETE FROM highlights WHERE id = ?1")?;
         let mut del_fts_by_rowid = tx.prepare_cached(
-            "DELETE FROM highlights_fts WHERE rowid = (SELECT rowid FROM highlights WHERE id = ?1)",
+            "DELETE FROM highlights_fts WHERE hl_id = ?1 OR rowid = (SELECT rowid FROM highlights WHERE id = ?1)",
+        )?;
+        let mut find_colliding_hl_fts = tx.prepare_cached(
+            "SELECT hl_id FROM highlights_fts
+             WHERE rowid = (SELECT rowid FROM highlights WHERE id = ?1) AND hl_id != ?1
+             LIMIT 1",
+        )?;
+        let mut reinsert_hl_fts = tx.prepare_cached(
+            "INSERT OR IGNORE INTO highlights_fts (rowid, hl_id, doc_id, text, note, tags_text)
+             SELECT h.rowid, h.id, h.document_id, h.text, h.note, REPLACE(h.tags_csv, char(9), ' ')
+             FROM highlights h
+             WHERE h.id = ?1",
         )?;
         let mut ins_fts = tx.prepare_cached(
             "INSERT INTO highlights_fts (rowid, hl_id, doc_id, text, note, tags_text)
@@ -1109,7 +1287,6 @@ pub fn upsert_highlights_batch(
                 }
             };
 
-            del_fts_by_rowid.execute(params![target_id])?;
             upsert_stmt.execute(params![
                 target_id,
                 hl.document_id,
@@ -1129,6 +1306,10 @@ pub fn upsert_highlights_batch(
                 tags_csv,
             ])?;
 
+            let displaced_hl_id: Option<String> = find_colliding_hl_fts
+                .query_row(params![target_id], |r| r.get(0))
+                .optional()?;
+            del_fts_by_rowid.execute(params![target_id])?;
             ins_fts.execute(params![
                 target_id,
                 hl.document_id,
@@ -1136,6 +1317,10 @@ pub fn upsert_highlights_batch(
                 merged_note,
                 tags_space
             ])?;
+            if let Some(other_id) = displaced_hl_id {
+                let _ = del_fts_by_rowid.execute(params![other_id]);
+                let _ = reinsert_hl_fts.execute(params![other_id]);
+            }
 
             del_hl_tags.execute(params![target_id])?;
             for t in &merged_tags {
@@ -1376,6 +1561,65 @@ pub fn query_documents(conn: &Connection, q: &DocumentQuery) -> Result<Vec<Docum
     Ok(out)
 }
 
+/// Cross-device deterministic candidate lookup for Work/Research Topic recommendations:
+/// matches ONLY pure cloud metadata (`title`, `summary`, `tags_csv`) — NEVER locally downloaded
+/// body FTS or device-local `last_activity_at` — and orders strictly by canonical cloud
+/// `published_date / saved_at / created_at DESC, id DESC` so macOS and iOS yield identical sets.
+pub fn query_work_topic_candidates(
+    conn: &Connection,
+    keyword: Option<&str>,
+    location_filter: Option<&str>,
+    limit: usize,
+) -> Result<Vec<DocumentMeta>> {
+    let base_cols = "d.id, d.url, d.source_url, d.title, d.author, d.source, d.category, d.location,
+                     d.site_name, d.word_count, d.reading_time, d.created_at, d.updated_at,
+                     d.published_date, d.summary, d.notes, d.image_url, d.parent_id,
+                     d.reading_progress, d.last_activity_at, d.highlights_count,
+                     d.has_body, d.has_blog, d.has_subtitles, d.tags_csv, d.last_highlighted_at";
+
+    let mut where_clauses = vec!["d.parent_id IS NULL".to_string(), "d.title != ''".to_string()];
+    let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
+
+    let explicit_loc = location_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all" && *s != "home");
+    if let Some(loc) = explicit_loc {
+        bind_values.push(rusqlite::types::Value::Text(loc.to_string()));
+        where_clauses.push(format!("d.location = ?{}", bind_values.len()));
+    } else {
+        where_clauses.push("d.location NOT IN ('trash', 'archive')".to_string());
+    }
+
+    if let Some(kw) = keyword.map(str::trim).filter(|s| !s.is_empty()) {
+        let pat = format!("%{}%", kw.to_lowercase());
+        bind_values.push(rusqlite::types::Value::Text(pat));
+        let p = bind_values.len();
+        where_clauses.push(format!(
+            "(LOWER(d.title) LIKE ?{p} OR LOWER(COALESCE(d.summary, '')) LIKE ?{p} OR LOWER(COALESCE(d.tags_csv, '')) LIKE ?{p})"
+        ));
+    }
+
+    bind_values.push(rusqlite::types::Value::Integer(limit.clamp(1, 300) as i64));
+    let lim_idx = bind_values.len();
+
+    let sql = format!(
+        "SELECT {base_cols}
+         FROM documents_meta d
+         WHERE {}
+         ORDER BY COALESCE(NULLIF(d.published_date, ''), NULLIF(d.saved_at, ''), NULLIF(d.created_at, ''), '') DESC, d.id DESC
+         LIMIT ?{lim_idx}",
+        where_clauses.join(" AND ")
+    );
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(bind_values), row_to_doc_meta)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
 pub fn row_to_doc_meta(row: &rusqlite::Row) -> rusqlite::Result<DocumentMeta> {
     let tags_csv: String = row.get(24)?;
     let tags = if tags_csv.is_empty() {
@@ -1434,11 +1678,11 @@ pub fn get_document_full(conn: &Connection, doc_id: &str) -> Result<Option<Docum
     };
 
     let now = Utc::now().to_rfc3339();
-    let body_row: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = conn
+    let body_row: Option<(Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)> = conn
         .query_row(
-            "SELECT html_z, blog_z FROM document_bodies WHERE document_id = ?1",
+            "SELECT html_z, blog_z, cleaned_blocks_z FROM document_bodies WHERE document_id = ?1",
             params![doc_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
 
@@ -1457,9 +1701,15 @@ pub fn get_document_full(conn: &Connection, doc_id: &str) -> Result<Option<Docum
         Some(bytes) if !bytes.is_empty() => Some(decompress_text(bytes)?),
         _ => None,
     };
+    let cleaned_spec_opt: Option<CleanedBodySpec> = body_row
+        .as_ref()
+        .and_then(|b| b.2.as_deref())
+        .filter(|bytes| !bytes.is_empty())
+        .and_then(|bytes| decompress_text(bytes).ok())
+        .and_then(|json_str| serde_json::from_str::<CleanedBodySpec>(&json_str).ok());
 
     let base_url = meta.source_url.as_deref().or(meta.url.as_deref());
-    let (plain_text, blocks) = match html_content.as_deref() {
+    let (raw_plain, raw_blocks) = match html_content.as_deref() {
         Some(html) if !html.trim().is_empty() => parse_html_to_blocks(html, base_url),
         _ => {
             let fallback = meta.summary.as_deref().unwrap_or("");
@@ -1472,7 +1722,56 @@ pub fn get_document_full(conn: &Connection, doc_id: &str) -> Result<Option<Docum
         _ => (String::new(), Vec::new()),
     };
 
+    let has_noise_hint = detect_article_noise_hint(&raw_blocks, &meta.title);
     let mut highlights = get_highlights_for_document(conn, doc_id)?;
+
+    let mut is_cleaned = false;
+    let mut has_clean_cache = false;
+    let mut clean_inspected = false;
+    let mut cleaned_removed_count = 0usize;
+    let mut clean_summary_reason: Option<String> = None;
+    let mut clean_engine_used: Option<String> = None;
+
+    let (plain_text, blocks) = if let Some(spec) = cleaned_spec_opt {
+        let count_matches = spec.raw_block_count == 0 || spec.raw_block_count == raw_blocks.len();
+        if count_matches && !raw_blocks.is_empty() {
+            let is_heuristic = spec.engine_used.to_ascii_lowercase().contains("heuristic");
+            // Only mark `clean_inspected = true` once a real Codex/AI agent inspected the article!
+            // Old `heuristic_fallback` caches keep displaying temporarily while auto-upgrading on next open.
+            clean_inspected = !is_heuristic;
+            if !spec.engine_used.trim().is_empty() {
+                clean_engine_used = Some(spec.engine_used.clone());
+            }
+            if !spec.summary_reason.trim().is_empty() {
+                clean_summary_reason = Some(spec.summary_reason.clone());
+            }
+            let protected =
+                protected_highlight_block_indices(&raw_plain, &raw_blocks, &highlights);
+            let valid_remove: HashSet<usize> = spec
+                .remove_indices
+                .iter()
+                .copied()
+                .filter(|&idx| idx < raw_blocks.len() && !protected.contains(&idx))
+                .collect();
+            if !valid_remove.is_empty() && valid_remove.len() < raw_blocks.len() {
+                has_clean_cache = true;
+                cleaned_removed_count = valid_remove.len();
+                if spec.active {
+                    is_cleaned = true;
+                    rebuild_blocks_excluding_indices(&raw_blocks, &valid_remove)
+                } else {
+                    (raw_plain, raw_blocks)
+                }
+            } else {
+                (raw_plain, raw_blocks)
+            }
+        } else {
+            (raw_plain, raw_blocks)
+        }
+    } else {
+        (raw_plain, raw_blocks)
+    };
+
     align_highlights_to_plain_text(&plain_text, &mut highlights);
 
     Ok(Some(DocumentFull {
@@ -1483,6 +1782,13 @@ pub fn get_document_full(conn: &Connection, doc_id: &str) -> Result<Option<Docum
         blocks,
         blog_blocks,
         highlights,
+        is_cleaned,
+        has_clean_cache,
+        cleaned_removed_count,
+        has_noise_hint,
+        clean_inspected,
+        clean_summary_reason,
+        clean_engine_used,
     }))
 }
 
@@ -1513,28 +1819,57 @@ pub fn get_aligned_highlights_for_document(
         )
         .optional()?;
 
-    let body_bytes: Option<Vec<u8>> = conn
+    let body_pair: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = conn
         .query_row(
-            "SELECT html_z FROM document_bodies WHERE document_id = ?1",
+            "SELECT html_z, cleaned_blocks_z FROM document_bodies WHERE document_id = ?1",
             params![doc_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?
-        .flatten();
+        .optional()?;
 
     let (source_url, url, summary) = meta_opt.unwrap_or((None, None, None));
     let base_url = source_url.as_deref().or(url.as_deref());
 
-    let plain_text = match body_bytes {
+    let (raw_plain, raw_blocks) = match body_pair.as_ref().and_then(|p| p.0.as_deref()) {
         Some(bytes) if !bytes.is_empty() => {
-            let html = decompress_text(&bytes)?;
+            let html = decompress_text(bytes)?;
             if !html.trim().is_empty() {
-                parse_html_to_blocks(&html, base_url).0
+                parse_html_to_blocks(&html, base_url)
             } else {
-                parse_markdown_to_blocks(summary.as_deref().unwrap_or(""), base_url).0
+                parse_markdown_to_blocks(summary.as_deref().unwrap_or(""), base_url)
             }
         }
-        _ => parse_markdown_to_blocks(summary.as_deref().unwrap_or(""), base_url).0,
+        _ => parse_markdown_to_blocks(summary.as_deref().unwrap_or(""), base_url),
+    };
+
+    let cleaned_spec_opt: Option<CleanedBodySpec> = body_pair
+        .as_ref()
+        .and_then(|p| p.1.as_deref())
+        .filter(|bytes| !bytes.is_empty())
+        .and_then(|bytes| decompress_text(bytes).ok())
+        .and_then(|json_str| serde_json::from_str::<CleanedBodySpec>(&json_str).ok());
+
+    let plain_text = if let Some(spec) = cleaned_spec_opt {
+        let count_matches = spec.raw_block_count == 0 || spec.raw_block_count == raw_blocks.len();
+        if spec.active && count_matches && !raw_blocks.is_empty() {
+            let protected =
+                protected_highlight_block_indices(&raw_plain, &raw_blocks, &highlights);
+            let valid_remove: HashSet<usize> = spec
+                .remove_indices
+                .iter()
+                .copied()
+                .filter(|&idx| idx < raw_blocks.len() && !protected.contains(&idx))
+                .collect();
+            if !valid_remove.is_empty() && valid_remove.len() < raw_blocks.len() {
+                rebuild_blocks_excluding_indices(&raw_blocks, &valid_remove).0
+            } else {
+                raw_plain
+            }
+        } else {
+            raw_plain
+        }
+    } else {
+        raw_plain
     };
 
     if !plain_text.is_empty() {
@@ -1801,6 +2136,58 @@ pub fn save_cold_asset(
     Ok(())
 }
 
+pub fn load_cleaned_body_spec(conn: &Connection, doc_id: &str) -> Option<CleanedBodySpec> {
+    let raw: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT cleaned_blocks_z FROM document_bodies WHERE document_id = ?1",
+            params![doc_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten();
+    raw.filter(|b| !b.is_empty())
+        .and_then(|b| decompress_text(&b).ok())
+        .and_then(|s| serde_json::from_str::<CleanedBodySpec>(&s).ok())
+}
+
+pub fn save_cleaned_body_spec(
+    conn: &Connection,
+    doc_id: &str,
+    spec: &CleanedBodySpec,
+) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    let encoded = compress_text(&serde_json::to_string(spec)?)?;
+    conn.execute(
+        "INSERT INTO document_bodies (document_id, cleaned_blocks_z, html_bytes, last_accessed_at, pinned, updated_at)
+         VALUES (?1, ?2, 0, ?3, 0, ?3)
+         ON CONFLICT(document_id) DO UPDATE SET
+            cleaned_blocks_z = excluded.cleaned_blocks_z,
+            updated_at = excluded.updated_at",
+        params![doc_id, encoded, now],
+    )?;
+    // Invalidate cached Work Radar block annotations so block indices re-align on next view
+    let _ = conn.execute(
+        "DELETE FROM doc_work_insights WHERE document_id = ?1",
+        params![doc_id],
+    );
+    Ok(())
+}
+
+pub fn set_cleaned_body_active(
+    conn: &Connection,
+    doc_id: &str,
+    active: bool,
+) -> Result<Option<DocumentFull>> {
+    if let Some(mut spec) = load_cleaned_body_spec(conn, doc_id) {
+        spec.active = active;
+        spec.updated_at = Utc::now().to_rfc3339();
+        save_cleaned_body_spec(conn, doc_id, &spec)?;
+    }
+    get_document_full(conn, doc_id)
+}
+
 pub fn load_subtitles(conn: &Connection, doc_id: &str) -> Result<Vec<SubtitleSegment>> {
     let raw: Option<Vec<u8>> = conn
         .query_row(
@@ -2049,10 +2436,13 @@ pub fn update_document_metadata(
         ],
     )?;
 
-    tx.execute("DELETE FROM documents_fts WHERE doc_id = ?1", params![id])?;
     tx.execute(
-        "INSERT INTO documents_fts (doc_id, title, author, summary, notes, tags_text)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "DELETE FROM documents_fts WHERE doc_id = ?1 OR rowid = (SELECT rowid FROM documents_meta WHERE id = ?1)",
+        params![id],
+    )?;
+    tx.execute(
+        "INSERT INTO documents_fts (rowid, doc_id, title, author, summary, notes, tags_text)
+         VALUES ((SELECT rowid FROM documents_meta WHERE id = ?1), ?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             id,
             final_title,
@@ -2248,11 +2638,11 @@ pub fn empty_trash(conn: &mut Connection) -> Result<usize> {
     let now = Utc::now().to_rfc3339();
     for id in &trash_ids {
         tx.execute(
-            "DELETE FROM documents_fts WHERE rowid = (SELECT rowid FROM documents_meta WHERE id = ?1)",
+            "DELETE FROM documents_fts WHERE doc_id = ?1 OR rowid = (SELECT rowid FROM documents_meta WHERE id = ?1)",
             params![id],
         )?;
         tx.execute(
-            "DELETE FROM highlights_fts WHERE rowid IN (SELECT rowid FROM highlights WHERE document_id = ?1)",
+            "DELETE FROM highlights_fts WHERE doc_id = ?1 OR rowid IN (SELECT rowid FROM highlights WHERE document_id = ?1)",
             params![id],
         )?;
         tx.execute("DELETE FROM documents_meta WHERE id = ?1", params![id])?;
@@ -2551,6 +2941,14 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
             .cloned()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "gpt-image-1".to_string()),
+        agent_auto_visual: map
+            .get("agent_auto_visual")
+            .map(|s| s == "true" || s == "1")
+            .unwrap_or(false),
+        auto_clean_article_noise: map
+            .get("auto_clean_article_noise")
+            .map(|s| s != "false")
+            .unwrap_or(true),
     })
 }
 
@@ -3612,6 +4010,220 @@ mod rss_tree_tests {
         .unwrap();
         assert_eq!(karpathy_docs.len(), 1);
         assert_eq!(karpathy_docs[0].id, "yt_1");
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn test_fts5_rowid_drift_self_heals_without_constraint_failed() {
+        let db_path = std::env::temp_dir().join(format!(
+            "readerq_fts_drift_test_{}.db",
+            rand::random::<u64>()
+        ));
+        let mut conn = open_db(&db_path).unwrap();
+
+        upsert_documents_batch(
+            &mut conn,
+            &[
+                DocumentInput {
+                    id: "doc_1".into(),
+                    url: Some("https://example.com/1".into()),
+                    source_url: Some("https://example.com/1".into()),
+                    title: Some("智能路由深度访谈".into()),
+                    author: Some("Z Finance".into()),
+                    source: Some("Reader".into()),
+                    category: Some("article".into()),
+                    location: Some("new".into()),
+                    site_name: Some("woshipm.com".into()),
+                    word_count: Some(1000),
+                    reading_time: Some("4 mins".into()),
+                    created_at: Some("2026-12-07T08:00:00Z".into()),
+                    updated_at: Some("2026-12-07T08:00:00Z".into()),
+                    published_date: Some("2026-12-07T08:00:00Z".into()),
+                    saved_at: None,
+                    summary: None,
+                    notes: None,
+                    image_url: None,
+                    parent_id: None,
+                    reading_progress: Some(0.2),
+                    html_content: None,
+                    blog_markdown: None,
+                    tags: vec!["routing".into()],
+                },
+                DocumentInput {
+                    id: "doc_2".into(),
+                    url: Some("https://example.com/2".into()),
+                    source_url: Some("https://example.com/2".into()),
+                    title: Some("另一篇参考文章".into()),
+                    author: None,
+                    source: Some("Reader".into()),
+                    category: Some("article".into()),
+                    location: Some("new".into()),
+                    site_name: None,
+                    word_count: Some(500),
+                    reading_time: None,
+                    created_at: Some("2026-12-07T09:00:00Z".into()),
+                    updated_at: Some("2026-12-07T09:00:00Z".into()),
+                    published_date: None,
+                    saved_at: None,
+                    summary: None,
+                    notes: None,
+                    image_url: None,
+                    parent_id: None,
+                    reading_progress: Some(0.0),
+                    html_content: None,
+                    blog_markdown: None,
+                    tags: vec![],
+                },
+            ],
+        )
+        .unwrap();
+
+        upsert_highlights_batch(
+            &mut conn,
+            &[
+                HighlightInput {
+                    id: "hl_1".into(),
+                    document_id: "doc_1".into(),
+                    text: "同一个模型由不同服务商部署，效果也会明显不同。".into(),
+                    note: "".into(),
+                    color: "yellow".into(),
+                    location_start: Some(0),
+                    location_end: Some(23),
+                    created_at: "2026-12-07T10:00:00Z".into(),
+                    readwise_highlight_id: None,
+                    tags: vec!["readerq".into()],
+                },
+                HighlightInput {
+                    id: "hl_2".into(),
+                    document_id: "doc_1".into(),
+                    text: "一个Token并不等于另一个Token。".into(),
+                    note: "".into(),
+                    color: "yellow".into(),
+                    location_start: Some(25),
+                    location_end: Some(45),
+                    created_at: "2026-12-07T10:01:00Z".into(),
+                    readwise_highlight_id: None,
+                    tags: vec!["readerq".into()],
+                },
+            ],
+        )
+        .unwrap();
+
+        // 1. Reproduce the exact legacy poison bug: update_highlight omitted `rowid`, shifting hl_1 to rowid=3!
+        conn.execute("DELETE FROM highlights_fts WHERE hl_id = 'hl_1'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO highlights_fts (hl_id, doc_id, text, note, tags_text)
+             VALUES ('hl_1', 'doc_1', '同一个模型由不同服务商部署，效果也会明显不同。', '手动批注', 'readerq')",
+            [],
+        )
+        .unwrap();
+
+        // Even BEFORE startup self-heal, inserting hl_3 (which takes rowid=3 in `highlights`) must NOT fail!
+        upsert_highlights_batch(
+            &mut conn,
+            &[HighlightInput {
+                id: "hl_3".into(),
+                document_id: "doc_1".into(),
+                text: "跨过绿色洞察胶囊的新多段高亮内容。".into(),
+                note: "".into(),
+                color: "yellow".into(),
+                location_start: Some(50),
+                location_end: Some(80),
+                created_at: "2026-12-07T10:02:00Z".into(),
+                readwise_highlight_id: None,
+                tags: vec!["readerq".into()],
+            }],
+        )
+        .expect("upsert_highlights_batch must never throw constraint failed on drifted highlights_fts");
+
+        // Verify all 3 highlights exist and match 1:1 in highlights_fts
+        let mismatch: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM highlights_fts f LEFT JOIN highlights h ON h.rowid = f.rowid WHERE h.rowid IS NULL OR h.id != f.hl_id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let fts_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM highlights_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mismatch, 0);
+        assert_eq!(fts_cnt, 3);
+
+        // 2. Poison both highlights_fts AND documents_fts and verify startup self-heal repairs both cleanly!
+        conn.execute("DELETE FROM highlights_fts WHERE hl_id = 'hl_2'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO highlights_fts (hl_id, doc_id, text, note, tags_text)
+             VALUES ('hl_2', 'doc_1', '一个Token并不等于另一个Token。', '', 'readerq')",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM documents_fts WHERE doc_id = 'doc_1'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO documents_fts (doc_id, title, author, summary, notes, tags_text)
+             VALUES ('doc_1', '智能路由深度访谈', 'Z Finance', '', '', 'routing')",
+            [],
+        )
+        .unwrap();
+
+        let (hl_healed, doc_healed) = heal_fts5_rowid_drift_in_db(&conn).unwrap();
+        assert!(hl_healed >= 2);
+        assert!(doc_healed >= 2);
+
+        // 3. Updating doc_1 metadata via update_document_metadata must keep documents_fts.rowid == documents_meta.rowid
+        update_document_metadata(
+            &mut conn,
+            "doc_1",
+            Some("智能路由深度访谈（精读版）"),
+            None,
+            None,
+            Some("核心洞察笔记"),
+            Some(&["routing".into(), "ai".into()]),
+        )
+        .unwrap();
+        // Subsequent insert of doc_3 (rowid=3) must succeed cleanly!
+        upsert_documents_batch(
+            &mut conn,
+            &[DocumentInput {
+                id: "doc_3".into(),
+                url: Some("https://example.com/3".into()),
+                source_url: None,
+                title: Some("第三篇文章".into()),
+                author: None,
+                source: None,
+                category: Some("article".into()),
+                location: Some("new".into()),
+                site_name: None,
+                word_count: Some(300),
+                reading_time: None,
+                created_at: Some("2026-12-07T11:00:00Z".into()),
+                updated_at: Some("2026-12-07T11:00:00Z".into()),
+                published_date: None,
+                saved_at: None,
+                summary: None,
+                notes: None,
+                image_url: None,
+                parent_id: None,
+                reading_progress: Some(0.0),
+                html_content: None,
+                blog_markdown: None,
+                tags: vec![],
+            }],
+        )
+        .expect("upsert_documents_batch must never throw constraint failed after update_document_metadata");
+
+        let doc_mismatch: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM documents_fts f LEFT JOIN documents_meta d ON d.rowid = f.rowid WHERE d.rowid IS NULL OR d.id != f.doc_id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(doc_mismatch, 0);
+
         let _ = std::fs::remove_file(&db_path);
     }
 }

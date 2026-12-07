@@ -28,6 +28,10 @@ class GallerySplitStage extends StatefulWidget {
   final VoidCallback? onDoubleTapReset;
   final Key? handleKey;
   final bool showFloatingCapsule;
+  final bool hideCapsuleUntilHover;
+  final bool showVerticalHairline;
+  final bool paintFirstAboveSecond;
+  final Widget Function(double resolvedExtent)? backdropBuilder;
 
   const GallerySplitStage({
     super.key,
@@ -48,6 +52,10 @@ class GallerySplitStage extends StatefulWidget {
     this.onDoubleTapReset,
     this.handleKey,
     this.showFloatingCapsule = true,
+    this.hideCapsuleUntilHover = false,
+    this.showVerticalHairline = false,
+    this.paintFirstAboveSecond = false,
+    this.backdropBuilder,
   });
 
   @override
@@ -181,28 +189,95 @@ class _GallerySplitStageState extends State<GallerySplitStage> {
             return Stack(
               fit: StackFit.expand,
               children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: widget.fixedOnRight
-                      ? [
-                          Expanded(child: widget.firstChild),
-                          if (widget.gutterWidth > 0)
-                            SizedBox(width: widget.gutterWidth),
-                          SizedBox(
-                            width: resolvedExtent,
-                            child: widget.secondChild,
-                          ),
-                        ]
-                      : [
-                          SizedBox(
-                            width: resolvedExtent,
-                            child: widget.firstChild,
-                          ),
-                          if (widget.gutterWidth > 0)
-                            SizedBox(width: widget.gutterWidth),
-                          Expanded(child: widget.secondChild),
-                        ],
-                ),
+                if (widget.backdropBuilder != null)
+                  Positioned.fill(
+                    child: widget.backdropBuilder!(resolvedExtent),
+                  ),
+                if (widget.paintFirstAboveSecond && !widget.fixedOnRight) ...[
+                  Positioned(
+                    left: resolvedExtent + widget.gutterWidth,
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                    child: widget.secondChild,
+                  ),
+                  Positioned(
+                    left: 0,
+                    width: resolvedExtent,
+                    top: 0,
+                    bottom: 0,
+                    child: widget.firstChild,
+                  ),
+                ] else
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: widget.fixedOnRight
+                        ? [
+                            Expanded(child: widget.firstChild),
+                            if (widget.gutterWidth > 0)
+                              SizedBox(width: widget.gutterWidth),
+                            SizedBox(
+                              width: resolvedExtent,
+                              child: widget.secondChild,
+                            ),
+                          ]
+                        : [
+                            SizedBox(
+                              width: resolvedExtent,
+                              child: widget.showVerticalHairline
+                                  ? Stack(
+                                      fit: StackFit.expand,
+                                      children: [
+                                        widget.firstChild,
+                                        // Subtle Apple Mail / Things 3 edge depth shadow along the seam
+                                        Positioned(
+                                          top: 0,
+                                          bottom: 0,
+                                          right: 0,
+                                          width: 7,
+                                          child: IgnorePointer(
+                                            child: DecoratedBox(
+                                              decoration: BoxDecoration(
+                                                gradient: LinearGradient(
+                                                  begin: Alignment.centerLeft,
+                                                  end: Alignment.centerRight,
+                                                  colors: [
+                                                    Colors.transparent,
+                                                    Colors.black.withValues(
+                                                      alpha: widget
+                                                              .palette.isDark
+                                                          ? 0.20
+                                                          : 0.048,
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    )
+                                  : widget.firstChild,
+                            ),
+                            if (widget.gutterWidth > 0)
+                              SizedBox(
+                                width: widget.gutterWidth,
+                                child: widget.showVerticalHairline
+                                    ? ColoredBox(
+                                        color: Color.alphaBlend(
+                                          widget.palette.textPrimary.withValues(
+                                            alpha: widget.palette.isDark
+                                                ? 0.16
+                                                : 0.12,
+                                          ),
+                                          widget.palette.border,
+                                        ),
+                                      )
+                                    : null,
+                              ),
+                            Expanded(child: widget.secondChild),
+                          ],
+                  ),
                 if (widget.onDragDelta != null)
                   Positioned(
                     left: hitLeft,
@@ -232,11 +307,20 @@ class _GallerySplitStageState extends State<GallerySplitStage> {
                               height: 88,
                               child: Center(
                                 child: widget.showFloatingCapsule
-                                    ? _FloatingSplitCapsulePill(
-                                        palette: widget.palette,
-                                        glassActive: glassActive,
-                                        active: _isDragging || _isHovered,
-                                        isHalfFolded: widget.isHalfFolded,
+                                    ? AnimatedOpacity(
+                                        opacity: (!widget.hideCapsuleUntilHover ||
+                                                _isDragging ||
+                                                _isHovered)
+                                            ? 1.0
+                                            : 0.0,
+                                        duration:
+                                            const Duration(milliseconds: 160),
+                                        child: _FloatingSplitCapsulePill(
+                                          palette: widget.palette,
+                                          glassActive: glassActive,
+                                          active: _isDragging || _isHovered,
+                                          isHalfFolded: widget.isHalfFolded,
+                                        ),
                                       )
                                     : const SizedBox.shrink(),
                               ),

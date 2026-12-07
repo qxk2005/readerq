@@ -619,6 +619,8 @@ pub struct AgentExecutionOutput {
     pub text: String,
     pub tool_steps: Vec<AgentToolStep>,
     pub engine_used: String,
+    pub generated_image_paths: Vec<PathBuf>,
+    pub generated_assets: Vec<crate::models::GeneratedAsset>,
 }
 
 /// Runs a prompt through the local Codex CLI in strict sandboxed non-interactive JSONL streaming mode.
@@ -808,32 +810,49 @@ where
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-fn find_newest_png_in_dir(
+fn find_all_pngs_in_dir(
     dir: &Path,
     min_mtime: Option<std::time::SystemTime>,
-) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("png")) != Some(true) {
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("png"))
+            != Some(true)
+        {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(&p) else { continue };
+        let Ok(meta) = std::fs::metadata(&p) else {
+            continue;
+        };
         if meta.len() < 4096 {
             continue;
         }
-        let Ok(mtime) = meta.modified() else { continue };
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
         if let Some(min_t) = min_mtime {
             if mtime + std::time::Duration::from_secs(2) < min_t {
                 continue;
             }
         }
-        if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
-            best = Some((mtime, p));
-        }
+        items.push((mtime, p));
     }
-    best.map(|(_, p)| p)
+    items.sort_by_key(|(t, _)| *t);
+    items.into_iter().take(4).map(|(_, p)| p).collect()
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn find_newest_png_in_dir(
+    dir: &Path,
+    min_mtime: Option<std::time::SystemTime>,
+) -> Option<PathBuf> {
+    find_all_pngs_in_dir(dir, min_mtime).into_iter().last()
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -842,7 +861,7 @@ async fn run_codex_exec_once<F>(
     settings: &AppSettings,
     prompt: &str,
     allow_sandbox_write: bool,
-    enable_image_gen: bool,
+    standalone_image_only: bool,
     model_override: Option<&str>,
     output_schema_json: Option<&Value>,
     cancel: Arc<AtomicBool>,
@@ -852,6 +871,9 @@ where
     F: FnMut(Value),
 {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let started_sys = std::time::SystemTime::now();
+    let allow_image_gen = standalone_image_only || output_schema_json.is_none();
 
     let bin = resolve_codex_binary(settings)
         .ok_or_else(|| anyhow!("未找到本机 Codex CLI 可执行文件"))?;
@@ -874,7 +896,7 @@ where
         .arg("-C")
         .arg(&sandbox_dir)
         .arg("-s")
-        .arg(if allow_sandbox_write || enable_image_gen {
+        .arg(if allow_sandbox_write || standalone_image_only {
             "workspace-write"
         } else {
             "read-only"
@@ -882,16 +904,19 @@ where
         .arg("-o")
         .arg(&out_msg_file);
 
-    if !enable_image_gen {
+    if !standalone_image_only {
         cmd.arg("--ephemeral");
-    } else {
+    }
+    if allow_image_gen {
         cmd.arg("--enable").arg("image_generation");
         if let Some(ch) = codex_home_dir() {
             cmd.arg("--add-dir").arg(ch.join("generated_images"));
         }
     }
 
-    if !enable_image_gen && is_readwise_mcp_in_codex_config() {
+    // Structured JSON-schema classification tasks (e.g. article noise cleaner, work radar)
+    // explicitly forbid tool usage — skip spinning up Readwise MCP to save 5-15s startup latency!
+    if !standalone_image_only && output_schema_json.is_none() && is_readwise_mcp_in_codex_config() {
         cmd.arg("-c")
             .arg("mcp_servers.readwise.url=\"https://mcp2.readwise.io/mcp\"");
     }
@@ -930,13 +955,15 @@ where
     let mut fatal_turn_error: Option<String> = None;
     let mut thread_id: Option<String> = None;
     let mut revised_image_prompt: Option<String> = None;
+    let mut saw_image_gen = false;
+    let mut explicit_saved_pngs: Vec<PathBuf> = Vec::new();
     let started_at = Instant::now();
 
     let model_tag = model_override.unwrap_or("auto");
     let init_step = AgentToolStep {
         step_id: "codex_boot".to_string(),
         tool_name: "codex_cli".to_string(),
-        label: if enable_image_gen {
+        label: if standalone_image_only {
             format!("🤖 已唤醒本机 Codex 智能体 ({model_tag} · 原生 image-2 生图引擎)")
         } else {
             format!(
@@ -982,6 +1009,34 @@ where
 
         if let Ok(evt) = serde_json::from_str::<Value>(trimmed) {
             let evt_type = evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let evt_type_low = evt_type.to_lowercase();
+            if evt_type_low.contains("image_generation") {
+                saw_image_gen = true;
+                let is_done = evt_type_low.contains("end") || evt_type_low.contains("complete");
+                let step = AgentToolStep {
+                    step_id: "codex_image_2".to_string(),
+                    tool_name: "image_gen".to_string(),
+                    label: if is_done {
+                        "🎨 Codex image-2 已完成全彩中文信息图生成".to_string()
+                    } else {
+                        "🎨 Codex image-2 正在绘制全彩中文信息图（约 25~50 秒）…".to_string()
+                    },
+                    status: if is_done { "done" } else { "running" }.to_string(),
+                    detail: revised_image_prompt
+                        .as_deref()
+                        .unwrap_or("")
+                        .chars()
+                        .take(120)
+                        .collect(),
+                    duration_ms: if is_done {
+                        Some(started_at.elapsed().as_millis() as i64)
+                    } else {
+                        None
+                    },
+                };
+                upsert_step_in_vec(&mut tool_steps, step.clone());
+                on_event(json!({ "event": "tool_step", "step": step }));
+            }
             match evt_type {
                 "thread.started" => {
                     if let Some(tid) = evt.get("thread_id").and_then(|v| v.as_str()) {
@@ -997,15 +1052,33 @@ where
                             .to_string();
                         let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                         let item_kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                        let item_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let item_type_low = item_type.to_lowercase();
+                        let item_kind_low = item_kind.to_lowercase();
+                        let item_name_low = item_name.to_lowercase();
                         let is_done = evt_type == "item.completed";
 
-                        if item_kind.contains("image_gen")
-                            || item_type.eq_ignore_ascii_case("image_generation")
-                            || item_type.eq_ignore_ascii_case("extension") && item_kind.contains("image")
+                        if item_type_low.contains("image_gen")
+                            || item_kind_low.contains("image_gen")
+                            || item_name_low.contains("image_gen")
+                            || (item_type_low == "extension" && item_kind_low.contains("image"))
                         {
-                            if let Some(rp) = item.get("revisedPrompt").and_then(|v| v.as_str()) {
+                            saw_image_gen = true;
+                            if let Some(rp) = item
+                                .get("revised_prompt")
+                                .or_else(|| item.get("revisedPrompt"))
+                                .and_then(|v| v.as_str())
+                            {
                                 if !rp.trim().is_empty() {
                                     revised_image_prompt = Some(rp.trim().to_string());
+                                }
+                            }
+                            for key in ["saved_path", "savedPath", "output_path", "path"] {
+                                if let Some(sp) = item.get(key).and_then(|v| v.as_str()) {
+                                    let pb = PathBuf::from(sp.trim());
+                                    if pb.exists() && !explicit_saved_pngs.contains(&pb) {
+                                        explicit_saved_pngs.push(pb);
+                                    }
                                 }
                             }
                             let step = AgentToolStep {
@@ -1070,15 +1143,26 @@ where
                                         .and_then(|v| v.as_str())
                                         .or_else(|| item.get("input").and_then(|v| v.as_str()))
                                         .unwrap_or("");
+                                    let is_img_skill = cmd_str.contains("imagegen/SKILL.md");
                                     let is_img_script = cmd_str.contains("image_gen");
+                                    if is_img_skill || is_img_script {
+                                        saw_image_gen = true;
+                                    }
                                     let step = AgentToolStep {
                                         step_id: if is_img_script {
                                             "codex_image_2".to_string()
                                         } else {
                                             item_id.clone()
                                         },
-                                        tool_name: if is_img_script { "image_gen" } else { "sandbox_cmd" }.to_string(),
-                                        label: if is_img_script {
+                                        tool_name: if is_img_script || is_img_skill {
+                                            "image_gen"
+                                        } else {
+                                            "sandbox_cmd"
+                                        }
+                                        .to_string(),
+                                        label: if is_img_skill {
+                                            "🎨 Codex 已加载内置 image-2 视觉构图规范".to_string()
+                                        } else if is_img_script {
                                             if is_done {
                                                 "🎨 Codex image-2 已完成生图指令调用".to_string()
                                             } else {
@@ -1092,7 +1176,7 @@ where
                                         } else {
                                             "running".to_string()
                                         },
-                                        detail: if is_img_script {
+                                        detail: if is_img_script || is_img_skill {
                                             "OpenAI built-in image_gen".to_string()
                                         } else {
                                             cmd_str.chars().take(120).collect()
@@ -1131,7 +1215,7 @@ where
                                     let step = AgentToolStep {
                                         step_id: item_id.clone(),
                                         tool_name: "reasoning".to_string(),
-                                        label: if enable_image_gen {
+                                        label: if standalone_image_only {
                                             "🧠 正在提炼文章结构并设计信息图版式".to_string()
                                         } else {
                                             "智能体推理规划".to_string()
@@ -1151,7 +1235,7 @@ where
                                     if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
                                         if !txt.is_empty() {
                                             accumulated_text = txt.to_string();
-                                            if !enable_image_gen {
+                                            if !standalone_image_only {
                                                 on_event(json!({
                                                     "event": "chunk",
                                                     "text": accumulated_text,
@@ -1196,7 +1280,7 @@ where
         if let Ok(last_txt) = std::fs::read_to_string(&out_msg_file) {
             if !last_txt.trim().is_empty() {
                 accumulated_text = last_txt;
-                if !enable_image_gen {
+                if !standalone_image_only {
                     on_event(json!({ "event": "chunk", "text": accumulated_text }));
                 }
             }
@@ -1207,10 +1291,68 @@ where
         let _ = std::fs::remove_file(sf);
     }
 
+    // Collect any PNGs generated by Codex `image_gen` during this exact turn!
+    let mut generated_image_paths: Vec<PathBuf> = explicit_saved_pngs;
+    if allow_image_gen {
+        if let Some(ch) = codex_home_dir() {
+            let gen_root = ch.join("generated_images");
+            if let Some(ref tid) = thread_id {
+                let thread_dir = gen_root.join(tid);
+                for p in find_all_pngs_in_dir(&thread_dir, None) {
+                    if !generated_image_paths.contains(&p) {
+                        generated_image_paths.push(p);
+                    }
+                }
+            }
+            if generated_image_paths.is_empty() && saw_image_gen {
+                if let Ok(subdirs) = std::fs::read_dir(&gen_root) {
+                    let mut newest_any: Option<(std::time::SystemTime, PathBuf)> = None;
+                    for entry in subdirs.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() {
+                            if let Some(cand) = find_newest_png_in_dir(&p, Some(started_sys)) {
+                                if let Ok(mt) = std::fs::metadata(&cand).and_then(|m| m.modified())
+                                {
+                                    if newest_any.as_ref().map(|(t, _)| mt > *t).unwrap_or(true) {
+                                        newest_any = Some((mt, cand));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((_, best_png)) = newest_any {
+                        generated_image_paths.push(best_png);
+                    }
+                }
+            }
+        }
+    }
+
+    if !generated_image_paths.is_empty() {
+        let img_done_step = AgentToolStep {
+            step_id: "codex_image_2".to_string(),
+            tool_name: "image_gen".to_string(),
+            label: format!(
+                "🎨 Codex image-2 已生成 {} 张全彩高清中文图解",
+                generated_image_paths.len()
+            ),
+            status: "done".to_string(),
+            detail: revised_image_prompt
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .take(120)
+                .collect(),
+            duration_ms: Some(started_at.elapsed().as_millis() as i64),
+        };
+        upsert_step_in_vec(&mut tool_steps, img_done_step.clone());
+        on_event(json!({ "event": "tool_step", "step": img_done_step }));
+    }
+
     if let Some(err) = fatal_turn_error {
         return Err(anyhow!("Codex 执行异常: {err}"));
     }
-    if !enable_image_gen && accumulated_text.trim().is_empty() {
+    if !standalone_image_only && accumulated_text.trim().is_empty() && generated_image_paths.is_empty() {
         return Err(anyhow!("Codex 智能体执行未产出有效结果 (exit {:?})", status.code()));
     }
 
@@ -1219,6 +1361,8 @@ where
             text: accumulated_text,
             tool_steps,
             engine_used: "codex_cli".to_string(),
+            generated_image_paths,
+            generated_assets: Vec::new(),
         },
         thread_id,
         revised_image_prompt,
@@ -1411,6 +1555,8 @@ where
                         text: direct_txt.to_string(),
                         tool_steps,
                         engine_used: "rust_builtin".to_string(),
+                        generated_image_paths: Vec::new(),
+                        generated_assets: Vec::new(),
                     });
                 }
             }
@@ -1503,6 +1649,8 @@ where
         text: final_text,
         tool_steps,
         engine_used: "rust_builtin".to_string(),
+        generated_image_paths: Vec::new(),
+        generated_assets: Vec::new(),
     })
 }
 
@@ -2314,12 +2462,39 @@ async fn execute_claimed_oss_relay_job(
     let cancel = Arc::new(AtomicBool::new(false));
     let exec_res = run_codex_exec_stream(db_path, settings, &prompt, allow_write, None, cancel, |_| {}).await;
     let final_payload = match exec_res {
-        Ok(out) => json!({
-            "status": "done",
-            "ok": true,
-            "text": out.text,
-            "tool_steps": out.tool_steps,
-        }),
+        Ok(mut out) => {
+            let mut remote_assets = Vec::new();
+            if !out.generated_image_paths.is_empty() {
+                let assets = crate::agent_image::materialize_exec_images_to_assets(
+                    db_path,
+                    settings,
+                    None,
+                    "Codex 智能体对话配图",
+                    &prompt,
+                    &out.generated_image_paths,
+                    &mut |evt| {
+                        if let Some(step) = evt
+                            .get("step")
+                            .and_then(|v| serde_json::from_value::<AgentToolStep>(v.clone()).ok())
+                        {
+                            upsert_step_in_vec(&mut out.tool_steps, step);
+                        }
+                    },
+                )
+                .await;
+                for mut a in assets {
+                    a.local_path = None;
+                    remote_assets.push(a);
+                }
+            }
+            json!({
+                "status": "done",
+                "ok": true,
+                "text": out.text,
+                "tool_steps": out.tool_steps,
+                "generated_assets": remote_assets,
+            })
+        }
         Err(e) => json!({
             "status": "error",
             "ok": false,
@@ -2443,13 +2618,58 @@ async fn handle_gateway_http_conn(
             run_codex_exec_stream(db_path, &settings, prompt, allow_write, None, cancel, |_| {})
                 .await;
         let out_body = match exec_res {
-            Ok(out) => json!({
-                "ok": true,
-                "text": out.text,
-                "tool_steps": out.tool_steps,
-                "engine_used": "desktop_gateway",
-            })
-            .to_string(),
+            Ok(mut out) => {
+                use base64::Engine;
+                let mut remote_assets = Vec::new();
+                let mut png_b64_by_id = serde_json::Map::new();
+                if !out.generated_image_paths.is_empty() {
+                    let assets = crate::agent_image::materialize_exec_images_to_assets(
+                        db_path,
+                        &settings,
+                        None,
+                        "Codex 智能体对话配图",
+                        prompt,
+                        &out.generated_image_paths,
+                        &mut |evt| {
+                            if let Some(step) = evt
+                                .get("step")
+                                .and_then(|v| serde_json::from_value::<AgentToolStep>(v.clone()).ok())
+                            {
+                                upsert_step_in_vec(&mut out.tool_steps, step);
+                            }
+                        },
+                    )
+                    .await;
+                    for mut a in assets {
+                        if a.oss_url.is_none() {
+                            if let Some(ref lp) = a.local_path {
+                                if let Ok(bytes) = std::fs::read(lp) {
+                                    if bytes.len() <= 4_200_000 {
+                                        png_b64_by_id.insert(
+                                            a.id.clone(),
+                                            Value::String(
+                                                base64::engine::general_purpose::STANDARD
+                                                    .encode(bytes),
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        a.local_path = None;
+                        remote_assets.push(a);
+                    }
+                }
+                json!({
+                    "ok": true,
+                    "text": out.text,
+                    "tool_steps": out.tool_steps,
+                    "generated_assets": remote_assets,
+                    "png_base64_by_id": png_b64_by_id,
+                    "engine_used": "desktop_gateway",
+                })
+                .to_string()
+            }
             Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
         };
         let resp = format!(
@@ -2500,15 +2720,17 @@ async fn handle_gateway_http_conn(
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 async fn call_lan_gateway_url(
+    db_path: &Path,
     gw_url: &str,
     token: Option<&str>,
     prompt: &str,
     allow_sandbox_write: bool,
 ) -> Result<AgentExecutionOutput> {
+    use base64::Engine;
     // Fast 1.4s TCP connect timeout so 5G cellular never hangs waiting for a home LAN IP!
     let client = Client::builder()
         .connect_timeout(Duration::from_millis(1400))
-        .read_timeout(Duration::from_secs(120))
+        .read_timeout(Duration::from_secs(180))
         .timeout(Duration::from_secs(300))
         .build()?;
     let endpoint = format!("{}/v1/agent/run", gw_url.trim_end_matches('/'));
@@ -2540,15 +2762,45 @@ async fn call_lan_gateway_url(
         .get("tool_steps")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
+    let mut generated_assets: Vec<crate::models::GeneratedAsset> = val
+        .get("generated_assets")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    if let Some(b64_map) = val.get("png_base64_by_id").and_then(|v| v.as_object()) {
+        if let Ok(sandbox_dir) = agent_sandbox_dir(db_path) {
+            let assets_dir = sandbox_dir.join("assets");
+            let _ = std::fs::create_dir_all(&assets_dir);
+            for a in &mut generated_assets {
+                if let Some(b64_str) = b64_map.get(&a.id).and_then(|v| v.as_str()) {
+                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64_str) {
+                        let dst = assets_dir.join(format!("{}.png", a.id));
+                        if std::fs::write(&dst, bytes).is_ok() {
+                            a.local_path = Some(dst.display().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !generated_assets.is_empty() {
+        if let Ok(conn) = open_db(db_path) {
+            for a in &generated_assets {
+                let _ = crate::agent_store::merge_remote_asset(&conn, a);
+            }
+        }
+    }
     Ok(AgentExecutionOutput {
         text,
         tool_steps: steps,
         engine_used: "desktop_gateway".to_string(),
+        generated_image_paths: Vec::new(),
+        generated_assets,
     })
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 async fn call_oss_encrypted_relay<F>(
+    db_path: &Path,
     settings: &AppSettings,
     prompt: &str,
     allow_sandbox_write: bool,
@@ -2661,6 +2913,17 @@ where
                         .get("tool_steps")
                         .and_then(|v| serde_json::from_value(v.clone()).ok())
                         .unwrap_or_default();
+                    let generated_assets: Vec<crate::models::GeneratedAsset> = resp_json
+                        .get("generated_assets")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    if !generated_assets.is_empty() {
+                        if let Ok(conn) = open_db(db_path) {
+                            for a in &generated_assets {
+                                let _ = crate::agent_store::merge_remote_asset(&conn, a);
+                            }
+                        }
+                    }
                     on_event(json!({
                         "event": "tool_step",
                         "step": AgentToolStep {
@@ -2680,6 +2943,8 @@ where
                         text,
                         tool_steps: steps,
                         engine_used: "oss_relay_codex".to_string(),
+                        generated_image_paths: Vec::new(),
+                        generated_assets,
                     });
                 } else if status == "error" {
                     let _ = oss_delete_object(&client, &cfg, &resp_key).await;
@@ -2814,6 +3079,7 @@ where
         let mut last_bridge_err: Option<anyhow::Error> = None;
         for cand in &lan_candidates {
             match call_lan_gateway_url(
+                db_path,
                 cand,
                 eff_token.as_deref(),
                 codex_composite_prompt,
@@ -2853,6 +3119,7 @@ where
         // 2b. If LAN/Tailscale not reachable (e.g. outdoor 5G without Tailscale!) AND OSS relay enabled & fresh (<55s)
         if mac_oss_online && settings.oss_relay_enabled {
             match call_oss_encrypted_relay(
+                db_path,
                 settings,
                 codex_composite_prompt,
                 allow_sandbox_write,
@@ -3174,4 +3441,395 @@ where
     }
 
     Err(anyhow!("未连接到在线的远程 Mac Codex image-2 网关"))
+}
+
+fn extract_first_json_object(raw: &str) -> Option<Value> {
+    let trimmed = crate::html_ast::strip_llm_think_blocks(raw);
+    if let Ok(v) = serde_json::from_str::<Value>(&trimmed) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str::<Value>(&trimmed[start..=end])
+        .ok()
+        .filter(|v| v.is_object())
+}
+
+/// Surgical Codex Agent article noise cleaner:
+/// Removes scraped website nav menus, logo banners, view/bookmark counters, embedded course/sponsor ads,
+/// and footer QR/friend-link/ICP clutter strictly by block index (100% verbatim original prose & highlights preserved).
+pub async fn clean_document_noise_with_agent<F>(
+    db_path: &Path,
+    payload: &Value,
+    cancel: Arc<AtomicBool>,
+    mut on_event: F,
+) -> Result<crate::models::DocumentFull>
+where
+    F: FnMut(Value),
+{
+    use crate::db::{
+        get_highlights_for_document, load_cleaned_body_spec, save_cleaned_body_spec,
+        set_cleaned_body_active,
+    };
+    use crate::html_ast::{
+        format_blocks_outline_for_cleaner, heuristic_clean_noise_indices, parse_html_to_blocks,
+        parse_markdown_to_blocks, protected_highlight_block_indices,
+        rebuild_blocks_excluding_indices,
+    };
+    use crate::models::CleanedBodySpec;
+    use std::collections::HashSet;
+
+    let doc_id = payload
+        .get("document_id")
+        .or_else(|| payload.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("缺少 document_id"))?;
+    let force = payload
+        .get("force")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let (settings, full_doc, existing_spec, raw_plain, raw_blocks, highlights) = {
+        let conn = open_db(db_path)?;
+        let settings = get_settings(&conn)?;
+        let full = get_document_full(&conn, doc_id)?
+            .ok_or_else(|| anyhow!("未找到文档: {doc_id}"))?;
+        let base_url = full.meta.source_url.as_deref().or(full.meta.url.as_deref());
+        let (raw_plain, raw_blocks) = match full.html_content.as_deref() {
+            Some(html) if !html.trim().is_empty() => parse_html_to_blocks(html, base_url),
+            _ => parse_markdown_to_blocks(full.meta.summary.as_deref().unwrap_or(""), base_url),
+        };
+        let existing_spec = load_cleaned_body_spec(&conn, doc_id);
+        let highlights = get_highlights_for_document(&conn, doc_id)?;
+        (
+            settings,
+            full,
+            existing_spec,
+            raw_plain,
+            raw_blocks,
+            highlights,
+        )
+    };
+
+    if raw_blocks.len() < 3 {
+        return Ok(full_doc);
+    }
+
+    // Fast path: if already purified by a real Codex/AI agent (NOT heuristic_fallback) and `!force`,
+    // just ensure active=true and return in 0ms! Old `heuristic_fallback` specs automatically upgrade!
+    if !force {
+        if let Some(ref spec) = existing_spec {
+            let count_ok = spec.raw_block_count == 0 || spec.raw_block_count == raw_blocks.len();
+            let is_heuristic = spec.engine_used.to_ascii_lowercase().contains("heuristic");
+            if count_ok && !is_heuristic && !spec.remove_indices.is_empty() {
+                let conn = open_db(db_path)?;
+                if let Some(updated) = set_cleaned_body_active(&conn, doc_id, true)? {
+                    return Ok(updated);
+                }
+            }
+        }
+    }
+
+    let protected = protected_highlight_block_indices(&raw_plain, &raw_blocks, &highlights);
+    let full_outline = format_blocks_outline_for_cleaner(&raw_blocks, &protected);
+    let outline_for_prompt = if raw_blocks.len() <= 380 {
+        full_outline
+    } else {
+        // For huge 380+ block documents, preserve first 180 + last 180 blocks where 99% of site chrome lives,
+        // plus any mid-article short link/ad candidate blocks!
+        let lines: Vec<&str> = full_outline.lines().collect();
+        let mut picked = Vec::with_capacity(380);
+        for (i, line) in lines.iter().enumerate() {
+            if i < 180
+                || i + 180 >= lines.len()
+                || line.contains("links=")
+                || line.contains("image")
+                || line.contains("二维码")
+                || line.contains("训练营")
+                || line.contains("私教课")
+            {
+                picked.push(*line);
+            }
+        }
+        picked.join("\n")
+    };
+
+    on_event(json!({
+        "event": "status",
+        "label": "✨ Codex 智能体正在定位正文起止边界并清理噪音…"
+    }));
+
+    // 100% OpenAI Strict JSON Schema compliant (NO `minItems`/`maxItems` which cause HTTP 400!)
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "body_start_index",
+            "body_end_index",
+            "inline_remove_ranges",
+            "summary_reason"
+        ],
+        "properties": {
+            "body_start_index": { "type": "integer" },
+            "body_end_index": { "type": "integer" },
+            "inline_remove_ranges": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["start", "end"],
+                    "properties": {
+                        "start": { "type": "integer" },
+                        "end": { "type": "integer" }
+                    }
+                }
+            },
+            "summary_reason": { "type": "string" }
+        }
+    });
+
+    let last_idx = raw_blocks.len().saturating_sub(1);
+    let system_prompt = "你是 ReaderQ 精读排版「边界手术刀」净化智能体。\
+你的唯一任务是：根据带编号的文章 AST 区块大纲，精准定位【真正文章正文的起止边界】以及【文中穿插广告区间】，输出严格符合 Schema 的纯 JSON。\n\n\
+核心定位法则：\n\
+1. `body_start_index`（整数，0 到 总区块数-1）：\n\
+   - 填写【第一块真正属于文章正文的内容】的编号（例如文章题图/封面大图、编者按/导语、正文第一段，或正文第一章标题）。\n\
+   - 所有编号 `< body_start_index` 的区块都会被一次性整体切掉！因此请果断跳过前面所有的：网站 Logo、顶部全局导航栏（首页/培训课程/分类浏览/活动讲座/问答/企业培训/AI社区/摸鱼等）、搜索/APP/下载二维码、VIP会员权益弹窗（如起点课堂会员权益/课程特权/直播特权/开通会员）、登录/注册引导弹窗、与文章标题重复的网页 title 行或二级标题行、作者小头像/认证角标、以及孤立的 `2026-09-07` / `1 评论` / `872 浏览` / `2 收藏` / `36 分钟` 等网页计数器碎屑！\n\
+   - 如果文章开头本身就很干净，直接填 `0`。\n\
+2. `body_end_index`（整数，body_start_index 到 总区块数-1）：\n\
+   - 填写【最后一块真正属于文章正文的内容】的编号（通常是结论段或作者正文收尾句）。\n\
+   - 所有编号 `> body_end_index` 的区块都会被一次性整体切掉！因此请果断切掉文末所有的：相关文章/推荐阅读列表、点赞收藏打赏/评论区引导、关于本站自我介绍、合作伙伴 Logo 墙、隐私政策/投稿须知/意见反馈/帮助中心、公众号/视频号二维码、友情链接、旗下品牌与 ICP 备案版权栏。\n\
+   - 如果文章末尾本身就很干净，直接填最后一个区块编号。\n\
+3. `inline_remove_ranges`（数组，元素为 `{\"start\": 起始编号, \"end\": 结束编号}`）：\n\
+   - 仅用于剔除正文中途（`body_start_index` 与 `body_end_index` 之间）硬插进来的训练营卖课广告、扫码引流图、公众号关注引导。\n\
+   - 如果正文中途没有穿插广告，返回 `[]`。\n\n\
+铁律（违反即失败）：\n\
+- 100% 保留文章自身的题图/正文插图、编者按/导语、所有正文段落、小标题、问答对话、引用、代码与表格，绝不误切任何一句作者正文！\n\
+- 绝对不得切掉任何带有 `[PROTECTED_HIGHLIGHT]` 标记的区块！\n\
+- `summary_reason` 用一句简短中文概括剔除了什么（如「已切除顶部站点导航/VIP登录弹窗与文末推荐/友情链接」；无噪音则填「正文已十分清爽，无需剔除」）。\n\
+- 严禁调用任何命令行工具、文件工具或 MCP 工具，立即返回纯 JSON 对象！";
+
+    let user_prompt = format!(
+        "文章标题：{}\n来源站点：{}\n总区块数：{}（编号 0..={}）\n\n区块编号大纲：\n{}\n\n请立即输出纯 JSON（body_start_index, body_end_index, inline_remove_ranges, summary_reason）：",
+        full_doc.meta.title,
+        full_doc
+            .meta
+            .site_name
+            .as_deref()
+            .or(full_doc.meta.source.as_deref())
+            .unwrap_or("未知来源"),
+        raw_blocks.len(),
+        last_idx,
+        outline_for_prompt
+    );
+    let composite_prompt = format!("{system_prompt}\n\n---\n\n{user_prompt}");
+
+    let agent_res = run_smart_agent(
+        db_path,
+        &settings,
+        system_prompt,
+        &user_prompt,
+        &composite_prompt,
+        Vec::new(),
+        false,
+        Some(&schema),
+        cancel.clone(),
+        |evt| on_event(evt),
+    )
+    .await;
+
+    let mut chosen_set: HashSet<usize> = HashSet::new();
+    let mut engine_used = String::new();
+    let mut summary_reason = String::new();
+    let mut parsed_from_agent = false;
+
+    match agent_res {
+        Ok(out) => {
+            if let Some(val) = extract_first_json_object(&out.text) {
+                let has_boundary =
+                    val.get("body_start_index").is_some() || val.get("body_end_index").is_some();
+                let has_legacy =
+                    val.get("remove_ranges").is_some() || val.get("remove_indices").is_some();
+                if has_boundary || has_legacy {
+                    parsed_from_agent = true;
+                    engine_used = out.engine_used;
+                    summary_reason = val
+                        .get("summary_reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+
+                    if has_boundary {
+                        let start_idx = val
+                            .get("body_start_index")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0)
+                            .clamp(0, last_idx as i64)
+                            as usize;
+                        let end_idx = val
+                            .get("body_end_index")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(last_idx as i64)
+                            .clamp(start_idx as i64, last_idx as i64)
+                            as usize;
+                        for idx in 0..start_idx {
+                            if !protected.contains(&idx) {
+                                chosen_set.insert(idx);
+                            }
+                        }
+                        if end_idx < last_idx {
+                            for idx in (end_idx + 1)..=last_idx {
+                                if !protected.contains(&idx) {
+                                    chosen_set.insert(idx);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(ranges) = val
+                        .get("inline_remove_ranges")
+                        .and_then(|v| v.as_array())
+                    {
+                        for r in ranges {
+                            let (a, b) = if let Some(obj) = r.as_object() {
+                                (
+                                    obj.get("start").and_then(|v| v.as_i64()).unwrap_or(-1),
+                                    obj.get("end").and_then(|v| v.as_i64()).unwrap_or(-1),
+                                )
+                            } else if let Some(pair) = r.as_array() {
+                                if pair.len() >= 2 {
+                                    (
+                                        pair[0].as_i64().unwrap_or(-1),
+                                        pair[1].as_i64().unwrap_or(-1),
+                                    )
+                                } else {
+                                    (-1, -1)
+                                }
+                            } else {
+                                (-1, -1)
+                            };
+                            if a >= 0 && b >= a {
+                                let st = a as usize;
+                                let en = (b as usize).min(last_idx);
+                                for idx in st..=en {
+                                    if idx < raw_blocks.len() && !protected.contains(&idx) {
+                                        chosen_set.insert(idx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Backward-compatible support if a non-schema model returns legacy fields
+                    if let Some(ranges) = val.get("remove_ranges").and_then(|v| v.as_array()) {
+                        for r in ranges {
+                            if let Some(pair) = r.as_array() {
+                                if pair.len() >= 2 {
+                                    let a = pair[0].as_i64().unwrap_or(-1);
+                                    let b = pair[1].as_i64().unwrap_or(-1);
+                                    if a >= 0 && b >= a {
+                                        let st = a as usize;
+                                        let en = (b as usize).min(last_idx);
+                                        for idx in st..=en {
+                                            if idx < raw_blocks.len() && !protected.contains(&idx) {
+                                                chosen_set.insert(idx);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(indices) = val.get("remove_indices").and_then(|v| v.as_array()) {
+                        for item in indices {
+                            if let Some(i) = item.as_i64() {
+                                if i >= 0 {
+                                    let idx = i as usize;
+                                    if idx < raw_blocks.len() && !protected.contains(&idx) {
+                                        chosen_set.insert(idx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                eprintln!("[ReaderQ] clean_article_noise: invalid JSON from agent: {}", &out.text.chars().take(240).collect::<String>());
+            }
+        }
+        Err(e) => {
+            eprintln!("[ReaderQ] clean_article_noise: agent error ({e}), falling back to boundary heuristic");
+        }
+    }
+
+    // Fallback to upgraded boundary-aware structural cleaner ONLY if Codex & LLM were unreachable
+    if !parsed_from_agent {
+        let heur = heuristic_clean_noise_indices(&raw_blocks, &full_doc.meta.title, &protected);
+        chosen_set = heur.into_iter().collect();
+        engine_used = "heuristic_fallback".to_string();
+        summary_reason = if chosen_set.is_empty() {
+            "正文结构清爽，未发现站点导航或广告噪音".to_string()
+        } else {
+            format!("离线规则已临时切除 {} 处站点导航与页脚噪音", chosen_set.len())
+        };
+    }
+
+    // Safety guardrail: never let an over-aggressive response wipe out actual article prose!
+    if !chosen_set.is_empty() {
+        let (rebuilt_plain, rebuilt_blocks) =
+            rebuild_blocks_excluding_indices(&raw_blocks, &chosen_set);
+        let raw_chars = raw_plain.chars().count();
+        let kept_chars = rebuilt_plain.chars().count();
+        if rebuilt_blocks.is_empty() || (raw_chars >= 160 && kept_chars < 80) {
+            let heur =
+                heuristic_clean_noise_indices(&raw_blocks, &full_doc.meta.title, &protected);
+            chosen_set = heur.into_iter().collect();
+            engine_used = "heuristic_fallback".to_string();
+            summary_reason = format!("安全护栏已回退并切除 {} 处站点外围噪音", chosen_set.len());
+        }
+    }
+
+    let mut sorted_indices: Vec<usize> = chosen_set.into_iter().collect();
+    sorted_indices.sort_unstable();
+
+    if summary_reason.is_empty() {
+        summary_reason = if sorted_indices.is_empty() {
+            "正文已十分清爽，无需剔除".to_string()
+        } else {
+            format!("已清理 {} 处无关栏目与推广噪音", sorted_indices.len())
+        };
+    }
+
+    let is_real_agent = !engine_used.to_ascii_lowercase().contains("heuristic");
+    let spec = CleanedBodySpec {
+        active: !sorted_indices.is_empty(),
+        remove_indices: sorted_indices,
+        engine_used,
+        summary_reason,
+        raw_block_count: raw_blocks.len(),
+        updated_at: chrono::Utc::now().to_rfc3339(),
+    };
+
+    let conn = open_db(db_path)?;
+    save_cleaned_body_spec(&conn, doc_id, &spec)?;
+    let result_doc =
+        get_document_full(&conn, doc_id)?.ok_or_else(|| anyhow!("未找到净化后的文档"))?;
+
+    // Background multi-device OSS sync when real Codex/AI purified the article!
+    if is_real_agent {
+        let bg_db = db_path.to_path_buf();
+        tokio::spawn(async move {
+            let _ = crate::oss_vault::sync_local_profile_with_oss_best_effort(&bg_db).await;
+        });
+    }
+
+    Ok(result_doc)
 }

@@ -98,6 +98,7 @@ pub extern "C" fn rq_init(db_path_ptr: *const c_char) -> *mut c_char {
         let path_str = unsafe { CStr::from_ptr(db_path_ptr) }.to_string_lossy();
         let pb = PathBuf::from(path_str.as_ref());
         let conn = open_db(&pb)?;
+        agent_image::heal_orphan_codex_chat_images_sync(&pb);
         let stats = get_library_stats(&conn)?;
         *DB_PATH
             .write()
@@ -105,6 +106,7 @@ pub extern "C" fn rq_init(db_path_ptr: *const c_char) -> *mut c_char {
         let pb_bg = pb.clone();
         TOKIO_RT.spawn(async move {
             let _ = agent_codex::ensure_desktop_gateway_state(&pb_bg).await;
+            agent_image::heal_orphan_codex_chat_images_oss(&pb_bg).await;
         });
         Ok(json!({
             "db_path": pb.display().to_string(),
@@ -424,6 +426,27 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
             }
             Ok(ok_json(get_document_full(&conn, id)?))
         }
+        "toggle_article_clean_mode" => {
+            let id = payload
+                .get("document_id")
+                .or_else(|| payload.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let active = payload
+                .get("active")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if id.is_empty() {
+                return Err(anyhow!("Missing document_id"));
+            }
+            let updated = crate::db::set_cleaned_body_active(&conn, id, active)?;
+            let bg_db = db_path.to_path_buf();
+            TOKIO_RT.spawn(async move {
+                let _ = crate::oss_vault::sync_local_profile_with_oss_best_effort(&bg_db).await;
+            });
+            Ok(ok_json(updated))
+        }
         "update_reading_progress" => {
             // Never stall the UI worker isolate if a massive sync batch holds the write lock right now
             let _ = conn.execute_batch("PRAGMA busy_timeout = 150;");
@@ -561,6 +584,11 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                 .get("id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow!("Missing highlight id"))?;
+            let new_text_opt = payload
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let note = payload.get("note").and_then(|v| v.as_str()).unwrap_or("");
             let color = payload
                 .get("color")
@@ -579,10 +607,17 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .ok();
-            conn.execute(
-                "UPDATE highlights SET note = ?2, color = ?3, tags_csv = ?4, updated_at = ?5 WHERE id = ?1",
-                params![hl_id, note, color, tags.join("\t"), now],
-            )?;
+            if let Some(updated_text) = new_text_opt {
+                conn.execute(
+                    "UPDATE highlights SET text = ?2, note = ?3, color = ?4, tags_csv = ?5, updated_at = ?6 WHERE id = ?1",
+                    params![hl_id, updated_text, note, color, tags.join("\t"), now],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE highlights SET note = ?2, color = ?3, tags_csv = ?4, updated_at = ?5 WHERE id = ?1",
+                    params![hl_id, note, color, tags.join("\t"), now],
+                )?;
+            }
             conn.execute("DELETE FROM highlight_tags WHERE highlight_id = ?1", params![hl_id])?;
             for t in &tags {
                 let clean = t.trim().trim_start_matches('#').trim();
@@ -598,7 +633,8 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                     )?;
                 }
             }
-            if let Some((doc_id, rw_id, hl_text)) = existing {
+            if let Some((doc_id, rw_id, old_hl_text)) = existing {
+                let eff_text = new_text_opt.unwrap_or(old_hl_text.as_str());
                 let _ = conn.execute(
                     "UPDATE documents_meta
                      SET last_highlighted_at = MAX(last_highlighted_at, ?2),
@@ -606,18 +642,28 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                      WHERE id = ?1",
                     params![doc_id, now],
                 );
-                let _ = conn.execute("DELETE FROM highlights_fts WHERE hl_id = ?1", params![hl_id]);
                 let _ = conn.execute(
-                    "INSERT INTO highlights_fts (hl_id, doc_id, text, note, tags_text) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![hl_id, doc_id, hl_text, note, tags.join(" ")],
+                    "DELETE FROM highlights_fts WHERE hl_id = ?1 OR rowid = (SELECT rowid FROM highlights WHERE id = ?1)",
+                    params![hl_id],
+                );
+                let _ = conn.execute(
+                    "INSERT INTO highlights_fts (rowid, hl_id, doc_id, text, note, tags_text)
+                     VALUES ((SELECT rowid FROM highlights WHERE id = ?1), ?1, ?2, ?3, ?4, ?5)",
+                    params![hl_id, doc_id, eff_text, note, tags.join(" ")],
                 );
                 if let Some(rid) = rw_id {
+                    let mut mut_payload = json!({ "readwise_id": rid, "note": note, "tags": tags });
+                    if let Some(ut) = new_text_opt {
+                        if let Some(obj) = mut_payload.as_object_mut() {
+                            obj.insert("text".to_string(), json!(ut));
+                        }
+                    }
                     crate::db::enqueue_outbox_mutation(
                         &conn,
                         "highlight",
                         hl_id,
                         "update_note",
-                        &json!({ "readwise_id": rid, "note": note, "tags": tags }),
+                        &mut_payload,
                     )?;
                 } else {
                     // Update pending `create` outbox mutation if highlight hasn't flushed to Readwise yet
@@ -631,6 +677,9 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                         let (mut_row_id, p_str) = raw_existing;
                         if let Ok(mut p_val) = serde_json::from_str::<Value>(&p_str) {
                             if let Some(obj) = p_val.as_object_mut() {
+                                if let Some(ut) = new_text_opt {
+                                    obj.insert("text".to_string(), json!(ut));
+                                }
                                 obj.insert("note".to_string(), json!(note));
                                 obj.insert("color".to_string(), json!(color));
                                 obj.insert("tags".to_string(), json!(tags));
@@ -659,7 +708,7 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                 )
                 .ok();
             conn.execute(
-                "DELETE FROM highlights_fts WHERE rowid = (SELECT rowid FROM highlights WHERE id = ?1)",
+                "DELETE FROM highlights_fts WHERE hl_id = ?1 OR rowid = (SELECT rowid FROM highlights WHERE id = ?1)",
                 params![hl_id],
             )?;
             conn.execute("DELETE FROM highlights WHERE id = ?1", params![hl_id])?;
@@ -1625,6 +1674,18 @@ async fn dispatch_async(
         "evaluate_boss_feynman" => {
             agent_quest::evaluate_boss_feynman_answer(&db_path, &payload, cancel).await
         }
+        "clean_article_noise" => {
+            let cleaned = agent_codex::clean_document_noise_with_agent(
+                &db_path,
+                &payload,
+                cancel,
+                |evt| {
+                    callback(request_id, 0, to_c_char(evt.to_string()));
+                },
+            )
+            .await?;
+            Ok(serde_json::to_value(cleaned)?)
+        }
         _ => Err(anyhow!("Unknown async method: {method}")),
     }
 }
@@ -1981,6 +2042,123 @@ mod tests {
 
         let prof = oss_vault::export_local_cloud_profile(&conn).unwrap();
         assert!(prof.work_topics.contains_key("topic_mcp"));
+
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn test_highlight_update_then_create_never_triggers_fts_constraint() {
+        let tmp_db = std::env::temp_dir().join(format!(
+            "readerq_hl_fts_lifecycle_{}.db",
+            rand::random::<u64>()
+        ));
+        let mut conn = db::open_db(&tmp_db).unwrap();
+        db::upsert_documents_batch(
+            &mut conn,
+            &[db::DocumentInput {
+                id: "doc_or".to_string(),
+                title: Some("对话OpenRouter CEO".to_string()),
+                html_content: Some(
+                    "<article><p>Alex Atallah：同一个模型由不同服务商部署，效果也会明显不同。</p><p>Harry Stebbings：一个Token并不等于另一个Token。</p><p>Alex Atallah：我认同。OpenRouter会帮助用户发现更好的服务商。</p></article>"
+                        .to_string(),
+                ),
+                location: Some("new".to_string()),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. Create hl_1 & hl_2
+        dispatch_sync(
+            &tmp_db,
+            "create_highlight",
+            json!({
+                "id": "local_hl_1",
+                "document_id": "doc_or",
+                "text": "Alex Atallah：同一个模型由不同服务商部署，效果也会明显不同。",
+                "color": "yellow",
+                "tags": ["readerq"]
+            }),
+        )
+        .unwrap();
+        dispatch_sync(
+            &tmp_db,
+            "create_highlight",
+            json!({
+                "id": "local_hl_2",
+                "document_id": "doc_or",
+                "text": "Harry Stebbings：一个Token并不等于另一个Token。",
+                "color": "green",
+                "tags": ["work_insight"]
+            }),
+        )
+        .unwrap();
+
+        // 2. Update hl_1 (this previously omitted `rowid` and poisoned highlights_fts.rowid = 3!)
+        dispatch_sync(
+            &tmp_db,
+            "update_highlight",
+            json!({
+                "id": "local_hl_1",
+                "note": "更新批注内容",
+                "color": "blue",
+                "tags": ["readerq", "智能路由"]
+            }),
+        )
+        .unwrap();
+
+        // 3. Create hl_3 spanning across paragraphs (previously failed with SQLITE_CONSTRAINT: constraint failed!)
+        let res_json = dispatch_sync(
+            &tmp_db,
+            "create_highlight",
+            json!({
+                "id": "local_hl_3",
+                "document_id": "doc_or",
+                "text": "Alex Atallah：我认同。OpenRouter会帮助用户发现更好的服务商。",
+                "color": "yellow",
+                "tags": ["readerq"]
+            }),
+        )
+        .expect("create_highlight after update_highlight must never fail with constraint failed");
+        let parsed: Value = serde_json::from_str(&res_json).unwrap();
+        assert_eq!(parsed.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            parsed
+                .get("data")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(3)
+        );
+
+        // 4. Delete hl_1 and create hl_4 — verify no stale FTS5 rows or constraint errors
+        dispatch_sync(&tmp_db, "delete_highlight", json!({ "id": "local_hl_1" })).unwrap();
+        dispatch_sync(
+            &tmp_db,
+            "create_highlight",
+            json!({
+                "id": "local_hl_4",
+                "document_id": "doc_or",
+                "text": "第四段补充划线内容。",
+                "color": "yellow",
+                "tags": ["readerq"]
+            }),
+        )
+        .unwrap();
+
+        let conn = db::open_db(&tmp_db).unwrap();
+        let mismatch: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM highlights_fts f LEFT JOIN highlights h ON h.rowid = f.rowid WHERE h.rowid IS NULL OR h.id != f.hl_id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let fts_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM highlights_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mismatch, 0);
+        assert_eq!(fts_cnt, 3);
 
         let _ = std::fs::remove_file(&tmp_db);
     }

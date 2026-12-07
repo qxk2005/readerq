@@ -74,18 +74,81 @@ pub fn preview_clean_streaming_citations(raw: &str) -> String {
         })
         .to_string();
 
-    // Hide any trailing half-streamed `[[cite:...` that hasn't closed `]]` yet
-    let clean_tail = if let Some(unclosed) = out.rfind("[[cite:") {
-        if out[unclosed..].find("]]").is_none() {
-            out[..unclosed].to_string()
-        } else {
-            out
+    // Hide any trailing half-streamed `[[cite:...` or `[[draw_image:...` that hasn't closed `]]` yet
+    let mut clean_tail = out;
+    if let Ok(draw_re) = Regex::new(r"\[\[draw_image:[^\]]*\]\]") {
+        clean_tail = draw_re.replace_all(&clean_tail, "").to_string();
+    }
+    for marker in ["[[cite:", "[[draw_image:"] {
+        if let Some(unclosed) = clean_tail.rfind(marker) {
+            if clean_tail[unclosed..].find("]]").is_none() {
+                clean_tail.truncate(unclosed);
+            }
         }
-    } else {
-        out
-    };
+    }
+    if let Ok(local_img_re) =
+        Regex::new(r"!\[[^\]]*\]\((?:/|~|file://|sandbox:|[A-Za-z]:\\)[^)\n]+\)")
+    {
+        clean_tail = local_img_re.replace_all(&clean_tail, "").to_string();
+    }
 
     clean_tail.replace("【库外补充】", "[🌐库外补充](rqcite://external) ")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineDrawDirective {
+    pub asset_type: String,
+    pub title: String,
+    pub description: String,
+}
+
+/// Extracts `[[draw_image:TYPE|TITLE|DESCRIPTION]]` directives (used by the built-in non-Codex agent fallback)
+/// and strips local filesystem markdown image links (like `![alt](/Users/...)` or `![alt](sandbox:...)`)
+/// so `AgentVisualCard` renders cleanly inside the chat bubble without broken local path links.
+pub fn extract_draw_directives_and_clean_markdown(raw: &str) -> (String, Vec<InlineDrawDirective>) {
+    let draw_re = Regex::new(r"\[\[draw_image:([^\]]+)\]\]").unwrap();
+    let mut directives = Vec::new();
+    let without_directives = draw_re
+        .replace_all(raw, |caps: &regex::Captures| {
+            let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+            let parts: Vec<&str> = inner.splitn(3, '|').collect();
+            let raw_type = parts
+                .first()
+                .copied()
+                .unwrap_or("diagram")
+                .trim()
+                .to_lowercase();
+            let asset_type = match raw_type.as_str() {
+                "cover" | "sketchnote" | "diagram" => raw_type,
+                _ => "diagram".to_string(),
+            };
+            let title = parts
+                .get(1)
+                .copied()
+                .unwrap_or("智能概念图解")
+                .trim()
+                .to_string();
+            let description = parts
+                .get(2)
+                .copied()
+                .unwrap_or(&title)
+                .trim()
+                .to_string();
+            if !description.is_empty() || !title.is_empty() {
+                directives.push(InlineDrawDirective {
+                    asset_type,
+                    title,
+                    description,
+                });
+            }
+            ""
+        })
+        .to_string();
+
+    let local_img_re =
+        Regex::new(r"!\[[^\]]*\]\((?:/|~|file://|sandbox:|[A-Za-z]:\\)[^)\n]+\)").unwrap();
+    let cleaned = local_img_re.replace_all(&without_directives, "").to_string();
+    (cleaned.trim().to_string(), directives)
 }
 
 /// Parses `[[cite:DOC_ID|SOURCE_TYPE|LOCATOR|QUOTE]]` markers, verifies exact quotes & block offsets
@@ -603,9 +666,27 @@ where
    - 引用 Readwise MCP 远端检索结果：`[[cite:文档ID或标题|readwise_mcp|url=来源链接|Readwise返回的原句摘录]]`
 3. **库内外知识严格分层**：优先基于当前上下文、本地召回及 Readwise MCP 检索证据作答；若需要补充知识库以外的通用背景或推演，必须在该段落开头显式标注 `【库外补充】`，严禁伪造引用标记！"#;
 
-    let system_prompt = format!(
+    let base_system_prompt = format!(
         "你是 ReaderQ 2.0 智能体导师，连接用户的精读上下文、历史划线与 Readwise 知识库。\n\n{citation_rules}\n{work_ctx}\n{current_doc_ctx}\n{local_recall_bundle}"
     );
+
+    let allow_auto_visual = payload
+        .get("allow_auto_visual")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(settings.agent_auto_visual);
+
+    let builtin_visual_rules = if allow_auto_visual {
+        "\n## 视觉图解配图规则（🎨 按需配图模式：已开启）\n\
+         当用户要求画图/示意图，或者本轮回答包含多阶段工作流、架构分层、因果链路、对比矩阵等适合视觉化呈现的结构化洞察时，请在回答末尾附上一行结构化绘图指令：\n\
+         `[[draw_image:diagram|精炼中文图解标题|包含核心模块、层级关系与关键结论的详细中文视觉说明]]`\n\
+         ReaderQ 客户端会自动解析该指令并在气泡内渲染高清图解卡片。"
+    } else {
+        "\n## 视觉图解配图规则\n\
+         当用户在提问中表达了画图、示意图、架构图、流程图、手绘笔记、海报、“把洞察画出来”、“根据需要生成图片/配图”或“重发图片”等视觉化诉求时，请在回答末尾附上一行结构化绘图指令：\n\
+         `[[draw_image:diagram|精炼中文图解标题|包含核心模块、层级关系与关键结论的详细中文视觉说明]]`\n\
+         ReaderQ 客户端会自动解析该指令并在气泡内渲染高清图解卡片。"
+    };
+    let builtin_system_prompt = format!("{base_system_prompt}\n{builtin_visual_rules}");
 
     let history_vals: Vec<Value> = prev_msgs
         .iter()
@@ -616,28 +697,43 @@ where
         .collect();
 
     let mut codex_prompt = String::new();
-    codex_prompt.push_str(&system_prompt);
+    codex_prompt.push_str(&base_system_prompt);
     codex_prompt.push_str(
         "\n## Codex 专属 MCP 检索指引\n\
          如果已挂载 `readwise` MCP 服务，且用户问题涉及跨库历史知识、过往阅读积累或当前本地召回尚不充分时，请主动调用 `readwise` MCP 的搜索工具（搜索 Highlights 与 Reader Documents）获取跨全库证据后再综合回答！不要修改任何本地代码仓库文件。\n",
     );
+    if allow_auto_visual {
+        codex_prompt.push_str(
+            "\n## Codex 原生视觉配图规则（🎨 按需配图模式：已开启）\n\
+             1. 你已开启内置 `image_gen`（OpenAI image-2）生图工具。除了响应用户的显式画图指令外，**只要本轮回答涉及多阶段工作流、系统架构分层、因果机制链路、多维对比矩阵或工作迁移路线图等适合视觉化表达的结构化洞察，请主动在本回合直接调用一次内置 `image_gen` 工具（`transparent_background: false`）绘制配套高清中文信息图**！（仅对极简单一事实确认无需生图。）\n\
+             2. 构图规范：采用 16:9 宽屏出版级简体中文信息图（暖米色画布 `#FAF7F0`），提炼 1 个清晰中文主标题与 3~4 个高对比结构化模块/箭头卡片，每个中文标签简短精炼（4~12 字）、严禁堆砌大段英文原文。\n\
+             3. **客户端自动挂载机制**：ReaderQ 客户端会自动捕获你在 `$CODEX_HOME/generated_images/` 下生成的 PNG 原图、自动同步至阿里云 OSS 图床并在当前聊天气泡中渲染高清交互式图片卡片（支持放大、下载、设为封面与存入笔记）。因此你**无需**拷贝图片到工作目录，也**严禁**在 Markdown 文字中输出本地文件路径或 `![...](/Users/...)` 链接，直接配合精炼文字解读与溯源角标即可。\n",
+        );
+    } else {
+        codex_prompt.push_str(
+            "\n## Codex 原生视觉配图规则\n\
+             1. 你已开启内置 `image_gen`（OpenAI image-2）生图工具。**只要用户在提问中表达了画图、示意图、架构图、流程图、对比图、手绘笔记、海报、封面、“把洞察画出来”、“根据需要生成图片/配图”或“重发/补发图片”等任何视觉化诉求，请直接在本回合调用内置 `image_gen` 工具（`transparent_background: false`）绘制高清简体中文信息图**！（若用户仅为纯文字提问且未要求配图，则无需调用 `image_gen`。）\n\
+             2. 构图规范：采用 16:9 宽屏出版级简体中文信息图（暖米色画布 `#FAF7F0`），提炼 1 个清晰中文主标题与 3~4 个高对比结构化模块/箭头卡片，每个中文标签简短精炼（4~12 字）、严禁堆砌大段英文原文。\n\
+             3. **客户端自动挂载机制**：ReaderQ 客户端会自动捕获你在 `$CODEX_HOME/generated_images/` 下生成的 PNG 原图、自动同步至阿里云 OSS 图床并在当前聊天气泡中渲染高清交互式图片卡片（支持放大、下载、设为封面与存入笔记）。因此你**无需**拷贝图片到工作目录，也**严禁**在 Markdown 文字中输出本地文件路径或 `![...](/Users/...)` 链接，直接配合精炼文字解读与溯源角标即可。\n",
+        );
+    }
     if !history_vals.is_empty() {
         codex_prompt.push_str("\n## 近期对话上下文：\n");
         for h in &history_vals {
             let r = h.get("role").and_then(|v| v.as_str()).unwrap_or("user");
             let c = h.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            codex_prompt.push_str(&format!("**{r}**: {}\n\n", c.chars().take(800).collect::<String>()));
+            codex_prompt.push_str(&format!(
+                "**{r}**: {}\n\n",
+                c.chars().take(800).collect::<String>()
+            ));
         }
     }
     codex_prompt.push_str(&format!("\n## 用户最新提问：\n{question}\n"));
 
-    // Detect if user also explicitly asked to generate an illustration / diagram in chat!
-    let wants_visual = is_explicit_image_request(&question);
-
     let exec_out = run_smart_agent(
         db_path,
         &settings,
-        &system_prompt,
+        &builtin_system_prompt,
         &question,
         &codex_prompt,
         history_vals,
@@ -662,15 +758,72 @@ where
     .await?;
 
     let mut all_steps = exec_out.tool_steps;
-    let mut generated_assets: Vec<GeneratedAsset> = Vec::new();
+    let mut generated_assets: Vec<GeneratedAsset> = exec_out.generated_assets;
 
-    if wants_visual && !cancel.load(Ordering::Relaxed) {
+    // 1. Materialize & OSS-sync any PNGs produced directly in this turn by local Codex `image_gen`!
+    if !exec_out.generated_image_paths.is_empty() {
+        let title_hint = active_doc
+            .as_ref()
+            .map(|d| d.meta.title.clone())
+            .unwrap_or_else(|| question.chars().take(28).collect());
+        let newly_mounted = crate::agent_image::materialize_exec_images_to_assets(
+            db_path,
+            &settings,
+            bound_doc_id.as_deref(),
+            &title_hint,
+            &question,
+            &exec_out.generated_image_paths,
+            &mut |evt| {
+                if let Some(step) = evt
+                    .get("step")
+                    .and_then(|v| serde_json::from_value::<AgentToolStep>(v.clone()).ok())
+                {
+                    if let Some(existing) =
+                        all_steps.iter_mut().find(|s| s.step_id == step.step_id)
+                    {
+                        *existing = step;
+                    } else {
+                        all_steps.push(step);
+                    }
+                }
+                on_event(evt);
+            },
+        )
+        .await;
+        generated_assets.extend(newly_mounted);
+    }
+
+    // 2. Clean `[[draw_image:...]]` directives & any raw local disk image markdown links
+    let (cleaned_exec_text, draw_directives) =
+        extract_draw_directives_and_clean_markdown(&exec_out.text);
+
+    // 3. Built-in non-Codex fallback visual generation (only when Codex didn't already draw in-turn!)
+    let fallback_needs_visual = generated_assets.is_empty()
+        && !cancel.load(Ordering::Relaxed)
+        && (!draw_directives.is_empty()
+            || (exec_out.engine_used == "rust_builtin" && is_explicit_image_request(&question)));
+
+    if fallback_needs_visual {
+        let (asset_type, title_str, focus_desc) = if let Some(d) = draw_directives.first() {
+            (
+                d.asset_type.clone(),
+                d.title.clone(),
+                d.description.clone(),
+            )
+        } else {
+            (
+                "diagram".to_string(),
+                question.chars().take(28).collect::<String>(),
+                question.clone(),
+            )
+        };
+
         let img_step = AgentToolStep {
             step_id: "chat_img_gen".to_string(),
             tool_name: "agent_vision".to_string(),
-            label: "正在根据回答生成配套视觉图解并同步 OSS…".to_string(),
+            label: "🎨 正在根据回答绘制高清中文图解并同步 OSS…".to_string(),
             status: "running".to_string(),
-            detail: question.chars().take(80).collect(),
+            detail: title_str.chars().take(80).collect(),
             duration_ms: None,
         };
         all_steps.push(img_step.clone());
@@ -680,10 +833,10 @@ where
             db_path,
             &json!({
                 "document_id": bound_doc_id,
-                "asset_type": "diagram",
-                "title": question.chars().take(28).collect::<String>(),
-                "context_text": format!("{}\n\n{}", question, exec_out.text.chars().take(2400).collect::<String>()),
-                "user_prompt": question,
+                "asset_type": asset_type,
+                "title": title_str,
+                "context_text": format!("{}\n\n{}", focus_desc, cleaned_exec_text.chars().take(2400).collect::<String>()),
+                "user_prompt": focus_desc,
             }),
             cancel.clone(),
             &mut on_event,
@@ -693,15 +846,22 @@ where
             generated_assets.push(asset);
             if let Some(last) = all_steps.iter_mut().find(|s| s.step_id == "chat_img_gen") {
                 last.status = "done".to_string();
+                last.label = "🎨 已完成配套高清图解生成".to_string();
                 on_event(json!({ "event": "tool_step", "step": last.clone() }));
             }
         }
     }
 
+    let final_raw_for_citations = if cleaned_exec_text.trim().is_empty() && !generated_assets.is_empty() {
+        "已为你绘制并附上高清视觉图解（支持点击放大、下载原图、设为文章封面或存入划线笔记）：".to_string()
+    } else {
+        cleaned_exec_text
+    };
+
     let (verified_md, citations, saved_msg) = {
         let conn = open_db(db_path)?;
         let (clean_md, cites) =
-            parse_and_verify_citations(&conn, &exec_out.text, active_doc.as_ref());
+            parse_and_verify_citations(&conn, &final_raw_for_citations, active_doc.as_ref());
         let msg = AgentMessage {
             id: format!("msg_a_{}", Utc::now().timestamp_micros()),
             session_id: session_id.clone(),
@@ -724,8 +884,27 @@ where
 fn is_explicit_image_request(q: &str) -> bool {
     let lower = q.to_lowercase();
     let triggers = [
-        "画一张", "生成图片", "生成配图", "生成架构图", "生成图解", "视觉笔记", "sketchnote",
-        "画个图", "绘制一张", "生成海报",
+        "画一张",
+        "画成图",
+        "画个图",
+        "画图",
+        "示意图",
+        "架构图",
+        "流程图",
+        "信息图",
+        "思维导图",
+        "生成图片",
+        "生成配图",
+        "生成图解",
+        "视觉笔记",
+        "sketchnote",
+        "infographic",
+        "diagram",
+        "绘制",
+        "生成海报",
+        "按需配图",
+        "根据需要生成图",
+        "根据需要配图",
     ];
     triggers.iter().any(|t| lower.contains(t))
 }
@@ -768,5 +947,17 @@ mod tests {
         assert!(clean_md.contains("[🌐库外补充](rqcite://external)"));
 
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn test_extract_draw_directives_and_strip_local_paths() {
+        let raw = "核心架构如下：\n![示意图](/Users/demo/.codex/generated_images/t1/exec-1.png)\n[[draw_image:diagram|三层验证闭环|Agent 内循环 -> CI 门禁 -> 风险放行]]";
+        let (cleaned, directives) = extract_draw_directives_and_clean_markdown(raw);
+        assert_eq!(cleaned, "核心架构如下：");
+        assert_eq!(directives.len(), 1);
+        assert_eq!(directives[0].asset_type, "diagram");
+        assert_eq!(directives[0].title, "三层验证闭环");
+        assert!(directives[0].description.contains("风险放行"));
+        assert!(is_explicit_image_request("把你的洞察画成图片示意图"));
     }
 }

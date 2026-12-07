@@ -14,6 +14,7 @@ import '../common/masterpiece_glass.dart';
 import '../common/tag_capsule_editor.dart';
 import '../feeds/rss_feeds_view.dart';
 import '../library/document_list_pane.dart';
+import 'reading_companion_list.dart';
 import '../video/video_studio_pane.dart';
 
 Map<String, String> _coverRefererHeaders(String url, String? sourceUrl) {
@@ -409,12 +410,19 @@ class _DuoArticleCompanionPaneState
                               .read(activeDocumentProvider.notifier)
                               .selectDocument(d.id),
                         )
-                      : DocumentListPane(
-                          key: widget.libraryKey,
-                          onDocumentSelected: (d) => ref
-                              .read(activeDocumentProvider.notifier)
-                              .selectDocument(d.id),
-                        ))
+                      : (navTab == 'home'
+                          ? HomeReadingCompanionPane(
+                              isDockedToReader: false,
+                              onOpenDocument: (d) => ref
+                                  .read(activeDocumentProvider.notifier)
+                                  .selectDocument(d.id),
+                            )
+                          : DocumentListPane(
+                              key: widget.libraryKey,
+                              onDocumentSelected: (d) => ref
+                                  .read(activeDocumentProvider.notifier)
+                                  .selectDocument(d.id),
+                            )))
                   : _buildCoverPosterScroll(doc, palette, glassScope),
             ),
           ),

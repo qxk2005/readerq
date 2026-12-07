@@ -14,6 +14,8 @@ import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
 import '../common/pane_split_handle.dart';
+import '../reader/reading_companion_list.dart';
+import '../reader/unified_reading_paper.dart';
 
 Map<String, String> _rssImageHeaders(String url, String? sourceUrl) {
   final lower = url.toLowerCase();
@@ -1028,17 +1030,153 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
     bool showExpandTreeButton = false,
   }) {
     final mq = MediaQuery.of(context);
+    final duoState = ref.watch(duoShellStateProvider);
     final isFilteredSource = rssState.selectedFilterKey != 'all';
+    final isDockedRssCompanion =
+        widget.forceCompactListOnly && widget.isDockedSidebar && selectedDocId != null;
+    final inUnifiedSheet = DockedReadingPaperScope.maybeOf(context) != null;
+    final headerMetrics = DockedReadingPaperScope.maybeOf(context)?.metrics ??
+        DockedReadingHeaderMetrics.compute(mq: mq, duoState: duoState);
     final streamTopInset =
         mq.padding.top > 0 ? mq.padding.top + 6.0 : 10.0;
     final streamBottomInset =
         mq.padding.bottom > 0 ? mq.padding.bottom + 28.0 : 28.0;
 
-    return Column(
+    return ColoredBox(
+      color: (isDockedRssCompanion && inUnifiedSheet)
+          ? DockedReadingPaperScope.leftListSecondaryTint(palette)
+          : Colors.transparent,
+      child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Stream Header (on split dual-pane, or active-source breadcrumb on compact)
-        if (!isCompact)
+        // Stream Header: strictly height-aligned with right reading toolbar when docked in reading mode!
+        if (isDockedRssCompanion)
+          DockedReadingCompanionHeaderShell(
+            barKey: const ValueKey('rss_companion_header_bar'),
+            palette: palette,
+            metrics: headerMetrics,
+            child: Row(
+              children: [
+                if (_streamSearchExpanded || rssState.searchQuery.isNotEmpty) ...[
+                  Icon(LucideIcons.search, size: 14, color: palette.accent),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: TextField(
+                      controller: _streamSearchCtrl,
+                      autofocus: _streamSearchExpanded,
+                      onChanged: (v) => ref
+                          .read(rssWorkspaceProvider.notifier)
+                          .setSearchQuery(v),
+                      style:
+                          TextStyle(fontSize: 12.6, color: palette.textPrimary),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        border: InputBorder.none,
+                        hintText: '搜索订阅文章…',
+                        hintStyle:
+                            TextStyle(fontSize: 12.2, color: palette.textMuted),
+                      ),
+                    ),
+                  ),
+                  InkWell(
+                    onTap: () {
+                      ReaderHaptics.lightTap();
+                      _streamSearchCtrl.clear();
+                      ref.read(rssWorkspaceProvider.notifier).setSearchQuery('');
+                      setState(() => _streamSearchExpanded = false);
+                    },
+                    borderRadius: BorderRadius.circular(8),
+                    child: Padding(
+                      padding: const EdgeInsets.all(5),
+                      child: Icon(LucideIcons.x,
+                          size: 14.5, color: palette.textMuted),
+                    ),
+                  ),
+                ] else ...[
+                  Icon(LucideIcons.rss, size: 15, color: palette.accent),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      rssState.selectedLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13.8,
+                        fontWeight: FontWeight.w800,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                  ),
+                  Tooltip(
+                    message: '搜索订阅文章',
+                    child: InkWell(
+                      onTap: () {
+                        ReaderHaptics.lightTap();
+                        setState(() => _streamSearchExpanded = true);
+                      },
+                      borderRadius: BorderRadius.circular(8),
+                      child: Padding(
+                        padding: const EdgeInsets.all(5),
+                        child: Icon(
+                          LucideIcons.search,
+                          size: 14.5,
+                          color: palette.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Tooltip(
+                    message: '返回订阅源目录',
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {
+                        ReaderHaptics.lightTap();
+                        ref.read(rightInspectorTabProvider.notifier).state =
+                            null;
+                        ref
+                            .read(activeDocumentProvider.notifier)
+                            .selectDocument(null);
+                      },
+                      child: Container(
+                        height: 27,
+                        padding: const EdgeInsets.symmetric(horizontal: 8.5),
+                        decoration: BoxDecoration(
+                          color: glassScope.enabled
+                              ? palette.surfaceElevated.withValues(
+                                  alpha: palette.isDark ? 0.58 : 0.78,
+                                )
+                              : palette.surfaceElevated,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: palette.border),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              LucideIcons.folderTree,
+                              size: 12,
+                              color: palette.textSecondary,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '目录',
+                              style: TextStyle(
+                                fontSize: 11.3,
+                                fontWeight: FontWeight.w600,
+                                color: palette.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          )
+        else if (!isCompact)
           Padding(
             padding: EdgeInsets.fromLTRB(12, streamTopInset, 14, 8),
             child: FrostedGlassSurface(
@@ -1378,24 +1516,38 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
                       },
                       child: ListView.separated(
                         controller: _streamScrollCtrl,
-                        padding: EdgeInsets.fromLTRB(
-                          12,
-                          2,
-                          isCompact ? 12 : 14,
-                          streamBottomInset,
-                        ),
+                        padding: (widget.forceCompactListOnly &&
+                                selectedDocId != null)
+                            ? EdgeInsets.only(
+                                top: 6.0,
+                                bottom: streamBottomInset,
+                              )
+                            : EdgeInsets.fromLTRB(
+                                12,
+                                2,
+                                isCompact ? 12 : 14,
+                                streamBottomInset,
+                              ),
                         itemCount: (_onlyWorkMatched
                                 ? _workMatchedFeedDocs.length
                                 : rssState.items.length) +
-                            (!_onlyWorkMatched && rssState.isLoadingMore ? 1 : 0),
-                        separatorBuilder: (_, __) => const SizedBox(height: 10),
+                            (!_onlyWorkMatched && rssState.isLoadingMore
+                                ? 1
+                                : 0),
+                        separatorBuilder: (_, __) => SizedBox(
+                          height: (widget.forceCompactListOnly &&
+                                  selectedDocId != null)
+                              ? 0
+                              : 10,
+                        ),
                         itemBuilder: (context, index) {
                           final effectiveItems = _onlyWorkMatched
                               ? _workMatchedFeedDocs
                               : rssState.items;
                           if (index >= effectiveItems.length) {
                             return Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 14),
+                              padding:
+                                  const EdgeInsets.symmetric(vertical: 14),
                               child: Center(
                                 child: SizedBox(
                                   width: 20,
@@ -1409,27 +1561,48 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
                             );
                           }
                           final doc = effectiveItems[index];
-                          return _RssStreamArticleCard(
-                            doc: doc,
-                            selected: doc.id == selectedDocId,
-                            palette: palette,
-                            glassScope: glassScope,
-                            onOpen: () => widget.onOpenDocument(doc),
-                            onMoveToInbox: () => ref
-                                .read(rssWorkspaceProvider.notifier)
-                                .moveFeedDocOptimistic(doc.id, 'new'),
-                            onMoveToLater: () => ref
-                                .read(rssWorkspaceProvider.notifier)
-                                .moveFeedDocOptimistic(doc.id, 'later'),
-                            onArchive: () => ref
-                                .read(rssWorkspaceProvider.notifier)
-                                .moveFeedDocOptimistic(doc.id, 'archive'),
-                          );
-                        },
-                      ),
+                          if (widget.forceCompactListOnly &&
+                              selectedDocId != null) {
+                            final nextSelected =
+                                index + 1 < effectiveItems.length &&
+                                    effectiveItems[index + 1].id ==
+                                        selectedDocId;
+                            final isLast = index == effectiveItems.length - 1;
+                            return ReadingCompanionArticleTile(
+                              key: ValueKey('rss_companion_${doc.id}'),
+                              doc: doc,
+                              isSelected: doc.id == selectedDocId,
+                              isDockedToReader: widget.isDockedSidebar,
+                              showBottomDivider: !nextSelected && !isLast,
+                              palette: palette,
+                              onTap: () => widget.onOpenDocument(doc),
+                              onMove: (loc) => ref
+                                  .read(rssWorkspaceProvider.notifier)
+                                  .moveFeedDocOptimistic(doc.id, loc),
+                            );
+                          }
+                            return _RssStreamArticleCard(
+                              doc: doc,
+                              selected: doc.id == selectedDocId,
+                              palette: palette,
+                              glassScope: glassScope,
+                              onOpen: () => widget.onOpenDocument(doc),
+                              onMoveToInbox: () => ref
+                                  .read(rssWorkspaceProvider.notifier)
+                                  .moveFeedDocOptimistic(doc.id, 'new'),
+                              onMoveToLater: () => ref
+                                  .read(rssWorkspaceProvider.notifier)
+                                  .moveFeedDocOptimistic(doc.id, 'later'),
+                              onArchive: () => ref
+                                  .read(rssWorkspaceProvider.notifier)
+                                  .moveFeedDocOptimistic(doc.id, 'archive'),
+                            );
+                          },
+                        ),
                     ),
         ),
       ],
+      ),
     );
   }
 }

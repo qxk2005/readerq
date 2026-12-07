@@ -1,6 +1,12 @@
 import 'dart:io';
-import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
+import 'dart:ui'
+    show
+        DisplayFeature,
+        DisplayFeatureState,
+        DisplayFeatureType,
+        PointerDeviceKind;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show Selectable;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,6 +27,7 @@ import 'package:readerq/ui/home/home_feed_view.dart';
 import 'package:readerq/ui/library/document_list_pane.dart';
 import 'package:readerq/ui/reader/duo_article_companion_cover.dart';
 import 'package:readerq/ui/reader/native_reading_pane.dart';
+import 'package:readerq/ui/reader/reading_companion_list.dart';
 import 'package:readerq/ui/settings/ai_model_combobox.dart';
 import 'package:readerq/ui/settings/settings_view.dart';
 import 'package:readerq/ui/settings/specialized_model_selectors.dart';
@@ -573,13 +580,18 @@ void main() {
     expect(find.textContaining('Wisereads 第168期独立中文阅读评论'), findsNothing);
     expect(find.textContaining('截断备注噪声文本'), findsNothing);
 
-    // Switch to 文库 tab and verify _FullDocumentCard also omits messy summary excerpts
+    // Switch to 文库 tab and verify Official Reader unified row strips raw URLs/notes
+    // while rendering cleaned summary prose, author, remaining reading time, and grey tag pills
     await tester.tap(find.text('文库').first);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 250));
     expect(find.textContaining('第1篇深度长标题测试'), findsWidgets);
     expect(find.textContaining('https://www.404media.co/manifestos'), findsNothing);
-    expect(find.textContaining('Wisereads 第168期独立中文阅读评论'), findsNothing);
+    expect(find.textContaining('截断备注噪声文本'), findsNothing);
+    expect(find.textContaining('Wisereads 第168期独立中文阅读评论'), findsWidgets);
+    expect(find.textContaining('Owen Zanzal'), findsWidgets);
+    expect(find.textContaining('3min left'), findsOneWidget);
+    expect(find.text('AI架构'), findsWidgets);
   });
 
   test(
@@ -3083,6 +3095,908 @@ void main() {
     expect(find.text('跨设备三通道实时连通看板'), findsOneWidget);
     expect(find.text('局域网与 Tailscale 专网网关配置'), findsOneWidget);
   });
+
+  testWidgets(
+      'NativeReadingPane supports one-sided 图+文 & 文+图 drag selection, 0ms mixed highlight badge, and OSS-upgraded image matching',
+      (WidgetTester tester) async {
+    const metaLine = '36 分钟';
+    const imgUrl = 'https://cdn.openrouter.ai/hero_openrouter.jpg';
+    const leadPara =
+        '在创办 OpenRouter 之前，Alex Atallah 最广为人知的身份，是 NFT 交易平台 OpenSea 的联合创始人。';
+    const tailPara = '如今，Alex 把这套经验带到了 OpenRouter，扮演模型生态总路由器。';
+    const plain = '$metaLine\n\n$leadPara\n\n$tailPara';
+
+    final leadStart = plain.indexOf(leadPara);
+    final tailStart = plain.indexOf(tailPara);
+
+    final bMeta = ArticleBlockModel(
+      kind: 'paragraph',
+      text: metaLine,
+      charStart: 0,
+      charEnd: metaLine.length,
+    );
+    final bHeroImg = ArticleBlockModel(
+      kind: 'image',
+      src: imgUrl,
+      alt: '',
+      charStart: metaLine.length + 1,
+      charEnd: metaLine.length + 2,
+    );
+    final bLead = ArticleBlockModel(
+      kind: 'paragraph',
+      text: leadPara,
+      charStart: leadStart,
+      charEnd: leadStart + leadPara.length,
+    );
+    final bTail = ArticleBlockModel(
+      kind: 'paragraph',
+      text: tailPara,
+      charStart: tailStart,
+      charEnd: plain.length,
+    );
+    final bTailImg = ArticleBlockModel(
+      kind: 'image',
+      src: 'https://cdn.openrouter.ai/router_arch.png',
+      alt: 'OpenRouter 多模型总路由架构',
+      charStart: plain.length,
+      charEnd: plain.length,
+    );
+
+    final blocks = [bMeta, bHeroImg, bLead, bTail, bTailImg];
+
+    // 1. One-sided `图片 + 下方半句文字` selection resolves exact partial text slice AND includes the leading image!
+    const partialLead = '在创办 OpenRouter 之前，Alex Atallah 最广为人知的身份';
+    final hitImgThenText =
+        DocumentHighlightAnchorMap.resolveSelectionAcrossAstBlocks(
+      blocks: blocks,
+      plainText: plain,
+      snippet: '\n![]($imgUrl)\n$partialLead',
+    );
+    expect(hitImgThenText.firstBlockIdx, equals(1));
+    expect(hitImgThenText.lastBlockIdx, equals(2));
+    expect(hitImgThenText.interleavedImages.length, equals(1));
+    expect(hitImgThenText.interleavedImages.first.src, equals(imgUrl));
+    expect(hitImgThenText.textStart, equals(leadStart));
+    expect(hitImgThenText.textEnd, equals(leadStart + partialLead.length));
+
+    // 2. One-sided `上方文字 + 下方图片` selection includes the trailing image!
+    final hitTextThenImg =
+        DocumentHighlightAnchorMap.resolveSelectionAcrossAstBlocks(
+      blocks: blocks,
+      plainText: plain,
+      snippet:
+          '$tailPara\n![OpenRouter 多模型总路由架构](https://cdn.openrouter.ai/router_arch.png)\n',
+    );
+    expect(hitTextThenImg.firstBlockIdx, equals(3));
+    expect(hitTextThenImg.lastBlockIdx, equals(4));
+    expect(hitTextThenImg.interleavedImages.length, equals(1));
+    expect(
+      hitTextThenImg.interleavedImages.first.src,
+      equals('https://cdn.openrouter.ai/router_arch.png'),
+    );
+
+    // 3. Even after silent background OSS upload rewrites the image URL to `-src<fnv1a>-`,
+    //    `DocumentHighlightAnchorMap.resolveForContent` still lights up BOTH the image card and the text!
+    final fpHex = DocumentHighlightAnchorMap.fnv1a32Hex(imgUrl);
+    final ossRewrittenHl = HighlightItem(
+      id: 'hl_mixed_oss_1',
+      documentId: 'doc_openrouter',
+      text:
+          '![](https://qq-markdown-images.oss-cn-guangzhou.aliyuncs.com/readerq/highlights/2026-src$fpHex-hero.jpg)\n\n$partialLead',
+      note: 'OpenRouter 创业背景图文摘录',
+      color: 'yellow',
+      locationStart: bHeroImg.charStart,
+      locationEnd: leadStart + partialLead.length,
+      createdAt: '2026-12-07T06:00:00Z',
+      tags: const [],
+    );
+    final resolvedMap = DocumentHighlightAnchorMap.resolveForContent(
+      plainText: plain,
+      blocks: blocks,
+      highlights: [ossRewrittenHl],
+    );
+    expect(resolvedMap.rangesOverlappingBlock(bLead).length, equals(1));
+    expect(
+      resolvedMap.highlightForImageBlock(1, bHeroImg, [ossRewrittenHl])?.id,
+      equals('hl_mixed_oss_1'),
+    );
+
+    // 4. Live widget mouse drag from Image Card directly into the paragraph below selects BOTH and highlights in 0ms!
+    final seededDoc = DocumentFull(
+      meta: const DocumentMeta(
+        id: 'doc_openrouter',
+        title: '对话OpenRouter CEO：Harness 正在取代超级 App',
+        category: 'rss',
+        location: 'new',
+        wordCount: 820,
+        readingProgress: 0.1,
+        lastActivityAt: '2026-12-07T06:00:00Z',
+        highlightsCount: 0,
+        hasBody: true,
+        hasBlog: false,
+        hasSubtitles: false,
+        tags: [],
+      ),
+      plainText: plain,
+      blocks: blocks,
+      blogBlocks: const [],
+      highlights: const [],
+    );
+
+    await tester.binding.setSurfaceSize(const Size(1280, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    late _SeededActiveDocumentNotifier activeNotifier;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith((ref) async => const LibraryStats(
+                totalDocuments: 1,
+                totalHighlights: 0,
+                totalTags: 0,
+              )),
+          documentListProvider.overrideWith(
+              (ref) => _SeededDocumentListNotifier(ref, [seededDoc.meta])),
+          activeDocumentProvider.overrideWith((ref) {
+            activeNotifier = _SeededActiveDocumentNotifier(
+              ref,
+              {'doc_openrouter': seededDoc},
+            );
+            activeNotifier.selectDocument('doc_openrouter');
+            return activeNotifier;
+          }),
+        ],
+        child: const ReaderQApp(),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    final imgFinder = find.byKey(
+      ValueKey('selectable_img_${bHeroImg.charStart}_$imgUrl'),
+    );
+    expect(imgFinder, findsOneWidget);
+    final imgRect = tester.getRect(imgFinder);
+    final leadFinder = find.textContaining('在创办 OpenRouter 之前');
+    expect(leadFinder, findsOneWidget);
+    final leadRect = tester.getRect(leadFinder);
+
+    final dragGesture = await tester.startGesture(
+      imgRect.center,
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.pump();
+    for (var step = 1; step <= 6; step++) {
+      await dragGesture.moveTo(
+        Offset.lerp(imgRect.center, leadRect.center, step / 6)!,
+      );
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await dragGesture.up();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+
+    // Releasing the mouse drag automatically opens `_ReaderSelectionToolbar`!
+    final yellowDot =
+        find.byKey(const ValueKey('selection_toolbar_color_yellow'));
+    expect(yellowDot, findsOneWidget);
+    await tester.tap(yellowDot);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+
+    final savedHls = activeNotifier.state.doc!.highlights;
+    expect(savedHls.length, equals(1));
+    expect(savedHls.first.text, contains('![]($imgUrl)'));
+    expect(savedHls.first.text, contains('在创办 OpenRouter 之前'));
+    expect(find.text('图文融合已高亮 · 查看批注'), findsOneWidget);
+  });
+
+  testWidgets(
+      'Live 图文 drag selection: image lights up with text-selection color only after crossing its midline, and stays lit when fully spanned',
+      (WidgetTester tester) async {
+    const metaLine = '36 分钟 · 这是一段位于图片上方的元信息文字';
+    const imgUrl = 'https://cdn.openrouter.ai/hero_openrouter.jpg';
+    const leadPara =
+        '在创办 OpenRouter 之前，Alex Atallah 最广为人知的身份，是 NFT 交易平台 OpenSea 的联合创始人。';
+    const plain = '$metaLine\n$leadPara';
+    final leadStart = plain.indexOf(leadPara);
+    final blocks = [
+      ArticleBlockModel(
+        kind: 'paragraph',
+        text: metaLine,
+        charStart: 0,
+        charEnd: metaLine.length,
+      ),
+      ArticleBlockModel(
+        kind: 'image',
+        src: imgUrl,
+        alt: '',
+        charStart: metaLine.length + 1,
+        charEnd: metaLine.length + 1,
+      ),
+      ArticleBlockModel(
+        kind: 'paragraph',
+        text: leadPara,
+        charStart: leadStart,
+        charEnd: plain.length,
+      ),
+    ];
+    final seededDoc = DocumentFull(
+      meta: const DocumentMeta(
+        id: 'doc_probe',
+        title: '图文拖选探针',
+        category: 'rss',
+        location: 'new',
+        wordCount: 120,
+        readingProgress: 0.0,
+        lastActivityAt: '2026-12-07T06:00:00Z',
+        highlightsCount: 0,
+        hasBody: true,
+        hasBlog: false,
+        hasSubtitles: false,
+        tags: [],
+      ),
+      plainText: plain,
+      blocks: blocks,
+      blogBlocks: const [],
+      highlights: const [],
+    );
+
+    await tester.binding.setSurfaceSize(const Size(1280, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith((ref) async => const LibraryStats(
+                totalDocuments: 1,
+              )),
+          documentListProvider.overrideWith(
+              (ref) => _SeededDocumentListNotifier(ref, [seededDoc.meta])),
+          activeDocumentProvider.overrideWith((ref) {
+            final n = _SeededActiveDocumentNotifier(
+              ref,
+              {'doc_probe': seededDoc},
+            );
+            n.selectDocument('doc_probe');
+            return n;
+          }),
+        ],
+        child: const ReaderQApp(),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    final imgFinder = find.byKey(
+      ValueKey('selectable_img_${metaLine.length + 1}_$imgUrl'),
+    );
+    expect(imgFinder, findsOneWidget);
+    final imgSelectable = tester
+        .renderObjectList(find.descendant(
+          of: imgFinder,
+          matching: find.byWidgetPredicate((_) => true),
+        ))
+        .whereType<Selectable>()
+        .first;
+
+    final imgRect = tester.getRect(imgFinder);
+    final metaRect = tester.getRect(find.textContaining('36 分钟'));
+    final leadRect = tester.getRect(find.textContaining('在创办 OpenRouter 之前'));
+    final from = metaRect.centerLeft + const Offset(6, 0);
+
+    Future<void> dragTo(TestGesture g, Offset start, Offset target) async {
+      for (var step = 1; step <= 6; step++) {
+        await g.moveTo(Offset.lerp(start, target, step / 6)!);
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+    }
+
+    final g = await tester.startGesture(from, kind: PointerDeviceKind.mouse);
+    await tester.pump();
+
+    // 1. Drag edge only brushes the image's upper quarter -> image NOT selected yet
+    final upperQuarter = Offset(imgRect.center.dx, imgRect.top + imgRect.height * 0.25);
+    await dragTo(g, from, upperQuarter);
+    expect(imgSelectable.value.hasSelection, isFalse);
+
+    // 2. Cross the vertical midline -> whole image lights up live (before release!)
+    final lowerThird = Offset(imgRect.center.dx, imgRect.top + imgRect.height * 0.68);
+    await dragTo(g, upperQuarter, lowerThird);
+    expect(imgSelectable.value.hasSelection, isTrue);
+
+    // 3. Back above the midline -> deselects again
+    await dragTo(g, lowerThird, upperQuarter);
+    expect(imgSelectable.value.hasSelection, isFalse);
+
+    // 4. Fully span text-above -> text-below -> selected, and stays selected after release
+    await dragTo(g, upperQuarter, leadRect.center);
+    expect(imgSelectable.value.hasSelection, isTrue);
+    await g.up();
+    await tester.pump();
+    expect(imgSelectable.value.hasSelection, isTrue);
+    await tester.pump(const Duration(milliseconds: 600));
+  });
+
+  testWidgets(
+      'Home reading mode hides weekday/masterpiece header, renders thumbnail+title companion list flush-merged with right reading paper, and toggles Codex noise purification',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1360, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const doc1Meta = DocumentMeta(
+      id: 'woshipm_doc_1',
+      sourceUrl: 'https://www.woshipm.com/ai/612345.html',
+      siteName: 'woshipm.com',
+      title: '对话OpenRouter CEO：Harness 正在取代超级 App，未来所有软件都只是 Agent 的后台工具',
+      author: 'Z Finance',
+      summary: '深入访谈 OpenRouter 联合创始人，拆解多模型路由、Agent 基础设施与模型竞争格局。',
+      category: 'article',
+      location: 'new',
+      wordCount: 987,
+      readingTime: '4 mins',
+      readingProgress: 0.1,
+      lastActivityAt: '2026-12-07T00:00:00Z',
+      highlightsCount: 2,
+      hasBody: true,
+      hasBlog: false,
+      hasSubtitles: false,
+      tags: ['AI', '智能路由'],
+    );
+    const doc2Meta = DocumentMeta(
+      id: 'doc_clean_2',
+      sourceUrl: 'https://every.to/chain-of-thought/software-ate-the-world',
+      siteName: 'every.to',
+      title: '软件曾吞噬世界，如今却快要饿死',
+      author: 'Andrew Wilkinson',
+      summary: '从功能商品化与 AI 入口重构出发，分析软件行业利润池迁移趋势。',
+      category: 'article',
+      location: 'new',
+      wordCount: 1500,
+      readingTime: '6 mins',
+      readingProgress: 0.0,
+      lastActivityAt: '2026-12-06T00:00:00Z',
+      highlightsCount: 0,
+      hasBody: true,
+      hasBlog: false,
+      hasSubtitles: false,
+      tags: ['商业模式', 'AI趋势', '软件经济'],
+    );
+
+    const p1 = '在创办 OpenRouter 之前，Alex Atallah 最广为人知的身份是 OpenSea 联合创始人。';
+    const p2 = '软件行业正在经历前所未有的估值重构。';
+    final seededFull = DocumentFull(
+      meta: doc1Meta,
+      plainText: p1,
+      blocks: const [
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: p1,
+          charStart: 0,
+          charEnd: p1.length,
+        ),
+      ],
+      blogBlocks: const [],
+      highlights: const [],
+      hasNoiseHint: false,
+      cleanedRemovedCount: 18,
+    );
+    final seededFull2 = DocumentFull(
+      meta: doc2Meta,
+      plainText: p2,
+      blocks: const [
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: p2,
+          charStart: 0,
+          charEnd: p2.length,
+        ),
+      ],
+      blogBlocks: const [],
+      highlights: const [],
+    );
+
+    late _SeededActiveDocumentNotifier activeNotifier;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith(
+            (ref) async => const LibraryStats(
+              totalDocuments: 2,
+              totalHighlights: 2,
+              totalTags: 0,
+            ),
+          ),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, const [doc1Meta, doc2Meta]),
+          ),
+          activeDocumentProvider.overrideWith((ref) {
+            activeNotifier = _SeededActiveDocumentNotifier(
+              ref,
+              {
+                'woshipm_doc_1': seededFull,
+                'doc_clean_2': seededFull2,
+              },
+            );
+            return activeNotifier;
+          }),
+        ],
+        child: const MediaQuery(
+          data: MediaQueryData(size: Size(1360, 900)),
+          child: ReaderQApp(),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    // 1. Before opening an article on `探索` (`home`), weekday & exhibition header are visible
+    expect(find.byType(HomeFeedView), findsOneWidget);
+    expect(find.textContaining('今天 · 星期'), findsOneWidget);
+
+    // 2. Open article -> weekday & masterpiece header hide; left pane switches to `HomeReadingCompanionPane`!
+    await activeNotifier.selectDocument('woshipm_doc_1');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    expect(find.byType(HomeFeedView), findsNothing);
+    expect(find.textContaining('今天 · 星期'), findsNothing);
+    expect(find.byKey(const ValueKey('home_reading_companion_pane')), findsOneWidget);
+    expect(find.byType(ReadingCompanionArticleTile), findsNWidgets(2));
+    // Cluttered dark `正在阅读` top pill removed in favor of calm elevated highlight card!
+    expect(find.text('正在阅读'), findsNothing);
+
+    // 3. Superhuman-style unified two-pane rounded reading sheet (`UnifiedTwoPaneReadingSheet`):
+    // - Both left header and right toolbar live inside ONE unified sheet with exact matching top/bottom Y
+    //   separated only by a 1px vertical hairline!
+    // - First article row starts strictly below the continuous horizontal header divider (`>= bottom + 2.0`).
+    // - Unselected rows are 100% cardless (zero `FrostedGlassSurface` boxes), while the selected row renders
+    //   a calm elevated warm-accent highlight block symmetrically inset inside the left pane!
+    final unifiedSheetFinder =
+        find.byKey(const ValueKey('unified_docked_reading_paper'));
+    expect(unifiedSheetFinder, findsOneWidget);
+    expect(
+      find.descendant(
+        of: unifiedSheetFinder,
+        matching: find.byKey(const ValueKey('home_reading_companion_pane')),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: unifiedSheetFinder,
+        matching: find.byKey(const ValueKey('frosted_reading_scroll_sheet')),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('home_reading_companion_pane')),
+        matching: find.byType(FrostedGlassSurface),
+      ),
+      findsNothing,
+    );
+
+    final leftHeaderRect = tester.getRect(
+      find.byKey(const ValueKey('home_companion_header_bar')),
+    );
+    final rightToolbarRect = tester.getRect(
+      find.byKey(const ValueKey('reader_sticky_toolbar')),
+    );
+    expect(leftHeaderRect.top, closeTo(rightToolbarRect.top, 0.5));
+    expect(leftHeaderRect.bottom, closeTo(rightToolbarRect.bottom, 0.5));
+    expect(leftHeaderRect.width, closeTo(420.0, 1.0));
+    expect(rightToolbarRect.left - leftHeaderRect.right, closeTo(1.0, 0.5));
+    // Official Readwise Reader elements inside unified compact 3-line rows:
+    // clean 1-line summary excerpt, author, remaining reading time, and budgeted inline tag pills!
+    expect(find.textContaining('深入访谈 OpenRouter 联合创始人'), findsOneWidget);
+    expect(find.textContaining('Z Finance'), findsWidgets);
+    expect(find.textContaining('4min left'), findsOneWidget);
+    expect(find.text('AI'), findsOneWidget);
+    expect(find.text('商业模式'), findsOneWidget);
+
+    final selectedSurfaceFinder =
+        find.byKey(const ValueKey('companion_selected_surface_woshipm_doc_1'));
+    final selectedSurfaceRect = tester.getRect(selectedSurfaceFinder);
+    final unselectedSurfaceFinder =
+        find.byKey(const ValueKey('companion_unselected_surface_doc_clean_2'));
+    final unselectedSurfaceRect = tester.getRect(unselectedSurfaceFinder);
+    // Reading progress bar sits INSIDE both selected & unselected cards (always visible, never hidden on active row!)
+    expect(
+      find.descendant(
+        of: selectedSurfaceFinder,
+        matching: find.byKey(const ValueKey('companion_progress_bar_woshipm_doc_1')),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: unselectedSurfaceFinder,
+        matching: find.byKey(const ValueKey('companion_progress_bar_doc_clean_2')),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      selectedSurfaceRect.top,
+      greaterThanOrEqualTo(rightToolbarRect.bottom + 2.0),
+    );
+    expect(selectedSurfaceRect.right, closeTo(leftHeaderRect.right - 8.0, 0.5));
+    expect(
+      unselectedSurfaceRect.right,
+      closeTo(leftHeaderRect.right - 8.0, 0.5),
+    );
+
+    final selectedContainer =
+        tester.widget<AnimatedContainer>(selectedSurfaceFinder);
+    final selectedDeco = selectedContainer.decoration! as BoxDecoration;
+    expect(selectedDeco.color, isNot(equals(Colors.transparent)));
+
+    final unselectedContainer =
+        tester.widget<AnimatedContainer>(unselectedSurfaceFinder);
+    final unselectedDeco = unselectedContainer.decoration! as BoxDecoration;
+    expect(unselectedDeco.color, equals(Colors.transparent));
+
+    // 3b. Compact 3-line height (<= 96px matching 54x54 cover) + 0.000px hover jitter
+    // + 400ms dwell floating preview card beside the hovered row!
+    final firstTileFinder =
+        find.byKey(const ValueKey('home_companion_woshipm_doc_1'));
+    final secondTileFinder =
+        find.byKey(const ValueKey('home_companion_doc_clean_2'));
+    final idleFirstRect = tester.getRect(firstTileFinder);
+    final idleSecondRect = tester.getRect(secondTileFinder);
+    final idleUnselectedSurfaceHeight = unselectedSurfaceRect.height;
+    expect(idleFirstRect.height, inInclusiveRange(104.0, 120.0));
+    expect(idleSecondRect.height, inInclusiveRange(104.0, 120.0));
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    await tester.pump();
+    await mouse.moveTo(idleSecondRect.center);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+
+    final hoveredSecondRect = tester.getRect(secondTileFinder);
+    final hoveredUnselectedSurfaceRect =
+        tester.getRect(unselectedSurfaceFinder);
+    expect(hoveredSecondRect.height, closeTo(idleSecondRect.height, 0.01));
+    expect(hoveredSecondRect.top, closeTo(idleSecondRect.top, 0.01));
+    expect(
+      hoveredUnselectedSurfaceRect.height,
+      closeTo(idleUnselectedSurfaceHeight, 0.01),
+    );
+    final hoveredContainer =
+        tester.widget<AnimatedContainer>(unselectedSurfaceFinder);
+    final hoveredDeco = hoveredContainer.decoration! as BoxDecoration;
+    expect(hoveredDeco.color, isNot(equals(Colors.transparent)));
+    expect(
+      find.byKey(const ValueKey('companion_hover_actions_doc_clean_2')),
+      findsOneWidget,
+    );
+    // Before 400ms dwell completes, preview popover MUST NOT flash during quick sweeps!
+    final previewCardFinder =
+        find.byKey(const ValueKey('companion_hover_preview_card_doc_clean_2'));
+    expect(previewCardFinder, findsNothing);
+
+    // After >= 400ms dwell, frosted hover preview card appears cleanly to the right of the tile
+    // with full metadata (word count, summary, tags) and STILL 0.000px list row jitter!
+    await tester.pump(const Duration(milliseconds: 220));
+    await tester.pump(const Duration(milliseconds: 180));
+    expect(previewCardFinder, findsOneWidget);
+    final previewRect = tester.getRect(previewCardFinder);
+    expect(previewRect.left, greaterThanOrEqualTo(hoveredSecondRect.right));
+    expect(
+      find.descendant(
+        of: previewCardFinder,
+        matching: find.textContaining('1.5k 字'),
+      ),
+      findsOneWidget,
+    );
+    // All unwrapped tags (including ones elided on the compact 1-line row) appear in full inside hover card!
+    expect(
+      find.descendant(
+        of: previewCardFinder,
+        matching: find.text('软件经济'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      tester.getRect(secondTileFinder).height,
+      closeTo(idleSecondRect.height, 0.01),
+    );
+
+    await mouse.moveTo(Offset.zero);
+    await mouse.removePointer();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 220));
+    expect(previewCardFinder, findsNothing);
+
+    // 3c. Switching selection between articles MUST also produce 0.000px vertical jitter!
+    await activeNotifier.selectDocument('doc_clean_2');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    final afterSelectFirstRect = tester.getRect(firstTileFinder);
+    final afterSelectSecondRect = tester.getRect(secondTileFinder);
+    expect(afterSelectFirstRect.height, closeTo(idleFirstRect.height, 0.01));
+    expect(afterSelectFirstRect.top, closeTo(idleFirstRect.top, 0.01));
+    expect(afterSelectSecondRect.height, closeTo(idleSecondRect.height, 0.01));
+    expect(afterSelectSecondRect.top, closeTo(idleSecondRect.top, 0.01));
+
+    // Switch back to `woshipm_doc_1` for noise-cleaning verification
+    await activeNotifier.selectDocument('woshipm_doc_1');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    // 4. Tap `净化正文` capsule -> switches to `已净 18 处` + shows inline purified banner; tap again toggles back!
+    final cleanBtn = find.byKey(const ValueKey('reader_clean_noise_btn'));
+    expect(cleanBtn, findsOneWidget);
+    expect(find.text('净化正文'), findsOneWidget);
+
+    await tester.tap(cleanBtn);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(activeNotifier.state.doc!.isCleaned, isTrue);
+    expect(find.text('已净 18 处'), findsOneWidget);
+    expect(find.byKey(const ValueKey('reader_inline_clean_banner')), findsOneWidget);
+
+    await tester.tap(cleanBtn);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(activeNotifier.state.doc!.isCleaned, isFalse);
+    expect(find.text('恢复纯净版'), findsOneWidget);
+  });
+
+  test('Highlight create/update/delete roll back optimistic state immediately on persistence failure', () async {
+    final existingHl = HighlightItem(
+      id: 'hl_existing_1',
+      documentId: 'doc_rollback_1',
+      text: 'Alex Atallah：同一个模型由不同服务商部署，效果也会明显不同。',
+      note: '原批注',
+      color: 'yellow',
+      locationStart: 0,
+      locationEnd: 33,
+      createdAt: '2026-12-07T09:00:00Z',
+      tags: const ['readerq'],
+    );
+    final meta = DocumentMeta(
+      id: 'doc_rollback_1',
+      title: '对话OpenRouter CEO',
+      author: 'Z Finance',
+      category: 'article',
+      location: 'new',
+      siteName: 'woshipm.com',
+      wordCount: 987,
+      readingTime: '4 mins',
+      createdAt: '2026-12-07T08:00:00Z',
+      readingProgress: 0.25,
+      highlightsCount: 1,
+      lastHighlightedAt: '2026-12-07T09:00:00Z',
+      lastActivityAt: '2026-12-07T09:00:00Z',
+      hasBody: true,
+      hasBlog: false,
+      hasSubtitles: false,
+      tags: const ['智能路由'],
+    );
+    final fullDoc = DocumentFull(
+      meta: meta,
+      plainText:
+          'Alex Atallah：同一个模型由不同服务商部署，效果也会明显不同。\n\nHarry Stebbings：一个Token并不等于另一个Token。\n\nAlex Atallah：我认同。OpenRouter会帮助用户发现更好的服务商。',
+      blocks: const [
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: 'Alex Atallah：同一个模型由不同服务商部署，效果也会明显不同。',
+          charStart: 0,
+          charEnd: 33,
+        ),
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: 'Harry Stebbings：一个Token并不等于另一个Token。',
+          charStart: 35,
+          charEnd: 70,
+        ),
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: 'Alex Atallah：我认同。OpenRouter会帮助用户发现更好的服务商。',
+          charStart: 72,
+          charEnd: 112,
+        ),
+      ],
+      blogBlocks: const [],
+      highlights: [existingHl],
+    );
+
+    final container = ProviderContainer(
+      overrides: [
+        documentListProvider.overrideWith(
+          (ref) => _SeededDocumentListNotifier(ref, [meta]),
+        ),
+        activeDocumentProvider.overrideWith(
+          (ref) => _FailingBridgeActiveDocumentNotifier(
+            ref,
+            fullDoc,
+            failMethods: const {
+              'create_highlight',
+              'update_highlight',
+              'delete_highlight',
+            },
+          ),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    final notifier = container.read(activeDocumentProvider.notifier);
+
+    // 1. Failing createHighlight must roll back the optimistic highlight & restore highlightsCount to 1!
+    await expectLater(
+      () => notifier.createHighlight(
+        text: 'Harry Stebbings：一个Token并不等于另一个Token。\n\nAlex Atallah：我认同。OpenRouter会帮助用户发现更好的服务商。',
+        color: 'yellow',
+        locationStart: 35,
+        locationEnd: 112,
+      ),
+      throwsA(isA<StateError>()),
+    );
+    final afterCreateFail = container.read(activeDocumentProvider).doc!;
+    expect(afterCreateFail.highlights.length, 1);
+    expect(afterCreateFail.highlights.first.id, 'hl_existing_1');
+    expect(afterCreateFail.meta.highlightsCount, 1);
+    expect(
+      container.read(documentListProvider).items.first.highlightsCount,
+      1,
+    );
+
+    // 2. Failing updateHighlight must restore original note & color!
+    await expectLater(
+      () => notifier.updateHighlight(
+        highlightId: 'hl_existing_1',
+        note: '错误的新批注',
+        color: 'pink',
+        tags: const ['broken'],
+      ),
+      throwsA(isA<StateError>()),
+    );
+    final afterUpdateFail = container.read(activeDocumentProvider).doc!;
+    expect(afterUpdateFail.highlights.first.note, '原批注');
+    expect(afterUpdateFail.highlights.first.color, 'yellow');
+
+    // 3. Failing deleteHighlight must restore the highlight & highlightsCount!
+    await expectLater(
+      () => notifier.deleteHighlight('hl_existing_1'),
+      throwsA(isA<StateError>()),
+    );
+    final afterDeleteFail = container.read(activeDocumentProvider).doc!;
+    expect(afterDeleteFail.highlights.length, 1);
+    expect(afterDeleteFail.highlights.first.id, 'hl_existing_1');
+    expect(afterDeleteFail.meta.highlightsCount, 1);
+  });
+
+  testWidgets(
+      'BlockMarginWorkCapsule stays non-selectable in both collapsed and expanded states so multi-paragraph highlight skips green insight text',
+      (WidgetTester tester) async {
+    const blocks = [
+      ArticleBlockModel(
+        kind: 'paragraph',
+        text: 'Harry Stebbings：Fireworks的Lin曾纠正我：“一个Token并不等于另一个Token。”',
+        charStart: 0,
+        charEnd: 56,
+      ),
+      ArticleBlockModel(
+        kind: 'paragraph',
+        text: 'Alex Atallah：我认同。OpenRouter会帮助用户发现更好的服务商。',
+        charStart: 58,
+        charEnd: 99,
+      ),
+    ];
+    const annotation = BlockWorkAnnotationModel(
+      blockIndex: 1,
+      topicId: 'topic_routing',
+      topicTitle: '智能路由',
+      badgeLabel: '实验启发',
+      insight: '可以在基准评测里记录不同供应商的吞吐与首字延迟方差。',
+      quoteSnippet: 'Alex Atallah：我认同。',
+    );
+    final palette = ReaderPalette.of('sepia');
+
+    await tester.pumpWidget(
+      ProviderScope(
+        child: MaterialApp(
+          home: Scaffold(
+            body: SelectionArea(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(blocks[0].text),
+                  BlockMarginWorkCapsule(
+                    annotation: annotation,
+                    block: blocks[1],
+                    palette: palette,
+                  ),
+                  Text(blocks[1].text),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // Collapsed pill must live inside a SelectionContainer with registrar == null (SelectionContainer.disabled)
+    final pillFinder = find.text('实验启发 · 智能路由');
+    expect(pillFinder, findsOneWidget);
+    final disabledContainerFinder = find.ancestor(
+      of: pillFinder,
+      matching: find.byType(SelectionContainer),
+    );
+    expect(disabledContainerFinder, findsWidgets);
+    final collapsedContainer =
+        tester.widget<SelectionContainer>(disabledContainerFinder.first);
+    expect(collapsedContainer.registrar, isNull);
+
+    // Expand green insight box and verify its body text is ALSO excluded from SelectionArea
+    await tester.tap(pillFinder);
+    await tester.pumpAndSettle();
+    final insightBodyFinder =
+        find.text('可以在基准评测里记录不同供应商的吞吐与首字延迟方差。');
+    expect(insightBodyFinder, findsOneWidget);
+    final expandedDisabledContainer = tester.widget<SelectionContainer>(
+      find
+          .ancestor(
+            of: insightBodyFinder,
+            matching: find.byType(SelectionContainer),
+          )
+          .first,
+    );
+    expect(expandedDisabledContainer.registrar, isNull);
+
+    // Multi-paragraph selection concatenated across the skipped green capsule resolves cleanly
+    final resolved = DocumentHighlightAnchorMap.resolveSelectionAcrossAstBlocks(
+      blocks: blocks,
+      plainText: '${blocks[0].text}\n\n${blocks[1].text}',
+      snippet: '${blocks[0].text}${blocks[1].text}',
+    );
+    expect(resolved.firstBlockIdx, 0);
+    expect(resolved.lastBlockIdx, 1);
+    expect(resolved.start, 0);
+    expect(resolved.end, 99);
+  });
+}
+
+class _FailingBridgeActiveDocumentNotifier extends ActiveDocumentNotifier {
+  final Set<String> failMethods;
+  _FailingBridgeActiveDocumentNotifier(
+    super.ref,
+    DocumentFull initialDoc, {
+    required this.failMethods,
+  }) {
+    state = ActiveDocumentState(
+      selectedId: initialDoc.meta.id,
+      doc: initialDoc,
+      isLoadingBody: false,
+    );
+  }
+
+  @override
+  bool get isCoreBridgeReady => true;
+
+  @override
+  Future<dynamic> callCoreBridge(
+    String method,
+    Map<String, dynamic> payload,
+  ) async {
+    if (failMethods.contains(method)) {
+      throw StateError('constraint failed');
+    }
+    return const <dynamic>[];
+  }
 }
 
 class _SeededActiveDocumentNotifier extends ActiveDocumentNotifier {
@@ -3137,12 +4051,14 @@ class _SeededActiveDocumentNotifier extends ActiveDocumentNotifier {
   @override
   Future<void> updateHighlight({
     required String highlightId,
+    String? text,
     required String note,
     required String color,
     required List<String> tags,
   }) async {
     await super.updateHighlight(
       highlightId: highlightId,
+      text: text,
       note: note,
       color: color,
       tags: tags,
@@ -3160,6 +4076,37 @@ class _SeededActiveDocumentNotifier extends ActiveDocumentNotifier {
     if (cur != null) {
       _docs[cur.meta.id] = cur;
     }
+  }
+
+  @override
+  Future<DocumentFull?> cleanActiveArticleNoise({bool force = false}) async {
+    final cur = state.doc;
+    if (cur == null) return null;
+    final cleaned = cur.copyWith(
+      isCleaned: true,
+      hasCleanCache: true,
+      cleanInspected: true,
+      cleanedRemovedCount:
+          cur.cleanedRemovedCount > 0 ? cur.cleanedRemovedCount : 5,
+      cleanSummaryReason: '已剔除顶部站点导航栏与页脚备案信息',
+    );
+    _docs[cur.meta.id] = cleaned;
+    state = state.copyWith(
+      doc: cleaned,
+      isCleaningNoise: false,
+      cleaningStatusLabel: null,
+    );
+    return cleaned;
+  }
+
+  @override
+  Future<DocumentFull?> toggleActiveArticleCleanMode(bool active) async {
+    final cur = state.doc;
+    if (cur == null) return null;
+    final toggled = cur.copyWith(isCleaned: active);
+    _docs[cur.meta.id] = toggled;
+    state = state.copyWith(doc: toggled);
+    return toggled;
   }
 }
 

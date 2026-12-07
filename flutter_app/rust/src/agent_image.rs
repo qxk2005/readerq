@@ -238,6 +238,384 @@ async fn sync_custom_cover_profile_best_effort(db_path: &Path, settings: &AppSet
     }
 }
 
+/// Copies any PNG files produced during a live Codex chat turn (`$CODEX_HOME/generated_images/<thread_id>/*.png`)
+/// into `readerq_agent_sandbox/assets/`, uploads them to Aliyun OSS if configured, records them in `generated_assets`,
+/// and returns `Vec<GeneratedAsset>` ready to embed directly in `AgentMessage.generated_assets`.
+pub async fn materialize_exec_images_to_assets<F>(
+    db_path: &Path,
+    settings: &AppSettings,
+    doc_id: Option<&str>,
+    title_hint: &str,
+    prompt_hint: &str,
+    image_paths: &[std::path::PathBuf],
+    on_event: &mut F,
+) -> Vec<GeneratedAsset>
+where
+    F: FnMut(Value),
+{
+    let mut out = Vec::new();
+    if image_paths.is_empty() {
+        return out;
+    }
+    let Ok(sandbox_dir) = agent_sandbox_dir(db_path) else {
+        return out;
+    };
+    let assets_dir = sandbox_dir.join("assets");
+    let _ = std::fs::create_dir_all(&assets_dir);
+
+    let oss_ready = oss_config_from_settings(settings)
+        .ok()
+        .and_then(|cfg| build_http_client().ok().map(|c| (cfg, c)));
+
+    let clean_title = if title_hint.trim().is_empty() {
+        "Codex 智能体对话图解"
+    } else {
+        title_hint.trim()
+    };
+
+    for (idx, src_path) in image_paths.iter().enumerate() {
+        let Ok(bytes) = std::fs::read(src_path) else {
+            continue;
+        };
+        if bytes.len() < 4096 {
+            continue;
+        }
+        let asset_id = format!("asset_{}_{}", Utc::now().timestamp_micros(), idx);
+        let target_png = assets_dir.join(format!("{asset_id}.png"));
+        if std::fs::write(&target_png, &bytes).is_err() {
+            continue;
+        }
+
+        let mut oss_url: Option<String> = None;
+        if let Some((ref cfg, ref client)) = oss_ready {
+            let step_id = format!("chat_oss_sync_{idx}");
+            let running_step = AgentToolStep {
+                step_id: step_id.clone(),
+                tool_name: "oss_upload".to_string(),
+                label: "☁️ 正在同步对话高清图解至阿里云 OSS 图床…".to_string(),
+                status: "running".to_string(),
+                detail: String::new(),
+                duration_ms: None,
+            };
+            on_event(json!({ "event": "tool_step", "step": running_step }));
+            let t0 = Instant::now();
+            let obj_key = format!(
+                "{}/agent_assets/{}/{}.png",
+                cfg.path_prefix.trim_matches('/'),
+                doc_id.unwrap_or("global"),
+                asset_id
+            );
+            if let Ok(uploaded) = oss_put_bytes(client, cfg, &obj_key, "image/png", bytes).await {
+                oss_url = Some(uploaded.clone());
+                let done_step = AgentToolStep {
+                    step_id,
+                    tool_name: "oss_upload".to_string(),
+                    label: "☁️ 已同步高清图解至阿里云 OSS 图床".to_string(),
+                    status: "done".to_string(),
+                    detail: uploaded,
+                    duration_ms: Some(t0.elapsed().as_millis() as i64),
+                };
+                on_event(json!({ "event": "tool_step", "step": done_step }));
+            }
+        }
+
+        let item_title = if image_paths.len() > 1 {
+            format!("{clean_title} ({})", idx + 1)
+        } else {
+            clean_title.to_string()
+        };
+
+        let asset = GeneratedAsset {
+            id: asset_id,
+            document_id: doc_id.map(|s| s.to_string()),
+            highlight_id: None,
+            asset_type: "diagram".to_string(),
+            render_format: "bitmap".to_string(),
+            title: item_title,
+            prompt: prompt_hint.chars().take(600).collect(),
+            local_path: Some(target_png.display().to_string()),
+            oss_url,
+            svg_markup: None,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        if let Ok(conn) = open_db(db_path) {
+            let _ = insert_generated_asset(&conn, &asset);
+        }
+        out.push(asset);
+    }
+    out
+}
+
+/// Fast synchronous startup healer (<5ms): matches any historical assistant chat message where Codex
+/// invoked `imagegen` (`imagegen/SKILL.md` / `image_gen`) before same-turn asset mounting existed,
+/// copies the matching `$CODEX_HOME/generated_images/*/*.png` into ReaderQ's asset sandbox, and attaches it!
+pub fn heal_orphan_codex_chat_images_sync(db_path: &Path) {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let Ok(conn) = open_db(db_path) else {
+            return;
+        };
+        let mut orphan_rows: Vec<(
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT m.id, m.created_at, s.bound_doc_id, s.bound_doc_title, s.title
+             FROM agent_messages m
+             LEFT JOIN agent_sessions s ON s.id = m.session_id
+             WHERE m.role = 'assistant'
+               AND (m.generated_assets_json IS NULL OR m.generated_assets_json = '[]')
+               AND (m.tool_steps_json LIKE '%imagegen/SKILL.md%' OR m.tool_steps_json LIKE '%image_gen%')
+             ORDER BY m.created_at ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            }) {
+                for r in rows.flatten() {
+                    orphan_rows.push(r);
+                }
+            }
+        }
+        if orphan_rows.is_empty() {
+            return;
+        }
+
+        let codex_home = std::env::var("CODEX_HOME")
+            .ok()
+            .map(|s| std::path::PathBuf::from(s.trim()))
+            .filter(|p| p.exists())
+            .or_else(|| {
+                std::env::var("HOME")
+                    .or_else(|_| std::env::var("USERPROFILE"))
+                    .ok()
+                    .map(|h| std::path::PathBuf::from(h).join(".codex"))
+                    .filter(|p| p.exists())
+            });
+        let Some(ch) = codex_home else {
+            return;
+        };
+        let gen_root = ch.join("generated_images");
+        let Ok(subdirs) = std::fs::read_dir(&gen_root) else {
+            return;
+        };
+
+        let mut candidate_pngs: Vec<(i64, std::path::PathBuf)> = Vec::new();
+        for d in subdirs.flatten() {
+            let dp = d.path();
+            if !dp.is_dir() {
+                continue;
+            }
+            if let Ok(files) = std::fs::read_dir(&dp) {
+                for f in files.flatten() {
+                    let fp = f.path();
+                    if fp
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("png"))
+                        != Some(true)
+                    {
+                        continue;
+                    }
+                    let Ok(meta) = std::fs::metadata(&fp) else {
+                        continue;
+                    };
+                    if meta.len() < 4096 {
+                        continue;
+                    }
+                    if let Ok(mt) = meta.modified() {
+                        if let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH) {
+                            candidate_pngs.push((dur.as_secs() as i64, fp));
+                        }
+                    }
+                }
+            }
+        }
+        if candidate_pngs.is_empty() {
+            return;
+        }
+
+        let Ok(sandbox_dir) = agent_sandbox_dir(db_path) else {
+            return;
+        };
+        let assets_dir = sandbox_dir.join("assets");
+        let _ = std::fs::create_dir_all(&assets_dir);
+
+        let mut used_paths = std::collections::HashSet::new();
+        for (idx, (msg_id, created_at, bound_doc_id, bound_doc_title, sess_title)) in
+            orphan_rows.into_iter().enumerate()
+        {
+            let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&created_at) else {
+                continue;
+            };
+            let msg_sec = dt.timestamp();
+            let mut best: Option<(i64, std::path::PathBuf)> = None;
+            for (png_sec, p) in &candidate_pngs {
+                if used_paths.contains(p) {
+                    continue;
+                }
+                if *png_sec >= msg_sec - 180 && *png_sec <= msg_sec + 12 {
+                    let dist = (msg_sec - *png_sec).abs();
+                    if best.as_ref().map(|(d, _)| dist < *d).unwrap_or(true) {
+                        best = Some((dist, p.clone()));
+                    }
+                }
+            }
+            let Some((_, matched_png)) = best else {
+                continue;
+            };
+            let asset_id = format!("asset_rescued_{}_{}", msg_sec, idx);
+            let dst = assets_dir.join(format!("{asset_id}.png"));
+            if std::fs::copy(&matched_png, &dst).is_err() {
+                continue;
+            }
+            used_paths.insert(matched_png);
+
+            let title = bound_doc_title
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| sess_title.filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| "Codex 洞察示意图".to_string());
+
+            let asset = GeneratedAsset {
+                id: asset_id,
+                document_id: bound_doc_id,
+                highlight_id: None,
+                asset_type: "diagram".to_string(),
+                render_format: "bitmap".to_string(),
+                title,
+                prompt: "Codex 智能体对话配图".to_string(),
+                local_path: Some(dst.display().to_string()),
+                oss_url: None,
+                svg_markup: None,
+                created_at: created_at.clone(),
+            };
+            let _ = insert_generated_asset(&conn, &asset);
+            if let Ok(assets_json) = serde_json::to_string(&vec![asset]) {
+                let _ = conn.execute(
+                    "UPDATE agent_messages SET generated_assets_json = ?1 WHERE id = ?2",
+                    params![assets_json, msg_id],
+                );
+            }
+        }
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = db_path;
+    }
+}
+
+/// Async background pass that uploads any local-only `generated_assets` (`oss_url IS NULL`) to Aliyun OSS
+/// and backfills `oss_url` into both `generated_assets` and `agent_messages.generated_assets_json`.
+pub async fn heal_orphan_codex_chat_images_oss(db_path: &Path) {
+    heal_orphan_codex_chat_images_sync(db_path);
+    let (settings, pending_assets) = {
+        let Ok(conn) = open_db(db_path) else {
+            return;
+        };
+        let Ok(s) = get_settings(&conn) else {
+            return;
+        };
+        let mut rows_out: Vec<(String, Option<String>, String)> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, document_id, local_path
+             FROM generated_assets
+             WHERE (oss_url IS NULL OR oss_url = '')
+               AND local_path IS NOT NULL AND local_path != ''
+             ORDER BY created_at DESC
+             LIMIT 12",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for r in rows.flatten() {
+                    rows_out.push(r);
+                }
+            }
+        }
+        (s, rows_out)
+    };
+    if pending_assets.is_empty() {
+        return;
+    }
+    let (Ok(cfg), Ok(client)) = (oss_config_from_settings(&settings), build_http_client()) else {
+        return;
+    };
+
+    let mut any_uploaded = false;
+    for (asset_id, doc_id, local_path) in pending_assets {
+        let Ok(bytes) = std::fs::read(&local_path) else {
+            continue;
+        };
+        if bytes.len() < 4096 {
+            continue;
+        }
+        let obj_key = format!(
+            "{}/agent_assets/{}/{}.png",
+            cfg.path_prefix.trim_matches('/'),
+            doc_id.as_deref().unwrap_or("global"),
+            asset_id
+        );
+        let Ok(uploaded_url) = oss_put_bytes(&client, &cfg, &obj_key, "image/png", bytes).await
+        else {
+            continue;
+        };
+        any_uploaded = true;
+
+        if let Ok(conn) = open_db(db_path) {
+            let _ = conn.execute(
+                "UPDATE generated_assets SET oss_url = ?1 WHERE id = ?2",
+                params![uploaded_url, asset_id],
+            );
+            let like_pat = format!("%\"{asset_id}\"%");
+            let mut msg_updates: Vec<(String, String)> = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, generated_assets_json FROM agent_messages WHERE generated_assets_json LIKE ?1",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![like_pat], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for (mid, raw_json) in rows.flatten() {
+                        if let Ok(mut arr) =
+                            serde_json::from_str::<Vec<GeneratedAsset>>(&raw_json)
+                        {
+                            for a in &mut arr {
+                                if a.id == asset_id {
+                                    a.oss_url = Some(uploaded_url.clone());
+                                }
+                            }
+                            if let Ok(updated_str) = serde_json::to_string(&arr) {
+                                msg_updates.push((mid, updated_str));
+                            }
+                        }
+                    }
+                }
+            }
+            for (mid, updated_str) in msg_updates {
+                let _ = conn.execute(
+                    "UPDATE agent_messages SET generated_assets_json = ?1 WHERE id = ?2",
+                    params![updated_str, mid],
+                );
+            }
+        }
+    }
+
+    if any_uploaded {
+        sync_custom_cover_profile_best_effort(db_path, &settings).await;
+    }
+}
+
 pub fn choose_render_format(_settings: &AppSettings, _asset_type: &str, _prompt: &str) -> String {
     "bitmap".to_string()
 }

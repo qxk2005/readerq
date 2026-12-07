@@ -1141,24 +1141,47 @@ class _BlockMarginWorkCapsuleState
                             ),
                           ),
                           InkWell(
-                            onTap: () {
-                              ReaderHaptics.confirmSuccess();
+                            onTap: () async {
                               final quote =
                                   block.readableSentence.trim().isNotEmpty
                                       ? block.readableSentence.trim()
                                       : annotation.quoteSnippet;
-                              ref
-                                  .read(activeDocumentProvider.notifier)
-                                  .createHighlight(
-                                    text: quote,
-                                    note:
-                                        '【课题共鸣 · ${annotation.topicTitle}】${annotation.insight}',
-                                    color: 'green',
-                                    locationStart: block.charStart,
-                                    locationEnd: block.charEnd,
-                                    tags: const ['work_insight'],
+                              try {
+                                await ref
+                                    .read(activeDocumentProvider.notifier)
+                                    .createHighlight(
+                                      text: quote,
+                                      note:
+                                          '【课题共鸣 · ${annotation.topicTitle}】${annotation.insight}',
+                                      color: 'green',
+                                      locationStart: block.charStart,
+                                      locationEnd: block.charEnd,
+                                      tags: const ['work_insight'],
+                                    );
+                                ReaderHaptics.confirmSuccess();
+                                if (!context.mounted) return;
+                                showSafeReaderToast(
+                                  context,
+                                  '✅ 已存为本篇翡翠绿划线批注',
+                                );
+                              } catch (e) {
+                                if (!context.mounted) return;
+                                final messenger =
+                                    ScaffoldMessenger.maybeOf(context);
+                                if (messenger != null) {
+                                  messenger.showSnackBar(
+                                    SnackBar(
+                                      content: Text('保存划线失败：$e'),
+                                      backgroundColor: palette.danger,
+                                      duration:
+                                          const Duration(milliseconds: 2500),
+                                      behavior: SnackBarBehavior.floating,
+                                    ),
                                   );
-                              showSafeReaderToast(context, '✅ 已存为本篇翡翠绿划线批注');
+                                } else {
+                                  showSafeReaderToast(context, '保存划线失败：$e');
+                                }
+                              }
                             },
                             child: const Padding(
                               padding: EdgeInsets.symmetric(

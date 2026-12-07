@@ -1267,7 +1267,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                           ),
                         ),
                         child: Text(
-                          'v2.0.4',
+                          'v2.0.5',
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w800,

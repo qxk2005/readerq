@@ -408,6 +408,7 @@ class FrostedReadingScrollSheet extends StatelessWidget {
   final EdgeInsetsGeometry margin;
   final BorderRadius borderRadius;
   final bool forceOpaqueInterior;
+  final bool backdropProvidedByParent;
   final Widget child;
 
   const FrostedReadingScrollSheet({
@@ -417,10 +418,21 @@ class FrostedReadingScrollSheet extends StatelessWidget {
     this.margin = EdgeInsets.zero,
     this.borderRadius = const BorderRadius.all(Radius.circular(22)),
     this.forceOpaqueInterior = false,
+    this.backdropProvidedByParent = false,
   });
 
   @override
   Widget build(BuildContext context) {
+    if (backdropProvidedByParent) {
+      return Padding(
+        padding: margin,
+        child: ClipRRect(
+          borderRadius: borderRadius,
+          child: RepaintBoundary(child: child),
+        ),
+      );
+    }
+
     final scope = MasterpieceGlassScope.of(context);
     if (!scope.enabled) {
       return ColoredBox(

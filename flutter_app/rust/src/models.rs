@@ -41,6 +41,36 @@ pub struct DocumentFull {
     pub blocks: Vec<ArticleBlock>,
     pub blog_blocks: Vec<ArticleBlock>,
     pub highlights: Vec<Highlight>,
+    #[serde(default)]
+    pub is_cleaned: bool,
+    #[serde(default)]
+    pub has_clean_cache: bool,
+    #[serde(default)]
+    pub cleaned_removed_count: usize,
+    #[serde(default)]
+    pub has_noise_hint: bool,
+    #[serde(default)]
+    pub clean_inspected: bool,
+    #[serde(default)]
+    pub clean_summary_reason: Option<String>,
+    #[serde(default)]
+    pub clean_engine_used: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CleanedBodySpec {
+    #[serde(default)]
+    pub remove_indices: Vec<usize>,
+    #[serde(default = "default_true_bool")]
+    pub active: bool,
+    #[serde(default)]
+    pub engine_used: String,
+    #[serde(default)]
+    pub summary_reason: String,
+    #[serde(default)]
+    pub raw_block_count: usize,
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -402,6 +432,10 @@ pub struct AppSettings {
     pub image_api_key: Option<String>,
     #[serde(default = "default_image_model")]
     pub image_model: String,
+    #[serde(default)]
+    pub agent_auto_visual: bool,
+    #[serde(default = "default_true_bool")]
+    pub auto_clean_article_noise: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

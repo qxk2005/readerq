@@ -24,7 +24,9 @@ import '../library/document_list_pane.dart';
 import '../reader/duo_article_companion_cover.dart';
 import '../reader/inspector_panels.dart';
 import '../reader/native_reading_pane.dart';
+import '../reader/reading_companion_list.dart';
 import '../reader/reading_more_grid_sheet.dart';
+import '../reader/unified_reading_paper.dart';
 import '../settings/settings_view.dart';
 import '../video/video_studio_pane.dart';
 import '../zen/zen_read_view.dart';
@@ -61,7 +63,7 @@ class AdaptiveWorkspaceShell extends ConsumerStatefulWidget {
 
 class _AdaptiveWorkspaceShellState
     extends ConsumerState<AdaptiveWorkspaceShell> {
-  double _docListWidth = 340.0;
+  double? _docListWidth;
   double _rightPaneWidth = 350.0;
   double? _liveUnfoldedReaderRatio;
   double _halfFoldedSessionDelta = 0.0;
@@ -1935,16 +1937,23 @@ class _AdaptiveWorkspaceShellState
     required double screenWidth,
     required VoidCallback? onBack,
     VoidCallback? onExpandSecondaryList,
+    bool dockedLeftListVisible = false,
+    bool backdropProvidedByParent = false,
   }) {
     final mq = MediaQuery.of(context);
     final isDesktopWindow = !kIsWeb &&
         (Platform.isMacOS || Platform.isWindows || Platform.isLinux) &&
         mq.padding.top == 0.0;
-    final sheetMargin = isDesktopWindow
-        ? const EdgeInsets.fromLTRB(8, 8, 8, 10)
-        : EdgeInsets.zero;
-    final sheetRadius =
-        isDesktopWindow ? BorderRadius.circular(20) : BorderRadius.zero;
+    final sheetMargin = backdropProvidedByParent
+        ? EdgeInsets.zero
+        : (isDesktopWindow
+            ? (dockedLeftListVisible && hasOpenArticle
+                ? const EdgeInsets.fromLTRB(0, 8, 8, 10)
+                : const EdgeInsets.fromLTRB(8, 8, 8, 10))
+            : EdgeInsets.zero);
+    final sheetRadius = backdropProvidedByParent
+        ? BorderRadius.zero
+        : (isDesktopWindow ? BorderRadius.circular(20) : BorderRadius.zero);
 
     final readerPane = NativeReadingPane(
       key: _sharedDuoReaderKey,
@@ -1959,6 +1968,7 @@ class _AdaptiveWorkspaceShellState
         isWebMode: duoViewMode == 'web',
         sheetMargin: sheetMargin,
         sheetBorderRadius: sheetRadius,
+        backdropProvidedByParent: backdropProvidedByParent,
         inspectorTab: rightTab,
         onCloseInspector: () =>
             ref.read(rightInspectorTabProvider.notifier).state = null,
@@ -1969,10 +1979,12 @@ class _AdaptiveWorkspaceShellState
       return readerPane;
     }
     return FrostedReadingScrollSheet(
+      key: const ValueKey('frosted_reading_scroll_sheet'),
       palette: palette,
       margin: sheetMargin,
       borderRadius: sheetRadius,
       forceOpaqueInterior: duoViewMode == 'web',
+      backdropProvidedByParent: backdropProvidedByParent,
       child: readerPane,
     );
   }
@@ -1997,10 +2009,20 @@ class _AdaptiveWorkspaceShellState
         (filter.navTab == 'home' && activeDoc.selectedId == null);
     final glassScope = MasterpieceGlassScope.of(context);
     final mq = MediaQuery.of(context);
+    final duoState = ref.watch(duoShellStateProvider);
     final showSecondaryDockedPane = !sidebarCollapsed &&
         !secondaryCollapsed &&
         !isFullStageTab &&
         screenWidth >= 760;
+    final hasOpenReadingDoc = activeDoc.selectedId != null &&
+        (activeDoc.doc != null ||
+            activeDoc.isLoadingBody ||
+            activeDoc.error != null);
+    final useUnifiedDockedPaper = showSecondaryDockedPane && hasOpenReadingDoc;
+    final headerMetrics = DockedReadingHeaderMetrics.compute(
+      mq: mq,
+      duoState: duoState,
+    );
     final expandSecondaryCb =
         (!sidebarCollapsed && secondaryCollapsed && screenWidth >= 760)
             ? () =>
@@ -2094,6 +2116,8 @@ class _AdaptiveWorkspaceShellState
                     screenWidth: screenWidth,
                     onBack: () => unawaited(_handleStepBack()),
                     onExpandSecondaryList: expandSecondaryCb,
+                    dockedLeftListVisible: showSecondaryDockedPane,
+                    backdropProvidedByParent: useUnifiedDockedPaper,
                   )
                 : RssFeedsWorkspaceView(
                     key: _sharedDuoFeedsKey,
@@ -2126,6 +2150,8 @@ class _AdaptiveWorkspaceShellState
                     screenWidth: screenWidth,
                     onBack: () => unawaited(_handleStepBack()),
                     onExpandSecondaryList: expandSecondaryCb,
+                    dockedLeftListVisible: showSecondaryDockedPane,
+                    backdropProvidedByParent: useUnifiedDockedPaper,
                   )
                 : HomeFeedView(
                     key: _sharedDuoHomeKey,
@@ -2144,10 +2170,7 @@ class _AdaptiveWorkspaceShellState
                 : _buildDesktopReadingStage(
                     context: context,
                     palette: palette,
-                    hasOpenArticle: activeDoc.selectedId != null &&
-                        (activeDoc.doc != null ||
-                            activeDoc.isLoadingBody ||
-                            activeDoc.error != null),
+                    hasOpenArticle: hasOpenReadingDoc,
                     rightTab: rightTab,
                     duoViewMode: duoViewMode,
                     isTabletop: isTabletop,
@@ -2156,6 +2179,8 @@ class _AdaptiveWorkspaceShellState
                         ? () => unawaited(_handleStepBack())
                         : null,
                     onExpandSecondaryList: expandSecondaryCb,
+                    dockedLeftListVisible: showSecondaryDockedPane,
+                    backdropProvidedByParent: useUnifiedDockedPaper,
                   ),
           },
         ),
@@ -2176,57 +2201,83 @@ class _AdaptiveWorkspaceShellState
           ),
         Expanded(
           child: showSecondaryDockedPane
-              ? GallerySplitStage(
-                  palette: palette,
-                  fixedExtent: _docListWidth.clamp(180.0, screenWidth * 0.42),
-                  minExtent: 180.0,
-                  collapseTriggerExtent: 184.0,
-                  onCollapseRequested: () {
-                    ref.read(secondaryListCollapsedProvider.notifier).state =
-                        true;
-                  },
-                  gutterWidth: 0.0,
-                  topHitClearance: mq.padding.top + 54.0,
-                  bottomHitClearance: 20.0,
-                  handleKey: const ValueKey('desktop_doc_list_split_handle'),
-                  onDragDelta: (dx) {
-                    setState(() {
-                      _docListWidth =
-                          (_docListWidth + dx).clamp(180.0, screenWidth * 0.45);
-                    });
-                  },
-                  onDoubleTapReset: () {
-                    setState(() => _docListWidth = 340.0);
-                  },
-                  firstChild: switch (filter.navTab) {
-                    'home' => HomeFeedView(
-                        key: _sharedDuoHomeKey,
-                        compactTopPadding: true,
-                        onOpenDocument: (d) => ref
-                            .read(activeDocumentProvider.notifier)
-                            .selectDocument(d.id),
-                      ),
-                    'feeds' => RssFeedsWorkspaceView(
-                        key: _sharedDuoFeedsKey,
-                        forceCompactListOnly: true,
-                        isDockedSidebar: true,
-                        onOpenDocument: (d) => ref
-                            .read(activeDocumentProvider.notifier)
-                            .selectDocument(d.id),
-                      ),
-                    _ => DocumentListPane(
-                        key: _sharedDuoLibraryKey,
-                        isDockedSidebar: true,
-                        onCollapsePane: () => ref
-                            .read(secondaryListCollapsedProvider.notifier)
-                            .state = true,
-                        onDocumentSelected: (d) => ref
-                            .read(activeDocumentProvider.notifier)
-                            .selectDocument(d.id),
-                      ),
-                  },
-                  secondChild: mainColumn,
-                )
+              ? () {
+                  final defaultDocListWidth =
+                      screenWidth >= 1200 ? 420.0 : 360.0;
+                  final activeDocListWidth =
+                      (_docListWidth ?? defaultDocListWidth)
+                          .clamp(180.0, screenWidth * 0.48);
+                  final splitStage = GallerySplitStage(
+                    palette: palette,
+                    fixedExtent: activeDocListWidth,
+                    minExtent: 180.0,
+                    collapseTriggerExtent: 184.0,
+                    onCollapseRequested: () {
+                      ref.read(secondaryListCollapsedProvider.notifier).state =
+                          true;
+                    },
+                    gutterWidth: useUnifiedDockedPaper ? 1.0 : 0.0,
+                    showVerticalHairline: useUnifiedDockedPaper,
+                    hideCapsuleUntilHover: useUnifiedDockedPaper,
+                    topHitClearance: mq.padding.top + 54.0,
+                    bottomHitClearance: 20.0,
+                    handleKey: const ValueKey('desktop_doc_list_split_handle'),
+                    onDragDelta: (dx) {
+                      setState(() {
+                        _docListWidth =
+                            ((_docListWidth ?? defaultDocListWidth) + dx)
+                                .clamp(180.0, screenWidth * 0.48);
+                      });
+                    },
+                    onDoubleTapReset: () {
+                      setState(() => _docListWidth = null);
+                    },
+                    firstChild: switch (filter.navTab) {
+                      'home' => HomeReadingCompanionPane(
+                          onOpenDocument: (d) => ref
+                              .read(activeDocumentProvider.notifier)
+                              .selectDocument(d.id),
+                          onCollapsePane: () => ref
+                              .read(secondaryListCollapsedProvider.notifier)
+                              .state = true,
+                        ),
+                      'feeds' => RssFeedsWorkspaceView(
+                          key: _sharedDuoFeedsKey,
+                          forceCompactListOnly: true,
+                          isDockedSidebar: true,
+                          onOpenDocument: (d) => ref
+                              .read(activeDocumentProvider.notifier)
+                              .selectDocument(d.id),
+                        ),
+                      _ => DocumentListPane(
+                          key: _sharedDuoLibraryKey,
+                          isDockedSidebar: true,
+                          onCollapsePane: () => ref
+                              .read(secondaryListCollapsedProvider.notifier)
+                              .state = true,
+                          onDocumentSelected: (d) => ref
+                              .read(activeDocumentProvider.notifier)
+                              .selectDocument(d.id),
+                        ),
+                    },
+                    secondChild: mainColumn,
+                  );
+
+                  if (!useUnifiedDockedPaper) {
+                    return splitStage;
+                  }
+                  return UnifiedTwoPaneReadingSheet(
+                    key: const ValueKey('unified_docked_reading_paper'),
+                    palette: palette,
+                    metrics: headerMetrics,
+                    forceOpaqueInterior:
+                        duoViewMode == 'web' && rightTab == null,
+                    child: DockedReadingPaperScope(
+                      metrics: headerMetrics,
+                      child: splitStage,
+                    ),
+                  );
+                }()
               : mainColumn,
         ),
         if (rightTab != null && screenWidth >= 980) ...[
@@ -2282,6 +2333,7 @@ class _DuoBookRightReadingStage extends StatelessWidget {
   final bool isWebMode;
   final EdgeInsetsGeometry sheetMargin;
   final BorderRadius sheetBorderRadius;
+  final bool backdropProvidedByParent;
 
   const _DuoBookRightReadingStage({
     required this.palette,
@@ -2292,6 +2344,7 @@ class _DuoBookRightReadingStage extends StatelessWidget {
     this.isWebMode = false,
     this.sheetMargin = EdgeInsets.zero,
     this.sheetBorderRadius = const BorderRadius.all(Radius.circular(22)),
+    this.backdropProvidedByParent = false,
   });
 
   @override
@@ -2325,6 +2378,7 @@ class _DuoBookRightReadingStage extends StatelessWidget {
       margin: sheetMargin,
       borderRadius: sheetBorderRadius,
       forceOpaqueInterior: isWebMode && !showInspector,
+      backdropProvidedByParent: backdropProvidedByParent,
       child: stackBody,
     );
   }

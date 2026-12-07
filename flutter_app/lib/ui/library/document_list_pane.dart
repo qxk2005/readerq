@@ -1,18 +1,18 @@
 import 'dart:async';
-import 'dart:io';
 
-import 'package:cached_network_image/cached_network_image.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 import 'package:super_sliver_list/super_sliver_list.dart';
 
 import '../../models/reader_models.dart';
+import '../../services/ios_duo_shell_service.dart';
 import '../../services/reader_haptics.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
+import '../reader/reading_companion_list.dart';
+import '../reader/unified_reading_paper.dart';
 
 /// 120Hz virtualized document list pane supporting both Rich Card (`full`) and
 /// 40px Compact Single-Row (`slim`) modes across 100,000+ Readwise articles.
@@ -39,6 +39,7 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
   final ListController _listController = ListController();
   Timer? _debounceTimer;
   bool _isEmptyingTrash = false;
+  bool _dockedSearchOpen = false;
 
   static const List<({String id, String label, IconData icon})> _locationPills =
       [
@@ -177,7 +178,11 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
     final isSlim = docListMode == 'slim';
     final glassScope = MasterpieceGlassScope.of(context);
     final mq = MediaQuery.of(context);
+    final duoState = ref.watch(duoShellStateProvider);
     final docked = widget.isDockedSidebar;
+    final isDockedReadingCompanion = docked && selectedDocId != null;
+    final headerMetrics = DockedReadingPaperScope.maybeOf(context)?.metrics ??
+        DockedReadingHeaderMetrics.compute(mq: mq, duoState: duoState);
     final topSearchInset =
         docked ? (mq.padding.top > 0 ? mq.padding.top + 8.0 : 12.0) : 10.0;
 
@@ -426,7 +431,13 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
     final mainListColumn = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (docked)
+        if (isDockedReadingCompanion)
+          _buildDockedReadingCompanionHeader(
+            palette: palette,
+            filter: filter,
+            metrics: headerMetrics,
+          )
+        else if (docked)
           headerControls
         else
           FrostedGlassSurface(
@@ -459,6 +470,16 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
       ],
     );
 
+    if (isDockedReadingCompanion) {
+      final inUnifiedSheet = DockedReadingPaperScope.maybeOf(context) != null;
+      return ColoredBox(
+        color: inUnifiedSheet
+            ? DockedReadingPaperScope.leftListSecondaryTint(palette)
+            : (glassScope.enabled ? Colors.transparent : palette.sidebarBg),
+        child: mainListColumn,
+      );
+    }
+
     if (docked) {
       return FrostedGlassSurface(
         palette: palette,
@@ -483,8 +504,22 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
       );
     }
 
+    if (glassScope.enabled) {
+      return FrostedGlassSurface(
+        palette: palette,
+        margin: EdgeInsets.zero,
+        borderRadius: BorderRadius.zero,
+        blurSigma: 26,
+        opacityBoost: 0.04,
+        showShadow: false,
+        customBorderColor: Colors.transparent,
+        borderWidth: 0,
+        child: mainListColumn,
+      );
+    }
+
     return ColoredBox(
-      color: glassScope.enabled ? Colors.transparent : palette.background,
+      color: palette.background,
       child: mainListColumn,
     );
   }
@@ -621,24 +656,36 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
       );
     }
 
+    final isReadingCompanionMode = selectedDocId != null;
+    final dockedToReader = widget.isDockedSidebar && isReadingCompanionMode;
+    final useSlimRows = isSlim && !isReadingCompanionMode;
+
     return CustomScrollView(
       controller: _scrollController,
       slivers: [
         SliverPadding(
           // Horizontal inset prevents 0px screen-edge gesture collisions on OPPO ColorOS & iPhone!
-          padding: EdgeInsets.fromLTRB(
-            8,
-            isSlim ? 4 : 8,
-            8,
-            (isSlim ? 14.0 : 22.0) + bottomInset,
-          ),
+          padding: useSlimRows
+              ? EdgeInsets.fromLTRB(
+                  8,
+                  4,
+                  8,
+                  14.0 + bottomInset,
+                )
+              : EdgeInsets.only(
+                  top: 6.0,
+                  bottom: 18.0 + bottomInset,
+                ),
           sliver: SuperSliverList.builder(
             listController: _listController,
-            extentEstimation: (index, _) => isSlim ? 42.0 : 138.0,
+            extentEstimation: (index, _) => useSlimRows ? 42.0 : 114.0,
             itemCount: listState.items.length,
             itemBuilder: (context, index) {
               final doc = listState.items[index];
               final isSelected = doc.id == selectedDocId;
+              final nextSelected = index + 1 < listState.items.length &&
+                  listState.items[index + 1].id == selectedDocId;
+              final isLast = index == listState.items.length - 1;
               void handleQuickMove(String loc) {
                 if (isSelected && (loc == 'archive' || loc == 'trash')) {
                   triageOpenDocument(
@@ -660,7 +707,7 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
                 }
               }
 
-              if (isSlim) {
+              if (useSlimRows) {
                 return _SlimDocumentRow(
                   key: ValueKey('slim_${doc.id}'),
                   doc: doc,
@@ -670,10 +717,14 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
                   onMove: handleQuickMove,
                 );
               }
-              return _FullDocumentCard(
+
+              return ReadingCompanionArticleTile(
                 key: ValueKey('full_${doc.id}'),
                 doc: doc,
                 isSelected: isSelected,
+                isDockedToReader: dockedToReader,
+                showBottomDivider: !nextSelected && !isLast,
+                showTrashAction: true,
                 palette: palette,
                 onTap: () => _handleSelectDocument(doc),
                 onTagTap: (tag) {
@@ -704,6 +755,143 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
           ),
         const SliverToBoxAdapter(child: SizedBox(height: 20)),
       ],
+    );
+  }
+
+  Widget _buildDockedReadingCompanionHeader({
+    required ReaderPalette palette,
+    required WorkspaceFilter filter,
+    required DockedReadingHeaderMetrics metrics,
+  }) {
+    final locMeta = switch (filter.location) {
+      'new' => (label: '收件箱', icon: LucideIcons.inbox),
+      'later' => (label: '稍后读', icon: LucideIcons.clock),
+      'archive' => (label: '归档', icon: LucideIcons.archive),
+      'trash' => (label: '垃圾箱', icon: LucideIcons.trash2),
+      'feed' => (label: '订阅流', icon: LucideIcons.rss),
+      _ => (label: '全部文库', icon: LucideIcons.layers),
+    };
+
+    return DockedReadingCompanionHeaderShell(
+      barKey: const ValueKey('library_companion_header_bar'),
+      palette: palette,
+      metrics: metrics,
+      child: Row(
+        children: [
+          if (_dockedSearchOpen || filter.search.isNotEmpty) ...[
+            Icon(LucideIcons.search, size: 14, color: palette.accent),
+            const SizedBox(width: 6),
+            Expanded(
+              child: TextField(
+                controller: _searchController,
+                focusNode: _searchFocusNode,
+                autofocus: _dockedSearchOpen,
+                onChanged: _onSearchChanged,
+                style: TextStyle(fontSize: 12.6, color: palette.textPrimary),
+                decoration: InputDecoration(
+                  isDense: true,
+                  border: InputBorder.none,
+                  hintText: '搜索标题、作者或标签…',
+                  hintStyle: TextStyle(fontSize: 12.2, color: palette.textMuted),
+                ),
+              ),
+            ),
+            InkWell(
+              onTap: () {
+                ReaderHaptics.lightTap();
+                _clearSearch();
+                setState(() => _dockedSearchOpen = false);
+              },
+              borderRadius: BorderRadius.circular(8),
+              child: Padding(
+                padding: const EdgeInsets.all(5),
+                child: Icon(LucideIcons.x, size: 14.5, color: palette.textMuted),
+              ),
+            ),
+          ] else ...[
+            Expanded(
+              child: PopupMenuButton<String>(
+                tooltip: '切换文库分区',
+                padding: EdgeInsets.zero,
+                onSelected: (loc) {
+                  ReaderHaptics.selectionTick();
+                  ref.read(workspaceFilterProvider.notifier).update(
+                        (s) => s.copyWith(location: loc),
+                      );
+                },
+                itemBuilder: (_) => const [
+                  PopupMenuItem(value: 'all', child: Text('全部文库')),
+                  PopupMenuItem(value: 'new', child: Text('收件箱')),
+                  PopupMenuItem(value: 'later', child: Text('稍后读')),
+                  PopupMenuItem(value: 'archive', child: Text('归档')),
+                  PopupMenuItem(value: 'trash', child: Text('垃圾箱')),
+                ],
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(locMeta.icon, size: 15, color: palette.accent),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        locMeta.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.8,
+                          fontWeight: FontWeight.w800,
+                          color: palette.textPrimary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 3),
+                    Icon(
+                      LucideIcons.chevronDown,
+                      size: 13,
+                      color: palette.textMuted,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Tooltip(
+              message: '搜索文库',
+              child: InkWell(
+                onTap: () {
+                  ReaderHaptics.lightTap();
+                  setState(() => _dockedSearchOpen = true);
+                },
+                borderRadius: BorderRadius.circular(8),
+                child: Padding(
+                  padding: const EdgeInsets.all(5),
+                  child: Icon(
+                    LucideIcons.search,
+                    size: 14.5,
+                    color: palette.textSecondary,
+                  ),
+                ),
+              ),
+            ),
+            if (widget.onCollapsePane != null) ...[
+              const SizedBox(width: 4),
+              Tooltip(
+                message: '收起左侧列表',
+                child: InkWell(
+                  onTap: widget.onCollapsePane,
+                  borderRadius: BorderRadius.circular(8),
+                  child: Padding(
+                    padding: const EdgeInsets.all(5),
+                    child: Icon(
+                      LucideIcons.panelLeftClose,
+                      size: 14.5,
+                      color: palette.textSecondary,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ],
+      ),
     );
   }
 
@@ -834,259 +1022,6 @@ class _ActiveFilterChip extends StatelessWidget {
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _FullDocumentCard extends StatefulWidget {
-  final DocumentMeta doc;
-  final bool isSelected;
-  final ReaderPalette palette;
-  final VoidCallback onTap;
-  final void Function(String tag) onTagTap;
-  final void Function(String targetLocation) onMove;
-
-  const _FullDocumentCard({
-    super.key,
-    required this.doc,
-    required this.isSelected,
-    required this.palette,
-    required this.onTap,
-    required this.onTagTap,
-    required this.onMove,
-  });
-
-  @override
-  State<_FullDocumentCard> createState() => _FullDocumentCardState();
-}
-
-class _FullDocumentCardState extends State<_FullDocumentCard> {
-  bool _isHovered = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final doc = widget.doc;
-    final palette = widget.palette;
-    final progress = doc.readingProgress.clamp(0.0, 1.0);
-
-    final metaParts = <String>[
-      doc.displayDomain,
-      if (doc.author != null && doc.author!.trim().isNotEmpty)
-        doc.author!.trim(),
-      doc.readingTime?.trim().isNotEmpty == true
-          ? doc.readingTime!.trim()
-          : (doc.wordCount > 0 ? '${(doc.wordCount / 260).ceil()} 分钟' : ''),
-    ].where((s) => s.isNotEmpty).toList();
-
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 7),
-      child: MouseRegion(
-        onEnter: (_) => setState(() => _isHovered = true),
-        onExit: (_) => setState(() => _isHovered = false),
-        child: FrostedGlassSurface(
-          palette: palette,
-          borderRadius: BorderRadius.circular(12),
-          blurSigma: 20,
-          opacityBoost: 0.03,
-          isSelected: widget.isSelected,
-          useElevatedTint: _isHovered && !widget.isSelected,
-          child: Material(
-            color: Colors.transparent,
-            borderRadius: BorderRadius.circular(12),
-            child: InkWell(
-              onTap: widget.onTap,
-              borderRadius: BorderRadius.circular(12),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 11, 12, 10),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            // Title + unread dot (up to 3 lines, no messy summary excerpt)
-                            Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                if (doc.location == 'new' && progress < 0.05)
-                                  Container(
-                                    width: 7,
-                                    height: 7,
-                                    margin:
-                                        const EdgeInsets.only(top: 6, right: 6),
-                                    decoration: BoxDecoration(
-                                      color: palette.accent,
-                                      shape: BoxShape.circle,
-                                    ),
-                                  ),
-                                Expanded(
-                                  child: Text(
-                                    doc.title,
-                                    maxLines: 3,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 14.5,
-                                      height: 1.34,
-                                      fontWeight: widget.isSelected
-                                          ? FontWeight.w700
-                                          : FontWeight.w600,
-                                      color: palette.textPrimary,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 5),
-                            Text(
-                              metaParts.join(' · '),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: palette.textMuted,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      _DocumentThumbnail(
-                        doc: doc,
-                        palette: palette,
-                        size: 62,
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-
-                  // Reading progress bar
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(99),
-                    child: LinearProgressIndicator(
-                      value: progress,
-                      minHeight: 3,
-                      backgroundColor: palette.border.withValues(alpha: 0.55),
-                      valueColor: AlwaysStoppedAnimation<Color>(
-                        progress >= 0.95 ? palette.success : palette.accent,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-
-                  // Bottom badges, tags, and quick move buttons
-                  Row(
-                    children: [
-                      if (doc.highlightsCount > 0) ...[
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: palette.highlightBg('yellow'),
-                            borderRadius: BorderRadius.circular(5),
-                          ),
-                          child: Text(
-                            '🖍️ ${doc.highlightsCount}',
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
-                              color: palette.textPrimary,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                      ],
-                      if (doc.hasBlog) ...[
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: palette.accentSoft,
-                            borderRadius: BorderRadius.circular(5),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                LucideIcons.sparkles,
-                                size: 10,
-                                color: palette.accent,
-                              ),
-                              const SizedBox(width: 3),
-                              Text(
-                                'AI 博客',
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: palette.accent,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                      ],
-                      Expanded(
-                        child: SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          physics: const NeverScrollableScrollPhysics(),
-                          child: Row(
-                            children: doc.tags.take(3).map((tag) {
-                              return Padding(
-                                padding: const EdgeInsets.only(right: 5),
-                                child: InkWell(
-                                  onTap: () => widget.onTagTap(tag),
-                                  borderRadius: BorderRadius.circular(4),
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 6,
-                                      vertical: 2,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: palette.surfaceElevated,
-                                      borderRadius: BorderRadius.circular(4),
-                                      border: Border.all(
-                                        color: palette.border,
-                                        width: 0.8,
-                                      ),
-                                    ),
-                                    child: Text(
-                                      '#$tag',
-                                      style: TextStyle(
-                                        fontSize: 10.5,
-                                        color: palette.textSecondary,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              );
-                            }).toList(),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      _QuickMoveActions(
-                        currentLocation: doc.location,
-                        palette: palette,
-                        compact: !_isHovered,
-                        onMove: widget.onMove,
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-              ),
-            ),
-          ),
-        ),
       ),
     );
   }
@@ -1259,11 +1194,6 @@ class _QuickMoveActions extends StatelessWidget {
         padding: EdgeInsets.zero,
         constraints: const BoxConstraints(minWidth: 132),
         color: palette.surface,
-        icon: Icon(
-          LucideIcons.ellipsis,
-          size: 15,
-          color: palette.textMuted,
-        ),
         onSelected: onMove,
         itemBuilder: (ctx) => [
           if (currentLocation != 'new')
@@ -1319,6 +1249,14 @@ class _QuickMoveActions extends StatelessWidget {
               ),
             ),
         ],
+        child: Padding(
+          padding: const EdgeInsets.all(5),
+          child: Icon(
+            LucideIcons.ellipsis,
+            size: 14,
+            color: palette.textMuted,
+          ),
+        ),
       );
     }
 
@@ -1383,143 +1321,6 @@ class _MiniActionIconButton extends StatelessWidget {
           child: Icon(icon, size: 14, color: color),
         ),
       ),
-    );
-  }
-}
-
-class _DocumentThumbnail extends StatelessWidget {
-  final DocumentMeta doc;
-  final ReaderPalette palette;
-  final double size;
-
-  const _DocumentThumbnail({
-    required this.doc,
-    required this.palette,
-    required this.size,
-  });
-
-  Map<String, String> _imageHeaders(String imgUrl) {
-    final lower = imgUrl.toLowerCase();
-    if (lower.contains('qpic.cn') || lower.contains('qq.com')) {
-      return const {'Referer': 'https://mp.weixin.qq.com/'};
-    }
-    if (lower.contains('zhimg.com') || lower.contains('zhihu.com')) {
-      return const {'Referer': 'https://www.zhihu.com/'};
-    }
-    if (lower.contains('hdslb.com') || lower.contains('bilibili.com')) {
-      return const {'Referer': 'https://www.bilibili.com/'};
-    }
-    return const {};
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final rawUrl = doc.imageUrl?.trim() ?? '';
-    final fallback = _MonogramCover(
-      title: doc.title,
-      domain: doc.displayDomain,
-      isVideo: doc.isVideo,
-      palette: palette,
-      size: size,
-    );
-
-    final isHttp = rawUrl.startsWith('http');
-    final isLocalFile =
-        !isHttp && !kIsWeb && rawUrl.isNotEmpty && File(rawUrl).existsSync();
-    if (!isHttp && !isLocalFile) {
-      return fallback;
-    }
-
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(9),
-      child: Stack(
-        children: [
-          if (isHttp)
-            CachedNetworkImage(
-              imageUrl: rawUrl,
-              httpHeaders: _imageHeaders(rawUrl),
-              width: size,
-              height: size,
-              fit: BoxFit.cover,
-              placeholder: (_, __) => fallback,
-              errorWidget: (_, __, ___) => fallback,
-            )
-          else
-            Image.file(
-              File(rawUrl),
-              width: size,
-              height: size,
-              fit: BoxFit.cover,
-            ),
-          if (doc.isVideo)
-            Positioned(
-              right: 4,
-              bottom: 4,
-              child: Container(
-                padding: const EdgeInsets.all(3),
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.68),
-                  borderRadius: BorderRadius.circular(5),
-                ),
-                child: const Icon(
-                  LucideIcons.play,
-                  size: 11,
-                  color: Colors.white,
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-class _MonogramCover extends StatelessWidget {
-  final String title;
-  final String domain;
-  final bool isVideo;
-  final ReaderPalette palette;
-  final double size;
-
-  const _MonogramCover({
-    required this.title,
-    required this.domain,
-    required this.isVideo,
-    required this.palette,
-    required this.size,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final clean = title.trim().isNotEmpty ? title.trim() : domain;
-    final glyph = clean.isNotEmpty ? String.fromCharCode(clean.runes.first) : 'R';
-
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            palette.accentSoft,
-            palette.surfaceElevated,
-          ],
-        ),
-        borderRadius: BorderRadius.circular(9),
-        border: Border.all(color: palette.border, width: 0.8),
-      ),
-      alignment: Alignment.center,
-      child: isVideo
-          ? Icon(LucideIcons.video, size: 20, color: palette.accent)
-          : Text(
-              glyph.toUpperCase(),
-              style: TextStyle(
-                fontSize: 19,
-                fontWeight: FontWeight.w700,
-                color: palette.accent,
-              ),
-            ),
     );
   }
 }

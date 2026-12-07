@@ -369,6 +369,13 @@ class DocumentFull {
   final List<ArticleBlockModel> blocks;
   final List<ArticleBlockModel> blogBlocks;
   final List<HighlightItem> highlights;
+  final bool isCleaned;
+  final bool hasCleanCache;
+  final int cleanedRemovedCount;
+  final bool hasNoiseHint;
+  final bool cleanInspected;
+  final String? cleanSummaryReason;
+  final String? cleanEngineUsed;
 
   const DocumentFull({
     required this.meta,
@@ -378,22 +385,48 @@ class DocumentFull {
     required this.blocks,
     required this.blogBlocks,
     required this.highlights,
+    this.isCleaned = false,
+    this.hasCleanCache = false,
+    this.cleanedRemovedCount = 0,
+    this.hasNoiseHint = false,
+    this.cleanInspected = false,
+    this.cleanSummaryReason,
+    this.cleanEngineUsed,
   });
+
+  bool get isCleanHeuristicFallback =>
+      (cleanEngineUsed ?? '').toLowerCase().contains('heuristic');
 
   DocumentFull copyWith({
     DocumentMeta? meta,
     String? blogMarkdown,
+    String? plainText,
+    List<ArticleBlockModel>? blocks,
     List<ArticleBlockModel>? blogBlocks,
     List<HighlightItem>? highlights,
+    bool? isCleaned,
+    bool? hasCleanCache,
+    int? cleanedRemovedCount,
+    bool? hasNoiseHint,
+    bool? cleanInspected,
+    String? cleanSummaryReason,
+    String? cleanEngineUsed,
   }) {
     return DocumentFull(
       meta: meta ?? this.meta,
       htmlContent: htmlContent,
       blogMarkdown: blogMarkdown ?? this.blogMarkdown,
-      plainText: plainText,
-      blocks: blocks,
+      plainText: plainText ?? this.plainText,
+      blocks: blocks ?? this.blocks,
       blogBlocks: blogBlocks ?? this.blogBlocks,
       highlights: highlights ?? this.highlights,
+      isCleaned: isCleaned ?? this.isCleaned,
+      hasCleanCache: hasCleanCache ?? this.hasCleanCache,
+      cleanedRemovedCount: cleanedRemovedCount ?? this.cleanedRemovedCount,
+      hasNoiseHint: hasNoiseHint ?? this.hasNoiseHint,
+      cleanInspected: cleanInspected ?? this.cleanInspected,
+      cleanSummaryReason: cleanSummaryReason ?? this.cleanSummaryReason,
+      cleanEngineUsed: cleanEngineUsed ?? this.cleanEngineUsed,
     );
   }
 
@@ -417,6 +450,13 @@ class DocumentFull {
               ?.map((h) => HighlightItem.fromJson(h as Map<String, dynamic>))
               .toList() ??
           const [],
+      isCleaned: j['is_cleaned'] == true,
+      hasCleanCache: j['has_clean_cache'] == true,
+      cleanedRemovedCount: (j['cleaned_removed_count'] as num?)?.toInt() ?? 0,
+      hasNoiseHint: j['has_noise_hint'] == true,
+      cleanInspected: j['clean_inspected'] == true,
+      cleanSummaryReason: j['clean_summary_reason'] as String?,
+      cleanEngineUsed: j['clean_engine_used'] as String?,
     );
   }
 }
@@ -760,6 +800,8 @@ class AppSettings {
   final String? imageBaseUrl;
   final String? imageApiKey;
   final String imageModel;
+  final bool agentAutoVisual;
+  final bool autoCleanArticleNoise;
 
   const AppSettings({
     this.readwiseToken,
@@ -831,6 +873,8 @@ class AppSettings {
     this.imageBaseUrl,
     this.imageApiKey,
     this.imageModel = 'gpt-image-1',
+    this.agentAutoVisual = false,
+    this.autoCleanArticleNoise = true,
   });
 
   List<String> get workWatchDirs {
@@ -934,6 +978,8 @@ class AppSettings {
       imageBaseUrl: imageBaseUrl,
       imageApiKey: imageApiKey,
       imageModel: imageModel,
+      agentAutoVisual: agentAutoVisual,
+      autoCleanArticleNoise: autoCleanArticleNoise,
     );
   }
 
@@ -1030,6 +1076,8 @@ class AppSettings {
       imageBaseUrl: j['image_base_url'] as String?,
       imageApiKey: j['image_api_key'] as String?,
       imageModel: (j['image_model'] as String?) ?? 'gpt-image-1',
+      agentAutoVisual: j['agent_auto_visual'] == true,
+      autoCleanArticleNoise: j['auto_clean_article_noise'] != false,
     );
   }
 }

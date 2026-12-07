@@ -44,7 +44,13 @@ class ReaderQApp extends ConsumerWidget {
         Locale('zh', 'CN'),
         Locale('en', 'US'),
       ],
-      home: const AdaptiveWorkspaceShell(),
+      home: const ScaffoldMessenger(
+        child: Scaffold(
+          backgroundColor: Colors.transparent,
+          resizeToAvoidBottomInset: false,
+          body: AdaptiveWorkspaceShell(),
+        ),
+      ),
     );
   }
 }
