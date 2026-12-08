@@ -7,7 +7,7 @@ import 'dart:ui'
         DisplayFeatureType,
         PointerDeviceKind;
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show Selectable;
+import 'package:flutter/rendering.dart' show RenderParagraph, Selectable;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -3346,6 +3346,128 @@ void main() {
     expect(savedHls.first.text, contains('在创办 OpenRouter 之前'));
     expect(find.text('图文融合已高亮 · 查看批注'), findsOneWidget);
   });
+
+  testWidgets(
+      'macOS mixed selection previews and saves only the selected text and image',
+      (WidgetTester tester) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 1020));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    const coverUrl = 'https://example.com/cover.png';
+    const figureUrl = 'https://example.com/figure.png';
+    const caption = 'Fusion API';
+    const intro = 'This introduction is outside the selection.';
+    const before = 'Skip this prefix. Start the excerpt here.';
+    const after = 'End the excerpt here. Skip this suffix.';
+    const plain = '$intro\n\n$before\n\n$after';
+
+    ArticleBlockModel paragraph(String text) => ArticleBlockModel(
+          kind: 'paragraph',
+          text: text,
+          charStart: plain.indexOf(text),
+          charEnd: plain.indexOf(text) + text.length,
+        );
+
+    final figureOffset = plain.indexOf(before) + before.length;
+    final doc = DocumentFull(
+      meta: const DocumentMeta(
+        id: 'mixed_selection',
+        title: 'Mixed selection',
+        category: 'article',
+        location: 'new',
+        wordCount: 40,
+        readingProgress: 0,
+        lastActivityAt: '',
+        highlightsCount: 0,
+        hasBody: true,
+        hasBlog: false,
+        hasSubtitles: false,
+        tags: [],
+      ),
+      plainText: plain,
+      blocks: [
+        const ArticleBlockModel(kind: 'image', src: coverUrl, alt: caption),
+        paragraph(intro),
+        paragraph(before),
+        ArticleBlockModel(
+          kind: 'image',
+          src: figureUrl,
+          alt: caption,
+          charStart: figureOffset,
+          charEnd: figureOffset,
+        ),
+        paragraph(after),
+      ],
+      blogBlocks: const [],
+      highlights: const [],
+    );
+
+    late _SeededActiveDocumentNotifier notifier;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, [doc.meta]),
+          ),
+          activeDocumentProvider.overrideWith((ref) {
+            notifier = _SeededActiveDocumentNotifier(ref, {doc.meta.id: doc});
+            notifier.selectDocument(doc.meta.id);
+            return notifier;
+          }),
+        ],
+        child: const ReaderQApp(),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    Offset beforeCharacter(String text, int index) {
+      final richText = find.byWidgetPredicate(
+        (widget) => widget is RichText && widget.text.toPlainText() == text,
+      );
+      final render = tester.renderObject<RenderParagraph>(richText);
+      final box = render.getBoxesForSelection(
+        TextSelection(baseOffset: index, extentOffset: index + 1),
+      ).single.toRect();
+      return render.localToGlobal(box.centerLeft + const Offset(0.1, 0));
+    }
+
+    final from = beforeCharacter(before, before.indexOf('Start'));
+    final to = beforeCharacter(after, after.indexOf(' Skip'));
+    final gesture =
+        await tester.startGesture(from, kind: PointerDeviceKind.mouse);
+    for (var step = 1; step <= 8; step++) {
+      await gesture.moveTo(Offset.lerp(from, to, step / 8)!);
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await gesture.up();
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pump();
+    await tester.tap(find.text('添加批注划线'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    const expected = 'Start the excerpt here.\n\n'
+        '![$caption]($figureUrl)\n\nEnd the excerpt here.';
+    final sheet = find.byKey(const ValueKey('create_highlight_bottom_sheet'));
+    final preview = tester.widget<NativeMarkdownView>(find.descendant(
+      of: sheet,
+      matching: find.byType(NativeMarkdownView),
+    ));
+    expect(preview.markdown, expected);
+
+    await tester.tap(find.text('保存划线'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final highlight = notifier.state.doc!.highlights.single;
+    expect(highlight.text, expected);
+    expect(highlight.locationStart, plain.indexOf('Start'));
+    expect(highlight.locationEnd, plain.indexOf(' Skip this suffix'));
+    expect(find.text('图文融合已高亮 · 查看批注'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 400));
+  }, variant: const TargetPlatformVariant({TargetPlatform.macOS}));
 
   testWidgets(
       'Live 图文 drag selection: image lights up with text-selection color only after crossing its midline, and stays lit when fully spanned',

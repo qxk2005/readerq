@@ -1071,48 +1071,24 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     int? textEnd,
   }) {
     final parts = <String>[];
-    int? firstTextIdx;
-    int? lastTextIdx;
-    for (var idx = firstBlockIdx; idx <= lastBlockIdx; idx++) {
-      if (idx < 0 || idx >= blocks.length) continue;
-      final b = blocks[idx];
-      if (b.kind != 'divider' &&
-          b.kind != 'image' &&
-          b.readableSentence.trim().isNotEmpty) {
-        firstTextIdx ??= idx;
-        lastTextIdx = idx;
-      }
-    }
-
     for (var idx = firstBlockIdx; idx <= lastBlockIdx; idx++) {
       if (idx < 0 || idx >= blocks.length) continue;
       final b = blocks[idx];
       if (b.kind == 'divider') continue;
       if (b.kind == 'image') {
         if (b.src.trim().isEmpty) continue;
-        final altClean = b.alt.trim();
-        parts.add('![$altClean](${b.src.trim()})');
+        parts.add(DocumentHighlightAnchorMap._imageMarkdown(b));
         continue;
       }
 
+      if (textStart == null || textEnd == null) continue;
       final rawTxt = b.readableSentence;
-      if (rawTxt.trim().isEmpty) continue;
-      String slice = rawTxt;
-      if (textStart != null &&
-          textEnd != null &&
-          (idx == firstTextIdx || idx == lastTextIdx)) {
-        final localStart = idx == firstTextIdx
-            ? (textStart - b.charStart).clamp(0, rawTxt.length)
-            : 0;
-        final localEnd = idx == lastTextIdx
-            ? (textEnd - b.charStart).clamp(0, rawTxt.length)
-            : rawTxt.length;
-        if (localEnd > localStart) {
-          slice = rawTxt.substring(localStart, localEnd);
-        }
-      }
-      final trimmed =
-          DocumentHighlightAnchorMap.trimAllUnicodeWhitespace(slice);
+      final localStart = (textStart - b.charStart).clamp(0, rawTxt.length);
+      final localEnd = (textEnd - b.charStart).clamp(0, rawTxt.length);
+      if (localEnd <= localStart) continue;
+      final trimmed = DocumentHighlightAnchorMap.trimAllUnicodeWhitespace(
+        rawTxt.substring(localStart, localEnd),
+      );
       if (trimmed.isEmpty) continue;
       if (b.kind == 'list_item') {
         final prefix = b.ordered ? '${b.listIndex}. ' : '- ';
@@ -1124,23 +1100,29 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     return parts.join('\n\n');
   }
 
-  /// Formats any live `SelectionArea` selection (including mixed `图+文` / `文+图` / `文+图+文`)
-  /// into clean Markdown for `复制` (Clipboard), `问 AI`, and `图解`.
   String _formatSelectionForClipboardOrAi(
     DocumentFull doc,
     String rawSelectedText, {
     bool isAiBlog = false,
+  }) =>
+      _captureSelection(doc, rawSelectedText, isAiBlog: isAiBlog).text;
+
+  /// Captures the quote and its offsets together for preview, saving and copy.
+  ({String text, int? start, int? end}) _captureSelection(
+    DocumentFull doc,
+    String rawSelectedText, {
+    required bool isAiBlog,
   }) {
     final clean = DocumentHighlightAnchorMap.trimAllUnicodeWhitespace(
       _stripWorkInsightFromSelection(rawSelectedText),
     );
-    if (clean.isEmpty) return '';
     final activeBlocks = isAiBlog ? doc.blogBlocks : doc.blocks;
     final resolved = _resolveSelectionAcrossBlocks(
       doc,
       clean,
       isAiBlog: isAiBlog,
     );
+    var quote = clean;
     if (resolved.interleavedImages.isNotEmpty &&
         resolved.firstBlockIdx != null &&
         resolved.lastBlockIdx != null) {
@@ -1151,13 +1133,13 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         textStart: resolved.textStart,
         textEnd: resolved.textEnd,
       );
-      if (mixed.trim().isNotEmpty) return mixed.trim();
+      if (mixed.isNotEmpty) quote = mixed;
     } else if (resolved.firstBlockIdx != null &&
         resolved.lastBlockIdx != null &&
         resolved.lastBlockIdx! > resolved.firstBlockIdx! &&
         resolved.start != null &&
         resolved.end != null) {
-      return _formatCleanMultiBlockSelection(
+      quote = _formatCleanMultiBlockSelection(
         blocks: activeBlocks,
         firstBlockIdx: resolved.firstBlockIdx!,
         lastBlockIdx: resolved.lastBlockIdx!,
@@ -1166,7 +1148,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         fallbackText: clean,
       );
     }
-    return clean;
+    return (text: quote, start: resolved.start, end: resolved.end);
   }
 
   /// Silently upgrades any external image URLs (`![alt](https://...)`) inside an already-created
@@ -1290,67 +1272,30 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     String color = 'yellow',
     bool? forceAiBlog,
   }) async {
-    final clean = DocumentHighlightAnchorMap.trimAllUnicodeWhitespace(
-      _stripWorkInsightFromSelection(rawSelectedText),
-    );
-    if (clean.isEmpty) return;
-
     final isAiBlog = forceAiBlog ?? (_viewMode == 'blog');
     final liveDoc = ref.read(activeDocumentProvider).doc ?? doc;
-    final activeBlocks = isAiBlog ? liveDoc.blogBlocks : liveDoc.blocks;
-    final resolved = _resolveSelectionAcrossBlocks(
+    final selection = _captureSelection(
       liveDoc,
-      clean,
+      rawSelectedText,
       isAiBlog: isAiBlog,
     );
-    String finalQuote = clean;
-
-    if (resolved.interleavedImages.isNotEmpty &&
-        resolved.firstBlockIdx != null &&
-        resolved.lastBlockIdx != null) {
-      final mixed = _assembleImmediateMixedMarkdown(
-        blocks: activeBlocks,
-        firstBlockIdx: resolved.firstBlockIdx!,
-        lastBlockIdx: resolved.lastBlockIdx!,
-        textStart: resolved.textStart,
-        textEnd: resolved.textEnd,
-      );
-      if (mixed.trim().isNotEmpty) {
-        finalQuote = mixed.trim();
-      }
-    } else if (resolved.firstBlockIdx != null &&
-        resolved.lastBlockIdx != null &&
-        resolved.lastBlockIdx! > resolved.firstBlockIdx! &&
-        resolved.start != null &&
-        resolved.end != null) {
-      finalQuote = _formatCleanMultiBlockSelection(
-        blocks: activeBlocks,
-        firstBlockIdx: resolved.firstBlockIdx!,
-        lastBlockIdx: resolved.lastBlockIdx!,
-        startOffset: resolved.textStart ?? resolved.start!,
-        endOffset: resolved.textEnd ?? resolved.end!,
-        fallbackText: clean,
-      );
-    }
-
-    if (!mounted) return;
-    final currentDoc = ref.read(activeDocumentProvider).doc ?? liveDoc;
+    if (selection.text.isEmpty || !mounted) return;
     if (openAnnotationDialog) {
       await _showCreateHighlightDialog(
-        doc: currentDoc,
-        quoteText: finalQuote,
-        startOffset: isAiBlog ? null : resolved.start,
-        endOffset: isAiBlog ? null : resolved.end,
+        doc: liveDoc,
+        quoteText: selection.text,
+        startOffset: isAiBlog ? null : selection.start,
+        endOffset: isAiBlog ? null : selection.end,
         initialColor: color,
         isAiBlog: isAiBlog,
       );
     } else {
       await _saveQuickHighlight(
-        doc: currentDoc,
-        text: finalQuote,
+        doc: liveDoc,
+        text: selection.text,
         color: color,
-        startOffset: isAiBlog ? null : resolved.start,
-        endOffset: isAiBlog ? null : resolved.end,
+        startOffset: isAiBlog ? null : selection.start,
+        endOffset: isAiBlog ? null : selection.end,
         isAiBlog: isAiBlog,
       );
     }
@@ -5105,6 +5050,9 @@ TextStyle _resolveBodyTextStyle(ReaderPalette palette, AppSettings settings) {
 class DocumentHighlightAnchorMap {
   static final RegExp _mdImageRe = RegExp(r'!\[([^\]]*)\]\(([^)]+)\)');
 
+  static String _imageMarkdown(ArticleBlockModel block) =>
+      '![${block.alt.trim()}](${block.src.trim()})';
+
   final List<({int start, int end, HighlightItem hl})> textRanges;
   final Map<int, HighlightItem> imageBlockHighlights;
 
@@ -5172,10 +5120,7 @@ class DocumentHighlightAnchorMap {
     ArticleBlockModel block,
     List<HighlightItem> rawHighlights,
   ) {
-    if (blockIndex != null) {
-      final byIdx = imageBlockHighlights[blockIndex];
-      if (byIdx != null) return byIdx;
-    }
+    if (blockIndex != null) return imageBlockHighlights[blockIndex];
     return matchStandaloneImageBlock(block, rawHighlights);
   }
 
@@ -5320,7 +5265,8 @@ class DocumentHighlightAnchorMap {
     List<int> charToBlockIdx,
   }) _buildNormalizedBlockStream(
     List<ArticleBlockModel> blocks, {
-    required bool includeImageAlt,
+    bool includeImageAlt = false,
+    bool includeImageMarkdown = false,
     bool includeListMarkers = false,
   }) {
     final normBuf = StringBuffer();
@@ -5357,16 +5303,20 @@ class DocumentHighlightAnchorMap {
       final b = blocks[bIdx];
       if (b.kind == 'divider') continue;
       if (b.kind == 'image') {
-        if (!includeImageAlt) continue;
-        final capText = trimAllUnicodeWhitespace(b.alt);
-        if (capText.isEmpty) continue;
+        final imageText = includeImageMarkdown && b.src.trim().isNotEmpty
+            ? _imageMarkdown(b)
+            : includeImageAlt
+                ? trimAllUnicodeWhitespace(b.alt)
+                : '';
+        if (imageText.isEmpty) continue;
         if (normBuf.isNotEmpty && !prevWasSpace) {
           normBuf.write(' ');
           charToDocOffset.add(b.charStart);
           charToBlockIdx.add(bIdx);
           prevWasSpace = true;
         }
-        appendStreamChars(capText, b.charStart, b.charStart, bIdx, fixedOffset: true);
+        appendStreamChars(imageText, b.charStart, b.charStart, bIdx,
+            fixedOffset: true);
         continue;
       }
 
@@ -5418,6 +5368,7 @@ class DocumentHighlightAnchorMap {
     required List<int> charToBlockIdx,
     required String normQuery,
     int? hintStart,
+    bool allowCoreFallback = true,
   }) {
     if (normQuery.isEmpty || fullNorm.isEmpty) return null;
 
@@ -5522,6 +5473,8 @@ class DocumentHighlightAnchorMap {
         );
       }
     }
+
+    if (!allowCoreFallback) return null;
 
     // 3. Alphanumeric + CJK core sequence fallback (handles bullet markers `•`/`1.`/`-`, fullwidth/halfwidth punctuation diffs, or inline math placeholders!)
     final coreStreamBuf = StringBuffer();
@@ -5634,69 +5587,22 @@ class DocumentHighlightAnchorMap {
       );
     }
 
-    final mdMatches = _mdImageRe.allMatches(clean).toList();
-    final explicitImgIndices = <int>[];
-    if (mdMatches.isNotEmpty) {
-      final mdUrls = mdMatches
-          .map((m) => (m.group(2) ?? '').trim())
-          .where((u) => u.isNotEmpty)
-          .toList();
-      final mdAlts = mdMatches
-          .map((m) => (m.group(1) ?? '').trim())
-          .where((a) => a.isNotEmpty)
-          .toList();
-      for (var bIdx = 0; bIdx < blocks.length; bIdx++) {
-        final b = blocks[bIdx];
-        if (b.kind != 'image' || b.src.trim().isEmpty) continue;
-        final fpToken = '-src${fnv1a32Hex(b.src)}-';
-        if (mdUrls.any((u) => u == b.src || u.contains(fpToken)) ||
-            (b.alt.trim().isNotEmpty && mdAlts.contains(b.alt.trim()))) {
-          explicitImgIndices.add(bIdx);
-        }
-      }
-    }
-
-    final textOnly =
-        trimAllUnicodeWhitespace(clean.replaceAll(_mdImageRe, ''));
-
-    // Pure image drag-selection (no surrounding text selected)
-    if (textOnly.isEmpty && explicitImgIndices.isNotEmpty) {
-      final firstB = explicitImgIndices.first;
-      final lastB = explicitImgIndices.last;
-      final imgs = <ArticleBlockModel>[
-        for (var k = firstB; k <= lastB; k++)
-          if (blocks[k].kind == 'image' && blocks[k].src.trim().isNotEmpty)
-            blocks[k],
-      ];
-      final sOff = blocks[firstB].charStart;
-      final eOff = math.max(blocks[lastB].charEnd, sOff + 1);
-      return (
-        start: sOff,
-        end: eOff,
-        textStart: null,
-        textEnd: null,
-        firstBlockIdx: firstB,
-        lastBlockIdx: lastB,
-        interleavedImages: imgs,
-      );
-    }
-
-    final normQuery = _normalizeQueryForStream(
-      textOnly.isNotEmpty ? textOnly : clean,
-    );
-    final hintOffset = explicitImgIndices.isNotEmpty
-        ? blocks[explicitImgIndices.first].charStart
-        : null;
-
+    // Keep the selected Markdown in the search stream. A caption can be shared
+    // by the cover and every figure, while the image URL and its position in the
+    // selected text identify the figure that was actually selected.
+    final hasImageMarkdown = _mdImageRe.hasMatch(clean);
+    final normQuery = _normalizeQueryForStream(clean);
     for (final cfg in const [
       (includeAlt: true, includeList: true),
       (includeAlt: false, includeList: true),
       (includeAlt: true, includeList: false),
       (includeAlt: false, includeList: false),
     ]) {
+      if (hasImageMarkdown && cfg.includeAlt) continue;
       final stream = _buildNormalizedBlockStream(
         blocks,
         includeImageAlt: cfg.includeAlt,
+        includeImageMarkdown: hasImageMarkdown,
         includeListMarkers: cfg.includeList,
       );
       final hit = _matchQueryAgainstStream(
@@ -5705,58 +5611,49 @@ class DocumentHighlightAnchorMap {
         charToDocOffset: stream.charToDocOffset,
         charToBlockIdx: stream.charToBlockIdx,
         normQuery: normQuery,
-        hintStart: hintOffset,
+        allowCoreFallback: !hasImageMarkdown,
       );
-      if (hit != null) {
-        var unionFirstB = hit.firstBlockIdx;
-        var unionLastB = hit.lastBlockIdx;
-        if (explicitImgIndices.isNotEmpty) {
-          // If an image URL repeats elsewhere in the document, bind only matched image blocks
-          // contiguous/nearest to the selected text span `[hit.firstBlockIdx..hit.lastBlockIdx]`!
-          for (final imgIdx in explicitImgIndices) {
-            if (imgIdx >= hit.firstBlockIdx - 4 &&
-                imgIdx <= hit.lastBlockIdx + 4) {
-              unionFirstB = math.min(unionFirstB, imgIdx);
-              unionLastB = math.max(unionLastB, imgIdx);
-            }
-          }
-          if (unionFirstB == hit.firstBlockIdx &&
-              unionLastB == hit.lastBlockIdx) {
-            unionFirstB = math.min(unionFirstB, explicitImgIndices.first);
-            unionLastB = math.max(unionLastB, explicitImgIndices.last);
-          }
+      if (hit == null) continue;
+
+      final firstBlock = blocks[hit.firstBlockIdx];
+      final lastBlock = blocks[hit.lastBlockIdx];
+      final imagesBetween = <ArticleBlockModel>[];
+      int? textStart;
+      int? textEnd;
+      for (var idx = hit.firstBlockIdx; idx <= hit.lastBlockIdx; idx++) {
+        final block = blocks[idx];
+        if (block.kind == 'image') {
+          if (block.src.trim().isNotEmpty) imagesBetween.add(block);
+        } else if (block.kind != 'divider') {
+          textStart ??= math.max(hit.start, block.charStart);
+          textEnd = math.min(hit.end, block.charEnd);
         }
-        final imagesBetween = <ArticleBlockModel>[];
-        for (var k = unionFirstB; k <= unionLastB; k++) {
-          if (blocks[k].kind == 'image' && blocks[k].src.trim().isNotEmpty) {
-            imagesBetween.add(blocks[k]);
-          }
-        }
-        final unionStart = math.min(hit.start, blocks[unionFirstB].charStart);
-        final unionEnd = math.max(
-          hit.end,
-          math.max(blocks[unionLastB].charEnd, unionStart + 1),
-        );
-        return (
-          start: unionStart,
-          end: unionEnd,
-          textStart: hit.start,
-          textEnd: hit.end,
-          firstBlockIdx: unionFirstB,
-          lastBlockIdx: unionLastB,
-          interleavedImages: imagesBetween,
-        );
       }
+
+      final start = hasImageMarkdown ? hit.start : firstBlock.charStart;
+      final end = hasImageMarkdown && lastBlock.kind != 'image'
+          ? hit.end
+          : math.max(hit.end, lastBlock.charEnd);
+      return (
+        start: start,
+        end: end,
+        textStart: textStart,
+        textEnd: textEnd,
+        firstBlockIdx: hit.firstBlockIdx,
+        lastBlockIdx: hit.lastBlockIdx,
+        interleavedImages: imagesBetween,
+      );
     }
 
-    final probeText = textOnly.isNotEmpty ? textOnly : clean;
-    final directIdx = plainText.indexOf(probeText);
+    // If the rendered selection cannot be anchored, callers keep the original
+    // selection payload for preview and saving.
+    final directIdx = plainText.indexOf(clean);
     if (directIdx >= 0) {
       return (
         start: directIdx,
-        end: directIdx + probeText.length,
+        end: directIdx + clean.length,
         textStart: directIdx,
-        textEnd: directIdx + probeText.length,
+        textEnd: directIdx + clean.length,
         firstBlockIdx: null,
         lastBlockIdx: null,
         interleavedImages: const [],
@@ -5834,6 +5731,8 @@ class DocumentHighlightAnchorMap {
       final cleanQuote =
           trimAllUnicodeWhitespace(hl.text.replaceAll(_mdImageRe, ''));
       final hintStart = allowLocationOffsetFallback ? hl.locationStart : null;
+      var imageRangeStart = hintStart;
+      var imageRangeEnd = allowLocationOffsetFallback ? hl.locationEnd : null;
 
       if (cleanQuote.isNotEmpty) {
         int? bestStart;
@@ -5924,87 +5823,75 @@ class DocumentHighlightAnchorMap {
 
         if (bestStart != null && bestEnd != null && bestEnd > bestStart) {
           resolvedRanges.add((start: bestStart, end: bestEnd, hl: hl));
+          imageRangeStart ??= bestStart;
+          imageRangeEnd ??= bestEnd;
 
-          // Mark images in mixed `图+文`, `文+图`, and `文+图+文` highlights (matching original URL, OSS `-src<fnv1a>-` fingerprint, stored offsets, and between-blocks!)
-          for (var bIdx = 0; bIdx < blocks.length; bIdx++) {
-            final b = blocks[bIdx];
-            if (b.kind != 'image' || b.src.isEmpty) continue;
-            final fpToken = '-src${fnv1a32Hex(b.src)}-';
-            final urlMatched = mdImages.isNotEmpty &&
-                (mdImages.any(
-                      (m) =>
-                          m.url == b.src ||
-                          m.url.contains(fpToken) ||
-                          (b.alt.trim().isNotEmpty && m.alt == b.alt.trim()),
-                    ) ||
-                    hl.text.contains(b.src) ||
-                    hl.text.contains(fpToken));
-            final betweenBlocks = firstMatchedBlock != null &&
-                lastMatchedBlock != null &&
-                bIdx >= firstMatchedBlock &&
-                bIdx <= lastMatchedBlock;
-            final betweenOffsets = allowLocationOffsetFallback &&
-                ((b.charStart >= bestStart && b.charStart < bestEnd) ||
-                    (rawS != null &&
-                        rawE != null &&
-                        b.charStart >= rawS &&
-                        b.charStart < rawE));
-            if (urlMatched || betweenBlocks || betweenOffsets) {
-              resolvedImages.putIfAbsent(bIdx, () => hl);
-            }
-          }
-        }
-      } else if (mdImages.isNotEmpty) {
-        // Standalone Image Highlight (original URL or OSS-rewritten `![alt](https://...oss...)`)
-        int? matchedIdx;
-        int? bestDist;
-
-        for (var bIdx = 0; bIdx < blocks.length; bIdx++) {
-          final b = blocks[bIdx];
-          if (b.kind != 'image' || b.src.isEmpty) continue;
-          final fpToken = '-src${fnv1a32Hex(b.src)}-';
-          if (mdImages.any((m) => m.url == b.src || m.url.contains(fpToken)) ||
-              hl.text.contains(b.src) ||
-              hl.text.contains(fpToken)) {
-            final dist =
-                hintStart != null ? (b.charStart - hintStart).abs() : bIdx;
-            if (bestDist == null || dist < bestDist) {
-              bestDist = dist;
-              matchedIdx = bIdx;
-            }
-          }
-        }
-
-        if (matchedIdx == null) {
-          for (var bIdx = 0; bIdx < blocks.length; bIdx++) {
-            final b = blocks[bIdx];
-            if (b.kind != 'image') continue;
-            final bAlt = b.alt.trim();
-            if (bAlt.isNotEmpty && mdImages.any((m) => m.alt == bAlt)) {
-              final dist =
-                  hintStart != null ? (b.charStart - hintStart).abs() : bIdx;
-              if (bestDist == null || dist < bestDist) {
-                bestDist = dist;
-                matchedIdx = bIdx;
+          // Older highlights can contain only text, with their images implied
+          // by captions or the selected range.
+          if (mdImages.isEmpty) {
+            for (var bIdx = 0; bIdx < blocks.length; bIdx++) {
+              final b = blocks[bIdx];
+              if (b.kind != 'image' || b.src.isEmpty) continue;
+              final betweenBlocks = firstMatchedBlock != null &&
+                  lastMatchedBlock != null &&
+                  bIdx >= firstMatchedBlock &&
+                  bIdx <= lastMatchedBlock;
+              final betweenOffsets = allowLocationOffsetFallback &&
+                  ((b.charStart >= bestStart && b.charStart < bestEnd) ||
+                      (rawS != null &&
+                          rawE != null &&
+                          b.charStart >= rawS &&
+                          b.charStart < rawE));
+              if (betweenBlocks || betweenOffsets) {
+                resolvedImages.putIfAbsent(bIdx, () => hl);
               }
             }
           }
         }
+      }
 
-        if (matchedIdx == null && hintStart != null) {
-          for (var bIdx = 0; bIdx < blocks.length; bIdx++) {
-            final b = blocks[bIdx];
-            if (b.kind != 'image') continue;
-            final dist = (b.charStart - hintStart).abs();
-            if (dist <= 24 && (bestDist == null || dist < bestDist)) {
-              bestDist = dist;
-              matchedIdx = bIdx;
-            }
+      final matchedImages = <int>{};
+      for (final image in mdImages) {
+        int? bestIndex;
+        var bestRank = 0;
+        int? bestDistance;
+        for (var idx = 0; idx < blocks.length; idx++) {
+          final block = blocks[idx];
+          if (block.kind != 'image' ||
+              block.src.trim().isEmpty ||
+              matchedImages.contains(idx)) {
+            continue;
+          }
+          final rangeStart = imageRangeStart;
+          final rangeEnd = imageRangeEnd ?? rangeStart;
+          final distance = rangeStart == null || rangeEnd == null
+              ? idx
+              : math.max(rangeStart - block.charStart,
+                  math.max(0, block.charStart - rangeEnd));
+          final urlMatches = image.url == block.src.trim() ||
+              image.url.contains('-src${fnv1a32Hex(block.src)}-');
+          final captionMatches =
+              image.alt.isNotEmpty && image.alt == block.alt.trim();
+          final nearbyStandalone =
+              cleanQuote.isEmpty && hintStart != null && distance <= 24;
+          final rank = switch ((urlMatches, captionMatches, nearbyStandalone)) {
+            (true, _, _) => 3,
+            (_, true, _) => 2,
+            (_, _, true) => 1,
+            _ => 0,
+          };
+          if (rank > bestRank ||
+              (rank == bestRank &&
+                  bestDistance != null &&
+                  distance < bestDistance)) {
+            bestIndex = idx;
+            bestRank = rank;
+            bestDistance = distance;
           }
         }
-
-        if (matchedIdx != null) {
-          resolvedImages.putIfAbsent(matchedIdx, () => hl);
+        if (bestIndex != null) {
+          matchedImages.add(bestIndex);
+          resolvedImages.putIfAbsent(bestIndex, () => hl);
         }
       }
     }
@@ -6773,7 +6660,7 @@ class _AstImageCard extends StatelessWidget {
       children: [
         _SelectableImageSurface(
           key: ValueKey('selectable_img_${block.charStart}_${block.src}'),
-          markdownPayload: '\n![${block.alt.trim()}](${block.src.trim()})\n',
+          markdownPayload: '\n${DocumentHighlightAnchorMap._imageMarkdown(block)}\n',
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 200),
             padding: hlBorderCol != null
