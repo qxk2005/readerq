@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui'
     show
@@ -28,6 +29,7 @@ import 'package:readerq/ui/library/document_list_pane.dart';
 import 'package:readerq/ui/reader/duo_article_companion_cover.dart';
 import 'package:readerq/ui/reader/native_reading_pane.dart';
 import 'package:readerq/ui/reader/reading_companion_list.dart';
+import 'package:readerq/ui/reader/reading_more_grid_sheet.dart';
 import 'package:readerq/ui/settings/ai_model_combobox.dart';
 import 'package:readerq/ui/settings/settings_view.dart';
 import 'package:readerq/ui/settings/specialized_model_selectors.dart';
@@ -2424,6 +2426,15 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
 
+    // Pin `notebook` on this client so the test also exercises 0ms `AI·1` -> `AI·2` badge refresh!
+    await capturedRef
+        .read(settingsProvider.notifier)
+        .togglePinnedReaderAction(
+          ReaderTopBarActionIds.notebook,
+          isCompactDefault: true,
+        );
+    await tester.pump();
+
     expect(find.text('AI·1'), findsOneWidget);
     expect(
       capturedRef.read(documentListProvider).items.single.highlightsCount,
@@ -3967,6 +3978,161 @@ void main() {
     expect(resolved.lastBlockIdx, 1);
     expect(resolved.start, 0);
     expect(resolved.end, 99);
+  });
+
+  testWidgets(
+      'iPhone duo top bar defaults to 原文精读/AI博客/听书 only, pin buttons in ReadingMoreGridSheet live-toggle top bar and hide bar at 0 pins',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(951, 669);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final meta = DocumentMeta(
+      id: 'doc_pin_test',
+      title: '可定制置顶顶部栏测试文章',
+      author: 'ReaderQ',
+      category: 'article',
+      location: 'new',
+      siteName: 'woshipm.com',
+      wordCount: 800,
+      readingTime: '3 mins',
+      createdAt: '2026-12-08T08:00:00Z',
+      readingProgress: 0.2,
+      highlightsCount: 0,
+      lastHighlightedAt: '',
+      lastActivityAt: '2026-12-08T08:00:00Z',
+      hasBody: true,
+      hasBlog: true,
+      hasSubtitles: false,
+      tags: const ['效率'],
+    );
+    final fullDoc = DocumentFull(
+      meta: meta,
+      plainText: '正文测试段落。',
+      blocks: const [
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: '正文测试段落。',
+          charStart: 0,
+          charEnd: 7,
+        ),
+      ],
+      blogBlocks: const [
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: 'AI 博客段落。',
+          charStart: 0,
+          charEnd: 8,
+        ),
+      ],
+      highlights: const [],
+    );
+
+    late WidgetRef capturedRef;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          duoShellStateProvider.overrideWith(
+            (ref) => const DuoShellState(
+              isVerticalBarActive: true,
+              verticalBarEdge: 'trailing',
+              isUnfolded: true,
+              sceneWidth: 951,
+              sceneHeight: 669,
+            ),
+          ),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, [meta]),
+          ),
+          activeDocumentProvider.overrideWith(
+            (ref) => _SeededActiveDocumentNotifier(ref, {meta.id: fullDoc}),
+          ),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: Consumer(
+              builder: (context, ref, _) {
+                capturedRef = ref;
+                return const NativeReadingPane(hideTopToolbar: true);
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await capturedRef.read(activeDocumentProvider.notifier).selectDocument(meta.id);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // 1. Default iPhone duo top bar shows ONLY 3 items: 精读, AI博客, 听书 (no 原网页/划线/净化/闯关/归档/AI笔记!)
+    expect(find.byKey(const ValueKey('duo_pinned_quick_capsule_bar')), findsOneWidget);
+    expect(find.byKey(const ValueKey('top_pinned_view_reader')), findsOneWidget);
+    expect(find.byKey(const ValueKey('top_pinned_view_blog')), findsOneWidget);
+    expect(find.byKey(const ValueKey('top_pinned_tts')), findsOneWidget);
+    expect(find.byKey(const ValueKey('top_pinned_view_web')), findsNothing);
+    expect(find.byKey(const ValueKey('top_pinned_picker')), findsNothing);
+    expect(find.byKey(const ValueKey('duo_reader_clean_noise_btn')), findsNothing);
+    expect(find.byKey(const ValueKey('top_pinned_archive')), findsNothing);
+    expect(find.byKey(const ValueKey('top_pinned_notebook')), findsNothing);
+
+    // 2. Open ReadingMoreGridSheet and tap pin on `归档本文` & `智能净化` -> stays open & top bar updates live!
+    unawaited(
+      showReadingMoreGridSheet(
+        context: tester.element(find.byType(NativeReadingPane)),
+        ref: capturedRef,
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    expect(find.textContaining('已置顶 3 项'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('more_grid_pin_archive')));
+    await tester.pump();
+    expect(find.textContaining('已置顶 4 项'), findsOneWidget);
+    expect(find.byKey(const ValueKey('top_pinned_archive')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('more_grid_pin_clean_noise')));
+    await tester.pump();
+    expect(find.textContaining('已置顶 5 项'), findsOneWidget);
+    expect(find.byKey(const ValueKey('duo_reader_clean_noise_btn')), findsOneWidget);
+
+    // 3. Unpin all 5 items -> top bar collapses completely so 100% space goes to reading!
+    for (final id in const [
+      'archive',
+      'clean_noise',
+      'tts',
+      'view_reader',
+      'view_blog',
+    ]) {
+      final pinFinder = find.byKey(ValueKey('more_grid_pin_$id'));
+      await tester.ensureVisible(pinFinder);
+      await tester.pump();
+      await tester.tap(pinFinder);
+      await tester.pump();
+    }
+    expect(find.textContaining('已置顶 0 项'), findsOneWidget);
+    expect(find.byKey(const ValueKey('duo_pinned_quick_capsule_bar')), findsNothing);
+
+    // 4. Tap `恢复默认` -> instantly restores the 3 compact default actions!
+    final resetFinder = find.byKey(const ValueKey('more_grid_reset_pins'));
+    await tester.ensureVisible(resetFinder);
+    await tester.pump();
+    await tester.tap(resetFinder);
+    await tester.pump();
+    expect(find.textContaining('已置顶 3 项'), findsOneWidget);
+    expect(find.byKey(const ValueKey('top_pinned_view_reader')), findsOneWidget);
+    expect(find.byKey(const ValueKey('top_pinned_view_blog')), findsOneWidget);
+    expect(find.byKey(const ValueKey('top_pinned_tts')), findsOneWidget);
+    expect(find.byKey(const ValueKey('top_pinned_archive')), findsNothing);
+
+    // Close dialog cleanly
+    Navigator.of(tester.element(find.byType(NativeReadingPane)), rootNavigator: true).pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
   });
 }
 

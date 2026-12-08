@@ -436,6 +436,11 @@ pub struct AppSettings {
     pub agent_auto_visual: bool,
     #[serde(default = "default_true_bool")]
     pub auto_clean_article_noise: bool,
+    /// Per-client local-only JSON array of pinned reader top-bar action IDs
+    /// (e.g. `["view_reader","view_blog","tts"]`). `None` = use device-form default;
+    /// `Some("[]")` = user explicitly unpinned all top-bar actions. Never cloud-synced.
+    #[serde(default)]
+    pub pinned_reader_actions: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -52,6 +52,7 @@ import '../agent/work_radar_sheet.dart';
 import '../quest/article_quest_dialog.dart';
 import '../common/masterpiece_glass.dart';
 import '../video/video_studio_pane.dart';
+import 'duo_article_companion_cover.dart';
 import 'inspector_panels.dart';
 import 'reading_more_grid_sheet.dart';
 
@@ -2226,6 +2227,16 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         );
       }
     });
+    ref.listen<({String docId, int tick})?>(pendingWorkLensTriggerProvider,
+        (_, nextWorkLens) {
+      if (mounted &&
+          nextWorkLens != null &&
+          doc != null &&
+          doc.meta.id == nextWorkLens.docId) {
+        ref.read(pendingWorkLensTriggerProvider.notifier).state = null;
+        unawaited(_loadOrAnalyzeWorkInsight(doc, force: true));
+      }
+    });
 
     final pendingJumpReq = ref.watch(pendingJumpHighlightRequestProvider);
     if (doc != null && pendingJumpReq != null) {
@@ -2423,6 +2434,473 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     );
   }
 
+  bool _isViewModeActionId(String id) {
+    return id == ReaderTopBarActionIds.viewReader ||
+        id == ReaderTopBarActionIds.viewBlog ||
+        id == ReaderTopBarActionIds.viewWeb;
+  }
+
+  Widget _buildViewModeSegmentChip({
+    required String actionId,
+    required DocumentFull doc,
+    required ReaderPalette palette,
+    required bool useCompactLabels,
+  }) {
+    return switch (actionId) {
+      ReaderTopBarActionIds.viewReader => _ModeSegmentChip(
+          key: const ValueKey('top_pinned_view_reader'),
+          label: useCompactLabels ? '精读' : '原文精读',
+          icon:
+              doc.meta.isVideo ? LucideIcons.video : LucideIcons.bookOpen,
+          isSelected: _viewMode == 'reader',
+          palette: palette,
+          onTap: () => _setViewMode('reader'),
+        ),
+      ReaderTopBarActionIds.viewBlog => _ModeSegmentChip(
+          key: const ValueKey('top_pinned_view_blog'),
+          label: useCompactLabels ? 'AI博客' : 'AI 深度博客',
+          icon: LucideIcons.sparkles,
+          isSelected: _viewMode == 'blog',
+          badgeDot: doc.meta.hasBlog,
+          palette: palette,
+          onTap: () => _setViewMode('blog'),
+        ),
+      ReaderTopBarActionIds.viewWeb => _ModeSegmentChip(
+          key: const ValueKey('top_pinned_view_web'),
+          label: useCompactLabels ? '原网页' : '原网页视图',
+          icon: LucideIcons.globe,
+          isSelected: _viewMode == 'web',
+          palette: palette,
+          onTap: () => _setViewMode('web'),
+        ),
+      _ => const SizedBox.shrink(),
+    };
+  }
+
+  Widget? _buildPinnedActionWidget({
+    required String actionId,
+    required BuildContext context,
+    required DocumentFull doc,
+    required ActiveDocumentState activeState,
+    required ReaderPalette palette,
+    required AppSettings settings,
+    required TtsAudiobookController ttsCtrl,
+    required String? rightTab,
+    required Color pillFill,
+    required bool useCompactLabels,
+    required bool isDuoBar,
+  }) {
+    final sourceUrl = doc.meta.sourceUrl ?? doc.meta.url;
+    switch (actionId) {
+      case ReaderTopBarActionIds.picker:
+        if (_viewMode != 'reader' &&
+            !(_viewMode == 'blog' && doc.blogBlocks.isNotEmpty)) {
+          return null;
+        }
+        return _QuickHeaderCapsuleChip(
+          key: const ValueKey('top_pinned_picker'),
+          icon: LucideIcons.highlighter,
+          label: useCompactLabels
+              ? (_isPickerMode ? '退出' : '划线')
+              : '点选划线',
+          active: _isPickerMode,
+          palette: palette,
+          pillFill: pillFill,
+          onTap: () => _setPickerMode(!_isPickerMode),
+        );
+
+      case ReaderTopBarActionIds.cleanNoise:
+        if (doc.meta.isVideo || _viewMode != 'reader') return null;
+        return _QuickHeaderCapsuleChip(
+          key: ValueKey(
+            isDuoBar ? 'duo_reader_clean_noise_btn' : 'reader_clean_noise_btn',
+          ),
+          icon: activeState.isCleaningNoise
+              ? LucideIcons.sparkles
+              : (doc.isCleaned
+                  ? LucideIcons.sparkles
+                  : LucideIcons.wandSparkles),
+          label: activeState.isCleaningNoise
+              ? (useCompactLabels ? '净化中' : '净化中…')
+              : (doc.isCleaned
+                  ? (useCompactLabels
+                      ? '已净${doc.cleanedRemovedCount}'
+                      : '已净 ${doc.cleanedRemovedCount} 处')
+                  : (doc.hasCleanCache
+                      ? (useCompactLabels ? '恢复净化' : '恢复纯净版')
+                      : (useCompactLabels ? '净化' : '净化正文'))),
+          active: activeState.isCleaningNoise || doc.isCleaned,
+          palette: palette,
+          pillFill: pillFill,
+          tooltip: doc.isCleaned
+              ? '${doc.cleanSummaryReason ?? "已自动剔除无关栏目与推广噪音"}\n点击切回原版 · 长按重新调用 Codex 深度净化'
+              : '调用 Codex 智能体手术刀式剔除网站导航菜单、计数器与推广噪音',
+          onTap: () => _handleSmartCleanAction(doc),
+          onLongPress: () =>
+              _handleSmartCleanAction(doc, forceReClean: true),
+        );
+
+      case ReaderTopBarActionIds.typography:
+        if (useCompactLabels) return null;
+        return ShadPopover(
+          key: const ValueKey('top_pinned_typography'),
+          controller: _typoPopoverController,
+          padding: const EdgeInsets.all(16),
+          popover: (ctx) => _TypographyPopoverContent(
+            settings: settings,
+            palette: palette,
+            onUpdateSettings: (map) =>
+                ref.read(settingsProvider.notifier).updateMap(map),
+            onSelectTheme: (t) =>
+                ref.read(settingsProvider.notifier).setTheme(t),
+          ),
+          child: Tooltip(
+            message: '阅读排版与主题 (Aa)',
+            child: ShadButton.outline(
+              height: 32,
+              padding: const EdgeInsets.symmetric(horizontal: 9),
+              onPressed: _typoPopoverController.toggle,
+              child: Text(
+                'Aa',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  color: palette.textPrimary,
+                ),
+              ),
+            ),
+          ),
+        );
+
+      case ReaderTopBarActionIds.tts:
+        if (doc.meta.isVideo || (isDuoBar && _viewMode == 'web')) {
+          return null;
+        }
+        return ValueListenableBuilder<TtsPlaybackState>(
+          key: const ValueKey('top_pinned_tts'),
+          valueListenable: ttsCtrl,
+          builder: (_, ttsState, __) {
+            final activeMode = _viewMode == 'blog' ? 'blog' : 'reader';
+            final isSameDocAndMode = ttsState.isActive &&
+                ttsState.documentId == doc.meta.id &&
+                ttsState.sourceMode == activeMode;
+            final isPlayingNow = isSameDocAndMode && ttsState.isPlaying;
+            void handleTap() {
+              ReaderHaptics.lightTap();
+              if (isSameDocAndMode) {
+                ttsCtrl.togglePauseResume();
+              } else {
+                ttsCtrl.startDocument(
+                  doc,
+                  speed: settings.ttsSpeed,
+                  sourceMode: activeMode,
+                );
+              }
+            }
+
+            if (!useCompactLabels && !isDuoBar) {
+              return Tooltip(
+                message: isPlayingNow ? '暂停语音朗读' : '朗读本文 (超拟人 TTS)',
+                child: ShadButton.outline(
+                  width: 32,
+                  height: 32,
+                  padding: EdgeInsets.zero,
+                  backgroundColor:
+                      isSameDocAndMode ? palette.accentSoft : null,
+                  onPressed: handleTap,
+                  child: Icon(
+                    isPlayingNow ? LucideIcons.pause : LucideIcons.volume2,
+                    size: 15,
+                    color: isSameDocAndMode
+                        ? palette.accent
+                        : palette.textSecondary,
+                  ),
+                ),
+              );
+            }
+            return _QuickHeaderCapsuleChip(
+              icon:
+                  isPlayingNow ? LucideIcons.pause : LucideIcons.headphones,
+              label: isPlayingNow ? '暂停' : '听书',
+              active: isSameDocAndMode,
+              palette: palette,
+              pillFill: pillFill,
+              onTap: handleTap,
+            );
+          },
+        );
+
+      case ReaderTopBarActionIds.workLens:
+        return _QuickHeaderCapsuleChip(
+          key: const ValueKey('top_pinned_work_lens'),
+          icon: LucideIcons.radar,
+          label: _isAnalyzingWorkInsight ? '感知中' : '课题透镜',
+          active:
+              _workInsight != null && _workInsight!.relevanceScore >= 20,
+          palette: palette,
+          pillFill: pillFill,
+          onTap: () => _loadOrAnalyzeWorkInsight(doc, force: true),
+        );
+
+      case ReaderTopBarActionIds.visualStudio:
+        return _QuickHeaderCapsuleChip(
+          key: const ValueKey('top_pinned_visual_studio'),
+          icon: LucideIcons.imagePlus,
+          label: useCompactLabels ? '图解' : '视觉图解',
+          active: false,
+          palette: palette,
+          pillFill: pillFill,
+          onTap: () => showVisualStudioDialog(
+            context,
+            documentId: doc.meta.id,
+            documentTitle: doc.meta.title,
+          ),
+        );
+
+      case ReaderTopBarActionIds.articleQuest:
+        return _QuickHeaderCapsuleChip(
+          key: const ValueKey('top_pinned_article_quest'),
+          icon: LucideIcons.swords,
+          label: useCompactLabels ? '闯关' : '文章闯关',
+          active: false,
+          palette: palette,
+          pillFill: pillFill,
+          onTap: () => showArticleQuestDialog(
+            context,
+            documentId: doc.meta.id,
+            documentTitle: doc.meta.title,
+            onJumpToSourceBlock: (bi) => _jumpToReaderBlockIndex(doc, bi),
+          ),
+        );
+
+      case ReaderTopBarActionIds.inbox:
+        if (useCompactLabels) return null;
+        return _LocationToolbarButton(
+          key: const ValueKey('top_pinned_inbox'),
+          icon: LucideIcons.inbox,
+          tooltip: '移至收件箱',
+          isActive: doc.meta.location == 'new',
+          palette: palette,
+          onTap: () => _moveCurrentDocument(doc, 'new'),
+        );
+
+      case ReaderTopBarActionIds.later:
+        if (!useCompactLabels && !isDuoBar) {
+          return _LocationToolbarButton(
+            key: const ValueKey('top_pinned_later'),
+            icon: LucideIcons.clock,
+            tooltip: '移至稍后读',
+            isActive: doc.meta.location == 'later',
+            palette: palette,
+            onTap: () => _moveCurrentDocument(
+              doc,
+              doc.meta.location == 'later' ? 'new' : 'later',
+            ),
+          );
+        }
+        return _QuickHeaderCapsuleChip(
+          key: const ValueKey('top_pinned_later'),
+          icon: LucideIcons.clock,
+          label: '稍后读',
+          active: doc.meta.location == 'later',
+          palette: palette,
+          pillFill: pillFill,
+          onTap: () => _moveCurrentDocument(
+            doc,
+            doc.meta.location == 'later' ? 'new' : 'later',
+          ),
+        );
+
+      case ReaderTopBarActionIds.archive:
+        return _QuickHeaderCapsuleChip(
+          key: const ValueKey('top_pinned_archive'),
+          icon: LucideIcons.archive,
+          label: useCompactLabels ? '归档' : null,
+          active: doc.meta.location == 'archive',
+          palette: palette,
+          pillFill: pillFill,
+          onTap: () => _moveCurrentDocument(
+            doc,
+            doc.meta.location == 'archive' ? 'new' : 'archive',
+          ),
+        );
+
+      case ReaderTopBarActionIds.tags:
+        return _QuickHeaderCapsuleChip(
+          key: const ValueKey('top_pinned_tags'),
+          icon: LucideIcons.tags,
+          label: doc.meta.tags.isNotEmpty
+              ? '标签·${doc.meta.tags.length}'
+              : '标签',
+          active: doc.meta.tags.isNotEmpty,
+          palette: palette,
+          pillFill: pillFill,
+          onTap: () {
+            unawaited(
+              showDocumentMetadataEditorDialog(
+                context: context,
+                ref: ref,
+                meta: doc.meta,
+                palette: palette,
+                focusTagsInitially: true,
+              ),
+            );
+          },
+        );
+
+      case ReaderTopBarActionIds.openExternal:
+        if (useCompactLabels ||
+            sourceUrl == null ||
+            sourceUrl.trim().isEmpty) {
+          return null;
+        }
+        return Tooltip(
+          key: const ValueKey('top_pinned_open_external'),
+          message: '在系统浏览器中打开',
+          child: ShadButton.ghost(
+            width: 32,
+            height: 32,
+            padding: EdgeInsets.zero,
+            onPressed: () async {
+              final uri = Uri.tryParse(sourceUrl);
+              if (uri != null) {
+                await launchUrl(
+                  uri,
+                  mode: LaunchMode.externalApplication,
+                );
+              }
+            },
+            child: Icon(
+              LucideIcons.externalLink,
+              size: 15,
+              color: palette.textSecondary,
+            ),
+          ),
+        );
+
+      case ReaderTopBarActionIds.notebook:
+        return _QuickHeaderCapsuleChip(
+          key: const ValueKey('top_pinned_notebook'),
+          icon: (useCompactLabels || isDuoBar)
+              ? LucideIcons.sparkles
+              : LucideIcons.panelRight,
+          label: doc.highlights.isNotEmpty
+              ? ((useCompactLabels || isDuoBar)
+                  ? 'AI·${doc.highlights.length}'
+                  : '${doc.highlights.length}')
+              : (isDuoBar
+                  ? 'AI·笔记'
+                  : (useCompactLabels ? 'AI' : null)),
+          active: rightTab != null,
+          palette: palette,
+          pillFill: pillFill,
+          onTap: () => _openOrToggleInspector(context),
+        );
+
+      case ReaderTopBarActionIds.sync:
+        final syncState = ref.watch(syncControllerProvider);
+        return _QuickHeaderCapsuleChip(
+          key: const ValueKey('top_pinned_sync'),
+          icon: syncState.isSyncing
+              ? LucideIcons.circleStop
+              : LucideIcons.refreshCw,
+          label: syncState.isSyncing ? '取消同步' : '同步',
+          active: syncState.isSyncing,
+          palette: palette,
+          pillFill: pillFill,
+          onTap: () {
+            if (syncState.isSyncing) {
+              ref.read(syncControllerProvider.notifier).cancelSync();
+            } else {
+              ref.read(syncControllerProvider.notifier).startSync();
+            }
+          },
+        );
+
+      default:
+        return null;
+    }
+  }
+
+  /// Builds an ordered list of top-bar widgets from `pinnedIds`, automatically grouping
+  /// consecutive view-mode buttons (`view_reader` / `view_blog` / `view_web`) into a single
+  /// segmented pill container for visual polish.
+  List<Widget> _buildPinnedTopBarRowChildren({
+    required List<String> pinnedIds,
+    required BuildContext context,
+    required DocumentFull doc,
+    required ActiveDocumentState activeState,
+    required ReaderPalette palette,
+    required AppSettings settings,
+    required TtsAudiobookController ttsCtrl,
+    required String? rightTab,
+    required Color pillFill,
+    required bool useCompactLabels,
+    required bool isDuoBar,
+  }) {
+    final widgets = <Widget>[];
+    var i = 0;
+    while (i < pinnedIds.length) {
+      final id = pinnedIds[i];
+      if (_isViewModeActionId(id)) {
+        final modeGroup = <String>[];
+        while (i < pinnedIds.length && _isViewModeActionId(pinnedIds[i])) {
+          modeGroup.add(pinnedIds[i]);
+          i++;
+        }
+        if (widgets.isNotEmpty) {
+          widgets.add(const SizedBox(width: 6));
+        }
+        widgets.add(
+          Container(
+            height: isDuoBar ? 31 : 34,
+            padding: EdgeInsets.all(isDuoBar ? 2.5 : 3),
+            decoration: BoxDecoration(
+              color: pillFill,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: palette.border),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final modeId in modeGroup)
+                  _buildViewModeSegmentChip(
+                    actionId: modeId,
+                    doc: doc,
+                    palette: palette,
+                    useCompactLabels: useCompactLabels || isDuoBar,
+                  ),
+              ],
+            ),
+          ),
+        );
+        continue;
+      }
+
+      final w = _buildPinnedActionWidget(
+        actionId: id,
+        context: context,
+        doc: doc,
+        activeState: activeState,
+        palette: palette,
+        settings: settings,
+        ttsCtrl: ttsCtrl,
+        rightTab: rightTab,
+        pillFill: pillFill,
+        useCompactLabels: useCompactLabels,
+        isDuoBar: isDuoBar,
+      );
+      if (w != null) {
+        if (widgets.isNotEmpty) {
+          widgets.add(const SizedBox(width: 6));
+        }
+        widgets.add(w);
+      }
+      i++;
+    }
+    return widgets;
+  }
+
   Widget _buildDuoPinnedQuickCapsuleBar({
     required BuildContext context,
     required DocumentFull doc,
@@ -2436,8 +2914,27 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     final pillFill = glassActive
         ? palette.surfaceElevated.withValues(alpha: palette.isDark ? 0.62 : 0.78)
         : palette.surfaceElevated;
+    final pinnedIds = settings.resolvePinnedReaderActions(isCompact: true);
+    final pinnedRowChildren = _buildPinnedTopBarRowChildren(
+      pinnedIds: pinnedIds,
+      context: context,
+      doc: doc,
+      activeState: activeState,
+      palette: palette,
+      settings: settings,
+      ttsCtrl: ttsCtrl,
+      rightTab: rightTab,
+      pillFill: pillFill,
+      useCompactLabels: true,
+      isDuoBar: true,
+    );
+
+    if (pinnedRowChildren.isEmpty && widget.onExpandSecondaryList == null) {
+      return const SizedBox.shrink();
+    }
 
     return Container(
+      key: const ValueKey('duo_pinned_quick_capsule_bar'),
       padding: const EdgeInsets.fromLTRB(14, 8, 14, 7),
       color: glassActive
           ? palette.surface.withValues(alpha: palette.isDark ? 0.24 : 0.34)
@@ -2483,179 +2980,22 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                 ),
               ),
             ),
-            const SizedBox(width: 7),
+            if (pinnedRowChildren.isNotEmpty) const SizedBox(width: 7),
           ],
-          Expanded(
-            child: HorizontalEdgeFadeMask(
-              leftFadeWidth: 10,
-              rightFadeWidth: 20,
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      height: 31,
-                      padding: const EdgeInsets.all(2.5),
-                      decoration: BoxDecoration(
-                        color: pillFill,
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(color: palette.border),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          _ModeSegmentChip(
-                            label: '精读',
-                            icon: doc.meta.isVideo
-                                ? LucideIcons.video
-                                : LucideIcons.bookOpen,
-                            isSelected: _viewMode == 'reader',
-                            palette: palette,
-                            onTap: () => _setViewMode('reader'),
-                          ),
-                          _ModeSegmentChip(
-                            label: 'AI博客',
-                            icon: LucideIcons.sparkles,
-                            isSelected: _viewMode == 'blog',
-                            badgeDot: doc.meta.hasBlog,
-                            palette: palette,
-                            onTap: () => _setViewMode('blog'),
-                          ),
-                          _ModeSegmentChip(
-                            label: '原网页',
-                            icon: LucideIcons.globe,
-                            isSelected: _viewMode == 'web',
-                            palette: palette,
-                            onTap: () => _setViewMode('web'),
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (_viewMode == 'reader' ||
-                        (_viewMode == 'blog' &&
-                            doc.blogBlocks.isNotEmpty)) ...[
-                      const SizedBox(width: 6),
-                      _QuickHeaderCapsuleChip(
-                        icon: LucideIcons.highlighter,
-                        label: _isPickerMode ? '退出' : '划线',
-                        active: _isPickerMode,
-                        palette: palette,
-                        pillFill: pillFill,
-                        onTap: () => _setPickerMode(!_isPickerMode),
-                      ),
-                    ],
-                    if (!doc.meta.isVideo && _viewMode == 'reader') ...[
-                      const SizedBox(width: 6),
-                      _QuickHeaderCapsuleChip(
-                        key: const ValueKey('duo_reader_clean_noise_btn'),
-                        icon: activeState.isCleaningNoise
-                            ? LucideIcons.sparkles
-                            : (doc.isCleaned
-                                ? LucideIcons.sparkles
-                                : LucideIcons.wandSparkles),
-                        label: activeState.isCleaningNoise
-                            ? '净化中'
-                            : (doc.isCleaned
-                                ? '已净${doc.cleanedRemovedCount}'
-                                : (doc.hasCleanCache ? '恢复净化' : '净化')),
-                        active: activeState.isCleaningNoise || doc.isCleaned,
-                        palette: palette,
-                        pillFill: pillFill,
-                        tooltip: doc.isCleaned
-                            ? '${doc.cleanSummaryReason ?? "已自动剔除无关栏目与推广噪音"}（点按切回原版 · 长按重净）'
-                            : '调用 Codex 智能体剔除网站菜单与广告噪音',
-                        onTap: () => _handleSmartCleanAction(doc),
-                        onLongPress: () =>
-                            _handleSmartCleanAction(doc, forceReClean: true),
-                      ),
-                    ],
-                    if (!doc.meta.isVideo && _viewMode != 'web') ...[
-                      const SizedBox(width: 6),
-                      ValueListenableBuilder<TtsPlaybackState>(
-                        valueListenable: ttsCtrl,
-                        builder: (_, ttsState, __) {
-                          final activeMode =
-                              _viewMode == 'blog' ? 'blog' : 'reader';
-                          final isSameDocAndMode = ttsState.isActive &&
-                              ttsState.documentId == doc.meta.id &&
-                              ttsState.sourceMode == activeMode;
-                          final isPlayingNow =
-                              isSameDocAndMode && ttsState.isPlaying;
-                          return _QuickHeaderCapsuleChip(
-                            icon: isPlayingNow
-                                ? LucideIcons.pause
-                                : LucideIcons.headphones,
-                            label: isPlayingNow ? '暂停' : '听书',
-                            active: isSameDocAndMode,
-                            palette: palette,
-                            pillFill: pillFill,
-                            onTap: () {
-                              ReaderHaptics.lightTap();
-                              if (isSameDocAndMode) {
-                                ttsCtrl.togglePauseResume();
-                              } else {
-                                ttsCtrl.startDocument(
-                                  doc,
-                                  speed: settings.ttsSpeed,
-                                  sourceMode: activeMode,
-                                );
-                              }
-                            },
-                          );
-                        },
-                      ),
-                    ],
-                    const SizedBox(width: 6),
-                    _QuickHeaderCapsuleChip(
-                      icon: LucideIcons.radar,
-                      label: _isAnalyzingWorkInsight ? '感知中' : '课题透镜',
-                      active: _workInsight != null &&
-                          _workInsight!.relevanceScore >= 20,
-                      palette: palette,
-                      pillFill: pillFill,
-                      onTap: () => _loadOrAnalyzeWorkInsight(doc, force: true),
-                    ),
-                    const SizedBox(width: 6),
-                    _QuickHeaderCapsuleChip(
-                      icon: LucideIcons.swords,
-                      label: '闯关',
-                      active: false,
-                      palette: palette,
-                      pillFill: pillFill,
-                      onTap: () => showArticleQuestDialog(
-                        context,
-                        documentId: doc.meta.id,
-                        documentTitle: doc.meta.title,
-                        onJumpToSourceBlock: (bi) =>
-                            _jumpToReaderBlockIndex(doc, bi),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    _QuickHeaderCapsuleChip(
-                      icon: LucideIcons.archive,
-                      label: '归档',
-                      active: doc.meta.location == 'archive',
-                      palette: palette,
-                      pillFill: pillFill,
-                      onTap: () => _moveCurrentDocument(doc, 'archive'),
-                    ),
-                    const SizedBox(width: 6),
-                    _QuickHeaderCapsuleChip(
-                      icon: LucideIcons.sparkles,
-                      label: doc.highlights.isNotEmpty
-                          ? 'AI·${doc.highlights.length}'
-                          : 'AI·笔记',
-                      active: rightTab != null,
-                      palette: palette,
-                      pillFill: pillFill,
-                      onTap: () => _openOrToggleInspector(context),
-                    ),
-                  ],
+          if (pinnedRowChildren.isNotEmpty)
+            Expanded(
+              child: HorizontalEdgeFadeMask(
+                leftFadeWidth: 8,
+                rightFadeWidth: 16,
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: pinnedRowChildren,
+                  ),
                 ),
               ),
             ),
-          ),
         ],
       ),
     );
@@ -2670,7 +3010,6 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     required TtsAudiobookController ttsCtrl,
     required String? rightTab,
   }) {
-    final sourceUrl = doc.meta.sourceUrl ?? doc.meta.url;
     final glassActive = MasterpieceGlassScope.isActive(context);
     final mq = MediaQuery.of(context);
     final screenW = mq.size.width;
@@ -2693,10 +3032,30 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             ? mq.padding.top + 6.0
             : 8.0);
     final rightPad = hasTopRightClock ? 138.0 : 10.0;
+    final isCompactDefault = duoState.isVerticalBarActive || screenW < 860.0;
     final useCompactLabels = screenW < 860.0 || hasTopRightClock;
     final pillFill = glassActive
         ? palette.surfaceElevated.withValues(alpha: palette.isDark ? 0.62 : 0.80)
         : palette.surfaceElevated;
+
+    final pinnedIds =
+        settings.resolvePinnedReaderActions(isCompact: isCompactDefault);
+    final pinnedViewIds = pinnedIds.where(_isViewModeActionId).toList();
+    final pinnedActionIds =
+        pinnedIds.where((id) => !_isViewModeActionId(id)).toList();
+    final rightActionChildren = _buildPinnedTopBarRowChildren(
+      pinnedIds: pinnedActionIds,
+      context: context,
+      doc: doc,
+      activeState: activeState,
+      palette: palette,
+      settings: settings,
+      ttsCtrl: ttsCtrl,
+      rightTab: rightTab,
+      pillFill: pillFill,
+      useCompactLabels: useCompactLabels,
+      isDuoBar: false,
+    );
 
     return Container(
       key: const ValueKey('reader_sticky_toolbar'),
@@ -2707,354 +3066,142 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       child: SizedBox(
         height: 34,
         child: Row(
-        children: [
-          if (widget.onBack != null) ...[
-            Tooltip(
-              message: '返回上一步',
-              child: GestureDetector(
-                key: const ValueKey('reader_top_back_btn'),
-                behavior: HitTestBehavior.opaque,
-                onTap: () {
-                  ReaderHaptics.lightTap();
-                  widget.onBack?.call();
-                },
-                child: Container(
-                  width: 34,
-                  height: 34,
-                  decoration: BoxDecoration(
-                    color: pillFill,
-                    shape: BoxShape.circle,
-                    border: Border.all(color: palette.border),
-                  ),
-                  child: Icon(
-                    LucideIcons.arrowLeft,
-                    size: 16,
-                    color: palette.textPrimary,
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 7),
-          ],
-          if (widget.onExpandSecondaryList != null) ...[
-            Tooltip(
-              message: '展开文章列表 / 目录',
-              child: GestureDetector(
-                key: const ValueKey('expand_secondary_list_btn'),
-                behavior: HitTestBehavior.opaque,
-                onTap: () {
-                  ReaderHaptics.lightTap();
-                  widget.onExpandSecondaryList!();
-                },
-                child: Container(
-                  height: 34,
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  decoration: BoxDecoration(
-                    color: palette.accentSoft,
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(
-                      color: palette.accent.withValues(alpha: 0.30),
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        LucideIcons.panelLeftOpen,
-                        size: 14,
-                        color: palette.accent,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        '目录',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: palette.accent,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 7),
-          ],
-
-          // Mode Segmented Capsule (`精读` / `AI博客` / `原网页`)
-          Flexible(
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  Container(
+          children: [
+            if (widget.onBack != null) ...[
+              Tooltip(
+                message: '返回上一步',
+                child: GestureDetector(
+                  key: const ValueKey('reader_top_back_btn'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    ReaderHaptics.lightTap();
+                    widget.onBack?.call();
+                  },
+                  child: Container(
+                    width: 34,
                     height: 34,
-                    padding: const EdgeInsets.all(3),
                     decoration: BoxDecoration(
                       color: pillFill,
-                      borderRadius: BorderRadius.circular(999),
+                      shape: BoxShape.circle,
                       border: Border.all(color: palette.border),
+                    ),
+                    child: Icon(
+                      LucideIcons.arrowLeft,
+                      size: 16,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 7),
+            ],
+            if (widget.onExpandSecondaryList != null) ...[
+              Tooltip(
+                message: '展开文章列表 / 目录',
+                child: GestureDetector(
+                  key: const ValueKey('expand_secondary_list_btn'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    ReaderHaptics.lightTap();
+                    widget.onExpandSecondaryList!();
+                  },
+                  child: Container(
+                    height: 34,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    decoration: BoxDecoration(
+                      color: palette.accentSoft,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: palette.accent.withValues(alpha: 0.30),
+                      ),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        _ModeSegmentChip(
-                          label: useCompactLabels ? '精读' : '原文精读',
-                          icon: doc.meta.isVideo
-                              ? LucideIcons.video
-                              : LucideIcons.bookOpen,
-                          isSelected: _viewMode == 'reader',
-                          palette: palette,
-                          onTap: () => _setViewMode('reader'),
+                        Icon(
+                          LucideIcons.panelLeftOpen,
+                          size: 14,
+                          color: palette.accent,
                         ),
-                        _ModeSegmentChip(
-                          label: useCompactLabels ? 'AI博客' : 'AI 深度博客',
-                          icon: LucideIcons.sparkles,
-                          isSelected: _viewMode == 'blog',
-                          badgeDot: doc.meta.hasBlog,
-                          palette: palette,
-                          onTap: () => _setViewMode('blog'),
-                        ),
-                        _ModeSegmentChip(
-                          label: useCompactLabels ? '原网页' : '原网页视图',
-                          icon: LucideIcons.globe,
-                          isSelected: _viewMode == 'web',
-                          palette: palette,
-                          onTap: () => _setViewMode('web'),
+                        const SizedBox(width: 4),
+                        Text(
+                          '目录',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: palette.accent,
+                          ),
                         ),
                       ],
                     ),
                   ),
-                ],
+                ),
               ),
-            ),
-          ),
+              const SizedBox(width: 7),
+            ],
 
-          const SizedBox(width: 6),
-
-          // Right Quick-Action Capsule Cluster (fits cleanly beside top-right clock on 669pt!)
-          Flexible(
-            flex: 0,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: hasTopRightClock ? screenW * 0.44 : screenW * 0.54,
-              ),
-              child: HorizontalEdgeFadeMask(
-                leftFadeWidth: 12,
-                rightFadeWidth: 20,
+            // Left: Pinned View Modes Segmented Capsule (only pinned view modes appear!)
+            if (pinnedViewIds.isNotEmpty)
+              Flexible(
                 child: SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
                   child: Row(
-                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      if (_viewMode == 'reader' ||
-                          (_viewMode == 'blog' &&
-                              doc.blogBlocks.isNotEmpty)) ...[
-                        _QuickHeaderCapsuleChip(
-                          icon: LucideIcons.highlighter,
-                          label: useCompactLabels
-                              ? (_isPickerMode ? '退出' : '划线')
-                              : '点选划线',
-                          active: _isPickerMode,
-                          palette: palette,
-                          pillFill: pillFill,
-                          onTap: () => _setPickerMode(!_isPickerMode),
+                      Container(
+                        height: 34,
+                        padding: const EdgeInsets.all(3),
+                        decoration: BoxDecoration(
+                          color: pillFill,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: palette.border),
                         ),
-                        const SizedBox(width: 6),
-                      ],
-
-                      if (!doc.meta.isVideo && _viewMode == 'reader') ...[
-                        _QuickHeaderCapsuleChip(
-                          key: const ValueKey('reader_clean_noise_btn'),
-                          icon: activeState.isCleaningNoise
-                              ? LucideIcons.sparkles
-                              : (doc.isCleaned
-                                  ? LucideIcons.sparkles
-                                  : LucideIcons.wandSparkles),
-                          label: activeState.isCleaningNoise
-                              ? (useCompactLabels ? '净化中' : '净化中…')
-                              : (doc.isCleaned
-                                  ? (useCompactLabels
-                                      ? '已净${doc.cleanedRemovedCount}'
-                                      : '已净 ${doc.cleanedRemovedCount} 处')
-                                  : (doc.hasCleanCache
-                                      ? (useCompactLabels ? '恢复净化' : '恢复纯净版')
-                                      : (useCompactLabels ? '净化' : '净化正文'))),
-                          active: activeState.isCleaningNoise || doc.isCleaned,
-                          palette: palette,
-                          pillFill: pillFill,
-                          tooltip: doc.isCleaned
-                              ? '${doc.cleanSummaryReason ?? "已自动剔除无关栏目与推广噪音"}\n点击切回原版 · 长按重新调用 Codex 深度净化'
-                              : '调用 Codex 智能体手术刀式剔除网站导航菜单、计数器与推广噪音',
-                          onTap: () => _handleSmartCleanAction(doc),
-                          onLongPress: () =>
-                              _handleSmartCleanAction(doc, forceReClean: true),
-                        ),
-                        const SizedBox(width: 6),
-                      ],
-
-                      if (!useCompactLabels) ...[
-                        // Typography `Aa` Popover (wide desktop)
-                        ShadPopover(
-                          controller: _typoPopoverController,
-                          padding: const EdgeInsets.all(16),
-                          popover: (ctx) => _TypographyPopoverContent(
-                            settings: settings,
-                            palette: palette,
-                            onUpdateSettings: (map) => ref
-                                .read(settingsProvider.notifier)
-                                .updateMap(map),
-                            onSelectTheme: (t) =>
-                                ref.read(settingsProvider.notifier).setTheme(t),
-                          ),
-                          child: Tooltip(
-                            message: '阅读排版与主题 (Aa)',
-                            child: ShadButton.outline(
-                              height: 32,
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 9),
-                              onPressed: _typoPopoverController.toggle,
-                              child: Text(
-                                'Aa',
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700,
-                                  color: palette.textPrimary,
-                                ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            for (final modeId in pinnedViewIds)
+                              _buildViewModeSegmentChip(
+                                actionId: modeId,
+                                doc: doc,
+                                palette: palette,
+                                useCompactLabels: useCompactLabels,
                               ),
-                            ),
-                          ),
+                          ],
                         ),
-                        const SizedBox(width: 6),
-
-                        if (!doc.meta.isVideo) ...[
-                          ValueListenableBuilder<TtsPlaybackState>(
-                            valueListenable: ttsCtrl,
-                            builder: (ctx, ttsState, _) {
-                              final activeMode =
-                                  _viewMode == 'blog' ? 'blog' : 'reader';
-                              final isThisDocActive = ttsState.isActive &&
-                                  ttsState.documentId == doc.meta.id &&
-                                  ttsState.sourceMode == activeMode;
-                              final isPlayingNow =
-                                  isThisDocActive && ttsState.isPlaying;
-                              return Tooltip(
-                                message:
-                                    isPlayingNow ? '暂停语音朗读' : '朗读本文 (超拟人 TTS)',
-                                child: ShadButton.outline(
-                                  width: 32,
-                                  height: 32,
-                                  padding: EdgeInsets.zero,
-                                  backgroundColor: isThisDocActive
-                                      ? palette.accentSoft
-                                      : null,
-                                  onPressed: () {
-                                    if (isThisDocActive) {
-                                      ttsCtrl.togglePauseResume();
-                                    } else {
-                                      ttsCtrl.startDocument(
-                                        doc,
-                                        speed: settings.ttsSpeed,
-                                        sourceMode: activeMode,
-                                      );
-                                    }
-                                  },
-                                  child: Icon(
-                                    isPlayingNow
-                                        ? LucideIcons.pause
-                                        : LucideIcons.volume2,
-                                    size: 15,
-                                    color: isThisDocActive
-                                        ? palette.accent
-                                        : palette.textSecondary,
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                          const SizedBox(width: 6),
-                        ],
-
-                        _LocationToolbarButton(
-                          icon: LucideIcons.inbox,
-                          tooltip: '移至收件箱',
-                          isActive: doc.meta.location == 'new',
-                          palette: palette,
-                          onTap: () => _moveCurrentDocument(doc, 'new'),
-                        ),
-                        const SizedBox(width: 4),
-                        _LocationToolbarButton(
-                          icon: LucideIcons.clock,
-                          tooltip: '移至稍后读',
-                          isActive: doc.meta.location == 'later',
-                          palette: palette,
-                          onTap: () => _moveCurrentDocument(doc, 'later'),
-                        ),
-                        const SizedBox(width: 4),
-                      ],
-
-                      _QuickHeaderCapsuleChip(
-                        icon: LucideIcons.archive,
-                        label: useCompactLabels ? '归档' : null,
-                        active: doc.meta.location == 'archive',
-                        palette: palette,
-                        pillFill: pillFill,
-                        onTap: () => _moveCurrentDocument(doc, 'archive'),
-                      ),
-
-                      if (!useCompactLabels &&
-                          sourceUrl != null &&
-                          sourceUrl.trim().isNotEmpty) ...[
-                        const SizedBox(width: 6),
-                        Tooltip(
-                          message: '在系统浏览器中打开',
-                          child: ShadButton.ghost(
-                            width: 32,
-                            height: 32,
-                            padding: EdgeInsets.zero,
-                            onPressed: () async {
-                              final uri = Uri.tryParse(sourceUrl);
-                              if (uri != null) {
-                                await launchUrl(
-                                  uri,
-                                  mode: LaunchMode.externalApplication,
-                                );
-                              }
-                            },
-                            child: Icon(
-                              LucideIcons.externalLink,
-                              size: 15,
-                              color: palette.textSecondary,
-                            ),
-                          ),
-                        ),
-                      ],
-
-                      const SizedBox(width: 6),
-                      _QuickHeaderCapsuleChip(
-                        icon: useCompactLabels
-                            ? LucideIcons.sparkles
-                            : LucideIcons.panelRight,
-                        label: doc.highlights.isNotEmpty
-                            ? (useCompactLabels
-                                ? 'AI·${doc.highlights.length}'
-                                : '${doc.highlights.length}')
-                            : (useCompactLabels ? 'AI' : null),
-                        active: rightTab != null,
-                        palette: palette,
-                        pillFill: pillFill,
-                        onTap: () => _openOrToggleInspector(context),
                       ),
                     ],
                   ),
                 ),
+              )
+            else
+              const Spacer(),
+
+            if (rightActionChildren.isNotEmpty) ...[
+              const SizedBox(width: 6),
+              // Right Quick-Action Capsule Cluster (ordered strictly by local client pins!)
+              Flexible(
+                flex: 0,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: hasTopRightClock ? screenW * 0.44 : screenW * 0.56,
+                  ),
+                  child: HorizontalEdgeFadeMask(
+                    leftFadeWidth: 10,
+                    rightFadeWidth: 18,
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: rightActionChildren,
+                      ),
+                    ),
+                  ),
+                ),
               ),
-            ),
-          ),
-          if (screenW < 980) ...[
+            ],
+
             const SizedBox(width: 6),
             Tooltip(
-              message: '更多阅读与流转菜单',
+              message: '更多阅读菜单与置顶设置',
               child: GestureDetector(
                 key: const ValueKey('mobile_reader_more_btn'),
                 behavior: HitTestBehavior.opaque,
@@ -3084,7 +3231,6 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
               ),
             ),
           ],
-        ],
         ),
       ),
     );
@@ -7229,6 +7375,7 @@ class _ModeSegmentChip extends StatelessWidget {
   final VoidCallback onTap;
 
   const _ModeSegmentChip({
+    super.key,
     required this.label,
     required this.icon,
     required this.isSelected,
@@ -7292,6 +7439,7 @@ class _LocationToolbarButton extends StatelessWidget {
   final VoidCallback onTap;
 
   const _LocationToolbarButton({
+    super.key,
     required this.icon,
     required this.tooltip,
     required this.isActive,

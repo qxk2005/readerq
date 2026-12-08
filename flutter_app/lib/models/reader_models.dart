@@ -1,4 +1,106 @@
+import 'dart:convert';
+
 const Object _metaSentinel = Object();
+
+/// Canonical action IDs for the customizable reader top toolbar (pinned from `ReadingMoreGridSheet`).
+/// Stored locally per-client in SQLite (`pinned_reader_actions`) and never synced across devices.
+abstract final class ReaderTopBarActionIds {
+  static const String viewReader = 'view_reader';
+  static const String viewBlog = 'view_blog';
+  static const String viewWeb = 'view_web';
+  static const String tts = 'tts';
+  static const String picker = 'picker';
+  static const String cleanNoise = 'clean_noise';
+  static const String notebook = 'notebook';
+  static const String workLens = 'work_lens';
+  static const String visualStudio = 'visual_studio';
+  static const String articleQuest = 'article_quest';
+  static const String archive = 'archive';
+  static const String later = 'later';
+  static const String tags = 'tags';
+  static const String sync = 'sync';
+  // Desktop wide-toolbar native extras
+  static const String typography = 'typography';
+  static const String inbox = 'inbox';
+  static const String openExternal = 'open_external';
+
+  static const Set<String> allValidIds = {
+    viewReader,
+    viewBlog,
+    viewWeb,
+    tts,
+    picker,
+    cleanNoise,
+    notebook,
+    workLens,
+    visualStudio,
+    articleQuest,
+    archive,
+    later,
+    tags,
+    sync,
+    typography,
+    inbox,
+    openExternal,
+  };
+
+  /// iPhone duo / compact phone default: strictly 3 high-frequency actions that fit in 1 row
+  /// without horizontal scrolling (原文精读 / AI 深度博客 / 朗读).
+  static const List<String> compactDefaults = [
+    viewReader,
+    viewBlog,
+    tts,
+  ];
+
+  /// Desktop / wide tablet default: preserves the rich desktop bar while letting each client
+  /// customize pins independently via the `⋯` More menu.
+  static const List<String> wideDefaults = [
+    viewReader,
+    viewBlog,
+    viewWeb,
+    picker,
+    cleanNoise,
+    typography,
+    tts,
+    inbox,
+    later,
+    archive,
+    openExternal,
+    notebook,
+  ];
+
+  static List<String>? parseStoredJson(Object? raw) {
+    if (raw == null) return null;
+    if (raw is List) {
+      final seen = <String>{};
+      final out = <String>[];
+      for (final item in raw) {
+        final id = item.toString().trim();
+        if (allValidIds.contains(id) && seen.add(id)) {
+          out.add(id);
+        }
+      }
+      return List.unmodifiable(out);
+    }
+    final str = raw.toString().trim();
+    if (str.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(str);
+      if (decoded is List) {
+        final seen = <String>{};
+        final out = <String>[];
+        for (final item in decoded) {
+          final id = item.toString().trim();
+          if (allValidIds.contains(id) && seen.add(id)) {
+            out.add(id);
+          }
+        }
+        return List.unmodifiable(out);
+      }
+    } catch (_) {}
+    return null;
+  }
+}
 
 class DocumentMeta {
   final String id;
@@ -802,6 +904,7 @@ class AppSettings {
   final String imageModel;
   final bool agentAutoVisual;
   final bool autoCleanArticleNoise;
+  final List<String>? pinnedReaderActions;
 
   const AppSettings({
     this.readwiseToken,
@@ -875,7 +978,18 @@ class AppSettings {
     this.imageModel = 'gpt-image-1',
     this.agentAutoVisual = false,
     this.autoCleanArticleNoise = true,
+    this.pinnedReaderActions,
   });
+
+  List<String> resolvePinnedReaderActions({required bool isCompact}) {
+    final custom = pinnedReaderActions;
+    if (custom != null) return custom;
+    return isCompact
+        ? ReaderTopBarActionIds.compactDefaults
+        : ReaderTopBarActionIds.wideDefaults;
+  }
+
+  bool get hasCustomPinnedReaderActions => pinnedReaderActions != null;
 
   List<String> get workWatchDirs {
     try {
@@ -905,6 +1019,8 @@ class AppSettings {
     String? ttsProvider,
     String? ttsVoice,
     double? ttsSpeed,
+    List<String>? pinnedReaderActions,
+    bool clearPinnedReaderActions = false,
   }) {
     return AppSettings(
       readwiseToken: readwiseToken,
@@ -980,6 +1096,9 @@ class AppSettings {
       imageModel: imageModel,
       agentAutoVisual: agentAutoVisual,
       autoCleanArticleNoise: autoCleanArticleNoise,
+      pinnedReaderActions: clearPinnedReaderActions
+          ? null
+          : (pinnedReaderActions ?? this.pinnedReaderActions),
     );
   }
 
@@ -1078,6 +1197,9 @@ class AppSettings {
       imageModel: (j['image_model'] as String?) ?? 'gpt-image-1',
       agentAutoVisual: j['agent_auto_visual'] == true,
       autoCleanArticleNoise: j['auto_clean_article_noise'] != false,
+      pinnedReaderActions: ReaderTopBarActionIds.parseStoredJson(
+        j['pinned_reader_actions'],
+      ),
     );
   }
 }

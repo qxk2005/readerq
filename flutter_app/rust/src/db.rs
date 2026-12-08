@@ -2949,6 +2949,10 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
             .get("auto_clean_article_noise")
             .map(|s| s != "false")
             .unwrap_or(true),
+        pinned_reader_actions: map
+            .get("pinned_reader_actions")
+            .cloned()
+            .filter(|s| !s.trim().is_empty()),
     })
 }
 
@@ -2957,7 +2961,9 @@ pub fn save_settings_map(conn: &Connection, updates: &HashMap<String, String>) -
     for (k, v) in updates {
         stmt.execute(params![k, v])?;
     }
-    if !updates.contains_key("prefs_updated_ms") {
+    if !updates.contains_key("prefs_updated_ms")
+        && updates.keys().any(|k| k != "pinned_reader_actions")
+    {
         let now_ms = chrono::Utc::now().timestamp_millis().to_string();
         stmt.execute(params!["prefs_updated_ms", now_ms])?;
     }

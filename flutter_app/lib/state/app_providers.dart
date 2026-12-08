@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
@@ -412,7 +413,57 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
       await updateMap({'unfolded_rss_split_ratio': next.toStringAsFixed(3)});
     } catch (_) {}
   }
+
+  int _pinnedActionsRevision = 0;
+
+  void _persistPinnedReaderActionsAsync(String serialized, int rev) {
+    if (!ReaderQCoreBridge.instance.isInitialized) return;
+    unawaited(() async {
+      try {
+        await ReaderQCoreBridge.instance.call(
+          'save_settings',
+          {'pinned_reader_actions': serialized},
+        );
+      } catch (_) {
+        // Ignore transient write errors; next toggle or startup keeps local state consistent.
+      }
+    }());
+    // Keep `_pinnedActionsRevision` referenced so rapid multi-tap ordering is explicit.
+    if (rev != _pinnedActionsRevision) return;
+  }
+
+  /// Per-client local-only toggle for pinning/unpinning a reader top-bar action.
+  /// Never pushed to iCloud or OSS so each device keeps its own toolbar layout.
+  Future<void> togglePinnedReaderAction(
+    String actionId, {
+    required bool isCompactDefault,
+  }) async {
+    if (!ReaderTopBarActionIds.allValidIds.contains(actionId)) return;
+    final current = List<String>.from(
+      state.resolvePinnedReaderActions(isCompact: isCompactDefault),
+    );
+    if (current.contains(actionId)) {
+      current.remove(actionId);
+    } else {
+      current.add(actionId);
+    }
+    final frozen = List<String>.unmodifiable(current);
+    final rev = ++_pinnedActionsRevision;
+    state = state.copyWith(pinnedReaderActions: frozen);
+    _persistPinnedReaderActionsAsync(jsonEncode(frozen), rev);
+  }
+
+  /// Resets this client's pinned reader top-bar actions back to the device default.
+  Future<void> resetPinnedReaderActions() async {
+    final rev = ++_pinnedActionsRevision;
+    state = state.copyWith(clearPinnedReaderActions: true);
+    _persistPinnedReaderActionsAsync('', rev);
+  }
 }
+
+/// Trigger provider to run `课题透镜` analysis on the active document from `ReadingMoreGridSheet`.
+final pendingWorkLensTriggerProvider =
+    StateProvider<({String docId, int tick})?>((ref) => null);
 
 final settingsProvider =
     StateNotifierProvider<SettingsNotifier, AppSettings>((ref) {

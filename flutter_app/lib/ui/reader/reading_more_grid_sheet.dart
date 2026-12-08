@@ -132,6 +132,21 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
     final isLeadingBar = isDuoBar && duoState.isLeading;
     final isSplitStage =
         duoState.isUnfolded || mq.size.width >= 620.0;
+    final isCompactDefault = isDuoBar || mq.size.width < 860.0;
+    final pinnedIds = settings.resolvePinnedReaderActions(
+      isCompact: isCompactDefault,
+    );
+    final pinnedSet = pinnedIds.toSet();
+
+    void handleTogglePin(String actionId) {
+      ReaderHaptics.selectionTick(bypassThrottle: true);
+      unawaited(
+        ref.read(settingsProvider.notifier).togglePinnedReaderAction(
+              actionId,
+              isCompactDefault: isCompactDefault,
+            ),
+      );
+    }
 
     final Alignment alignment;
     final EdgeInsets outerPadding;
@@ -244,6 +259,69 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         // =====================================================
+                        // 0. 顶部置顶引导条（点击卡片左上角图钉即可实时置顶至正文上方）
+                        // =====================================================
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 5.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: palette.accentSoft.withValues(alpha: 0.55),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: palette.accent.withValues(alpha: 0.22),
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                LucideIcons.pin,
+                                size: 12,
+                                color: palette.accent,
+                              ),
+                              const SizedBox(width: 5),
+                              Expanded(
+                                child: Text(
+                                  '点图钉置顶至正文上方（已置顶 ${pinnedIds.length} 项）',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: palette.textSecondary,
+                                  ),
+                                ),
+                              ),
+                              if (settings.hasCustomPinnedReaderActions) ...[
+                                const SizedBox(width: 6),
+                                GestureDetector(
+                                  key: const ValueKey('more_grid_reset_pins'),
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () {
+                                    ReaderHaptics.lightTap();
+                                    unawaited(
+                                      ref
+                                          .read(settingsProvider.notifier)
+                                          .resetPinnedReaderActions(),
+                                    );
+                                  },
+                                  child: Text(
+                                    '恢复默认',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      color: palette.accent,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+
+                        // =====================================================
                         // 1. 置顶高频区：文章流转状态与批注（双列「上图标 + 下简要标题」）
                         // =====================================================
                         _SectionHeaderLabel(
@@ -257,6 +335,11 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                             Expanded(
                               child: _MoreGridTile(
                                 key: const ValueKey('more_grid_archive'),
+                                pinKey: const ValueKey('more_grid_pin_archive'),
+                                isPinned: pinnedSet
+                                    .contains(ReaderTopBarActionIds.archive),
+                                onTogglePin: () => handleTogglePin(
+                                    ReaderTopBarActionIds.archive),
                                 icon: isArchived
                                     ? LucideIcons.inbox
                                     : LucideIcons.archive,
@@ -273,6 +356,11 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                             Expanded(
                               child: _MoreGridTile(
                                 key: const ValueKey('more_grid_later'),
+                                pinKey: const ValueKey('more_grid_pin_later'),
+                                isPinned: pinnedSet
+                                    .contains(ReaderTopBarActionIds.later),
+                                onTogglePin: () => handleTogglePin(
+                                    ReaderTopBarActionIds.later),
                                 icon: isLater
                                     ? LucideIcons.inbox
                                     : LucideIcons.clock,
@@ -293,6 +381,11 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                             Expanded(
                               child: _MoreGridTile(
                                 key: const ValueKey('more_grid_tags'),
+                                pinKey: const ValueKey('more_grid_pin_tags'),
+                                isPinned: pinnedSet
+                                    .contains(ReaderTopBarActionIds.tags),
+                                onTogglePin: () => handleTogglePin(
+                                    ReaderTopBarActionIds.tags),
                                 icon: LucideIcons.tags,
                                 title: '文章标签',
                                 badge: meta.tags.isNotEmpty
@@ -321,6 +414,11 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                             Expanded(
                               child: _MoreGridTile(
                                 key: const ValueKey('more_grid_picker'),
+                                pinKey: const ValueKey('more_grid_pin_picker'),
+                                isPinned: pinnedSet
+                                    .contains(ReaderTopBarActionIds.picker),
+                                onTogglePin: () => handleTogglePin(
+                                    ReaderTopBarActionIds.picker),
                                 icon: LucideIcons.highlighter,
                                 title: isPickerMode ? '退出点选' : '点选划线',
                                 isActive: isPickerMode &&
@@ -350,6 +448,12 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                             Expanded(
                               child: _MoreGridTile(
                                 key: const ValueKey('more_grid_visual_studio'),
+                                pinKey: const ValueKey(
+                                    'more_grid_pin_visual_studio'),
+                                isPinned: pinnedSet.contains(
+                                    ReaderTopBarActionIds.visualStudio),
+                                onTogglePin: () => handleTogglePin(
+                                    ReaderTopBarActionIds.visualStudio),
                                 icon: LucideIcons.imagePlus,
                                 title: '视觉图解工坊',
                                 palette: palette,
@@ -372,6 +476,12 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                             Expanded(
                               child: _MoreGridTile(
                                 key: const ValueKey('more_grid_article_quest'),
+                                pinKey: const ValueKey(
+                                    'more_grid_pin_article_quest'),
+                                isPinned: pinnedSet.contains(
+                                    ReaderTopBarActionIds.articleQuest),
+                                onTogglePin: () => handleTogglePin(
+                                    ReaderTopBarActionIds.articleQuest),
                                 icon: LucideIcons.swords,
                                 title: '文章闯关挑战',
                                 palette: palette,
@@ -406,6 +516,11 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                                       isDocTts && ttsState.isPlaying;
                                   return _MoreGridTile(
                                     key: const ValueKey('more_grid_tts'),
+                                    pinKey: const ValueKey('more_grid_pin_tts'),
+                                    isPinned: pinnedSet
+                                        .contains(ReaderTopBarActionIds.tts),
+                                    onTogglePin: () => handleTogglePin(
+                                        ReaderTopBarActionIds.tts),
                                     icon: isPlaying
                                         ? LucideIcons.pause
                                         : LucideIcons.headphones,
@@ -434,6 +549,12 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                             Expanded(
                               child: _MoreGridTile(
                                 key: const ValueKey('more_grid_notebook'),
+                                pinKey:
+                                    const ValueKey('more_grid_pin_notebook'),
+                                isPinned: pinnedSet
+                                    .contains(ReaderTopBarActionIds.notebook),
+                                onTogglePin: () => handleTogglePin(
+                                    ReaderTopBarActionIds.notebook),
                                 icon: LucideIcons.notebookPen,
                                 title: rightTab == 'notebook'
                                     ? '收起笔记'
@@ -454,25 +575,31 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                             ),
                           ],
                         ),
-                        if (!meta.isVideo) ...[
-                          const SizedBox(height: 7),
-                          Row(
-                            children: [
+                        const SizedBox(height: 7),
+                        Row(
+                          children: [
+                            if (!meta.isVideo) ...[
                               Expanded(
                                 child: _MoreGridTile(
                                   key: const ValueKey('more_grid_clean_noise'),
+                                  pinKey: const ValueKey(
+                                      'more_grid_pin_clean_noise'),
+                                  isPinned: pinnedSet.contains(
+                                      ReaderTopBarActionIds.cleanNoise),
+                                  onTogglePin: () => handleTogglePin(
+                                      ReaderTopBarActionIds.cleanNoise),
                                   icon: activeState.isCleaningNoise
                                       ? LucideIcons.sparkles
                                       : (doc?.isCleaned == true
                                           ? LucideIcons.sparkles
                                           : LucideIcons.wandSparkles),
                                   title: activeState.isCleaningNoise
-                                      ? '正在智能净化…'
+                                      ? '正在净化…'
                                       : (doc?.isCleaned == true
-                                          ? '已净化正文（切回原版）'
+                                          ? '已净化正文'
                                           : (doc?.hasCleanCache == true
-                                              ? '恢复纯净版排版'
-                                              : '智能净化正文噪音')),
+                                              ? '恢复纯净版'
+                                              : '智能净化')),
                                   badge: doc?.isCleaned == true
                                       ? '-${doc!.cleanedRemovedCount}'
                                       : null,
@@ -508,9 +635,35 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                                   },
                                 ),
                               ),
+                              const SizedBox(width: 8),
                             ],
-                          ),
-                        ],
+                            Expanded(
+                              child: _MoreGridTile(
+                                key: const ValueKey('more_grid_work_lens'),
+                                pinKey:
+                                    const ValueKey('more_grid_pin_work_lens'),
+                                isPinned: pinnedSet
+                                    .contains(ReaderTopBarActionIds.workLens),
+                                onTogglePin: () => handleTogglePin(
+                                    ReaderTopBarActionIds.workLens),
+                                icon: LucideIcons.radar,
+                                title: '课题透镜',
+                                palette: palette,
+                                onTap: () {
+                                  ReaderHaptics.lightTap();
+                                  Navigator.of(context).pop();
+                                  ref
+                                      .read(pendingWorkLensTriggerProvider
+                                          .notifier)
+                                      .state = (
+                                    docId: meta.id,
+                                    tick: DateTime.now().microsecondsSinceEpoch,
+                                  );
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
 
                         Padding(
                           padding: const EdgeInsets.symmetric(vertical: 9),
@@ -533,6 +686,12 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                             Expanded(
                               child: _MoreGridTile(
                                 key: const ValueKey('more_grid_view_reader'),
+                                pinKey: const ValueKey(
+                                    'more_grid_pin_view_reader'),
+                                isPinned: pinnedSet
+                                    .contains(ReaderTopBarActionIds.viewReader),
+                                onTogglePin: () => handleTogglePin(
+                                    ReaderTopBarActionIds.viewReader),
                                 icon: meta.isVideo
                                     ? LucideIcons.video
                                     : LucideIcons.bookOpen,
@@ -556,6 +715,12 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                             Expanded(
                               child: _MoreGridTile(
                                 key: const ValueKey('more_grid_view_blog'),
+                                pinKey:
+                                    const ValueKey('more_grid_pin_view_blog'),
+                                isPinned: pinnedSet
+                                    .contains(ReaderTopBarActionIds.viewBlog),
+                                onTogglePin: () => handleTogglePin(
+                                    ReaderTopBarActionIds.viewBlog),
                                 icon: LucideIcons.sparkles,
                                 title: '深度博客',
                                 badge: meta.hasBlog ? '就绪' : null,
@@ -582,6 +747,12 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                             Expanded(
                               child: _MoreGridTile(
                                 key: const ValueKey('more_grid_view_web'),
+                                pinKey:
+                                    const ValueKey('more_grid_pin_view_web'),
+                                isPinned: pinnedSet
+                                    .contains(ReaderTopBarActionIds.viewWeb),
+                                onTogglePin: () => handleTogglePin(
+                                    ReaderTopBarActionIds.viewWeb),
                                 icon: LucideIcons.globe,
                                 title: '原网页',
                                 isActive: viewMode == 'web' && rightTab == null,
@@ -602,6 +773,11 @@ class _ReadingMoreGridPopover extends ConsumerWidget {
                             Expanded(
                               child: _MoreGridTile(
                                 key: const ValueKey('more_grid_sync'),
+                                pinKey: const ValueKey('more_grid_pin_sync'),
+                                isPinned: pinnedSet
+                                    .contains(ReaderTopBarActionIds.sync),
+                                onTogglePin: () => handleTogglePin(
+                                    ReaderTopBarActionIds.sync),
                                 icon: syncState.isSyncing
                                     ? LucideIcons.circleStop
                                     : LucideIcons.refreshCw,
@@ -1138,6 +1314,9 @@ class _MoreGridTile extends StatelessWidget {
   final String title;
   final String? badge;
   final bool isActive;
+  final bool isPinned;
+  final Key? pinKey;
+  final VoidCallback? onTogglePin;
   final ReaderPalette palette;
   final VoidCallback onTap;
 
@@ -1147,6 +1326,9 @@ class _MoreGridTile extends StatelessWidget {
     required this.title,
     this.badge,
     this.isActive = false,
+    this.isPinned = false,
+    this.pinKey,
+    this.onTogglePin,
     required this.palette,
     required this.onTap,
   });
@@ -1198,6 +1380,64 @@ class _MoreGridTile extends StatelessWidget {
                   ],
                 ),
               ),
+              if (onTogglePin != null)
+                Positioned(
+                  top: -5,
+                  left: -5,
+                  child: Tooltip(
+                    message: isPinned ? '取消置顶到正文上方' : '置顶到正文上方',
+                    child: GestureDetector(
+                      key: pinKey,
+                      behavior: HitTestBehavior.opaque,
+                      onTap: onTogglePin,
+                      child: SizedBox(
+                        width: 26,
+                        height: 26,
+                        child: Center(
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 150),
+                            width: 19,
+                            height: 19,
+                            decoration: BoxDecoration(
+                              color: isPinned
+                                  ? palette.accent
+                                  : palette.surface.withValues(
+                                      alpha: palette.isDark ? 0.62 : 0.78,
+                                    ),
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: isPinned
+                                    ? palette.accent
+                                    : palette.border.withValues(alpha: 0.85),
+                                width: isPinned ? 1.0 : 0.8,
+                              ),
+                              boxShadow: isPinned
+                                  ? [
+                                      BoxShadow(
+                                        color: palette.accent
+                                            .withValues(alpha: 0.28),
+                                        blurRadius: 4,
+                                        offset: const Offset(0, 1),
+                                      ),
+                                    ]
+                                  : null,
+                            ),
+                            child: Transform.rotate(
+                              angle: isPinned ? -0.25 : 0.0,
+                              child: Icon(
+                                LucideIcons.pin,
+                                size: 10.5,
+                                color: isPinned
+                                    ? palette.onAccent
+                                    : palette.textMuted.withValues(alpha: 0.65),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               if (badge != null && badge!.isNotEmpty)
                 Positioned(
                   top: -1,
