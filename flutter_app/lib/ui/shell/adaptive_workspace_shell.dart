@@ -219,6 +219,10 @@ class _AdaptiveWorkspaceShellState
         ref.read(settingsCompactPaneModeProvider) == 'detail') {
       return true;
     }
+    if (filter.navTab == 'home' &&
+        ref.read(homeCompanionRetainedAfterTriageProvider)) {
+      return true;
+    }
     return _backHistoryStack.isNotEmpty;
   }
 
@@ -282,6 +286,13 @@ class _AdaptiveWorkspaceShellState
         curFilter.navTab == 'settings' &&
         ref.read(settingsCompactPaneModeProvider) == 'detail') {
       ref.read(settingsCompactPaneModeProvider.notifier).state = 'tree';
+      return true;
+    }
+
+    // 7b. If staying on `home` post-archive companion split, step back smoothly to `HomeFeedView` gallery
+    if (curFilter.navTab == 'home' &&
+        ref.read(homeCompanionRetainedAfterTriageProvider)) {
+      ref.read(homeCompanionRetainedAfterTriageProvider.notifier).state = false;
       return true;
     }
 
@@ -369,6 +380,7 @@ class _AdaptiveWorkspaceShellState
             );
         ref.read(rightInspectorTabProvider.notifier).state = null;
         ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
+        ref.read(homeCompanionRetainedAfterTriageProvider.notifier).state = false;
 
         if (!duoState.isUnfolded) {
           // On outer cover screen, tapping a main tab jumps straight to that tab's root view.
@@ -823,22 +835,7 @@ class _AdaptiveWorkspaceShellState
         child: Focus(
           autofocus: true,
           child: bootstrap.when(
-            loading: () => Scaffold(
-              backgroundColor: palette.background,
-              body: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    CircularProgressIndicator(color: palette.accent),
-                    const SizedBox(height: 16),
-                    Text(
-                      '正在唤醒 ReaderQ Rust 10万级存储内核...',
-                      style: TextStyle(color: palette.textSecondary),
-                    ),
-                  ],
-                ),
-              ),
-            ),
+            loading: () => _ReaderQLaunchSplash(palette: palette),
             error: (err, _) => Scaffold(
               backgroundColor: palette.background,
               body: Center(
@@ -893,6 +890,7 @@ class _AdaptiveWorkspaceShellState
           ),
         );
     ref.read(rightInspectorTabProvider.notifier).state = null;
+    ref.read(homeCompanionRetainedAfterTriageProvider.notifier).state = false;
     if (tab == 'home' ||
         tab == 'zen' ||
         tab == 'feeds' ||
@@ -1272,7 +1270,9 @@ class _AdaptiveWorkspaceShellState
     required DisplayFeature? hinge,
     required bool isTabletop,
   }) {
-    final isFullStageOnly = (filter.navTab == 'home' ||
+    final retainHomeCompanion =
+        ref.watch(homeCompanionRetainedAfterTriageProvider);
+    final isFullStageOnly = ((filter.navTab == 'home' && !retainHomeCompanion) ||
             filter.navTab == 'zen' ||
             filter.navTab == 'feeds' ||
             filter.navTab == 'settings') &&
@@ -1694,7 +1694,9 @@ class _AdaptiveWorkspaceShellState
     required DisplayFeature hinge,
     required bool isTabletop,
   }) {
-    final isFullStageOnly = (filter.navTab == 'home' ||
+    final retainHomeCompanion =
+        ref.watch(homeCompanionRetainedAfterTriageProvider);
+    final isFullStageOnly = ((filter.navTab == 'home' && !retainHomeCompanion) ||
             filter.navTab == 'zen' ||
             filter.navTab == 'feeds' ||
             filter.navTab == 'settings' ||
@@ -2002,11 +2004,15 @@ class _AdaptiveWorkspaceShellState
     required double screenWidth,
   }) {
     final secondaryCollapsed = ref.watch(secondaryListCollapsedProvider);
+    final retainHomeCompanion =
+        ref.watch(homeCompanionRetainedAfterTriageProvider);
     final isFullStageTab = filter.navTab == 'zen' ||
         filter.navTab == 'settings' ||
         filter.navTab == 'highlights' ||
         (filter.navTab == 'feeds' && activeDoc.selectedId == null) ||
-        (filter.navTab == 'home' && activeDoc.selectedId == null);
+        (filter.navTab == 'home' &&
+            activeDoc.selectedId == null &&
+            !retainHomeCompanion);
     final glassScope = MasterpieceGlassScope.of(context);
     final mq = MediaQuery.of(context);
     final duoState = ref.watch(duoShellStateProvider);
@@ -2139,11 +2145,11 @@ class _AdaptiveWorkspaceShellState
                 right: false,
                 child: const InspectorPanels(initialTab: 'notebook'),
               ),
-            'home' => activeDoc.selectedId != null
+            'home' => (activeDoc.selectedId != null || retainHomeCompanion)
                 ? _buildDesktopReadingStage(
                     context: context,
                     palette: palette,
-                    hasOpenArticle: true,
+                    hasOpenArticle: hasOpenReadingDoc,
                     rightTab: rightTab,
                     duoViewMode: duoViewMode,
                     isTabletop: isTabletop,
@@ -2310,6 +2316,7 @@ class _AdaptiveWorkspaceShellState
                   : const BorderRadius.vertical(top: Radius.circular(20)),
               child: InspectorPanels(
                 initialTab: rightTab,
+                compactClose: true,
                 onClose: () =>
                     ref.read(rightInspectorTabProvider.notifier).state = null,
               ),
@@ -2467,22 +2474,41 @@ class _SideNavigationRail extends ConsumerWidget {
           Tooltip(
             message: '命令面板 (⌘K / Ctrl+K)',
             child: InkWell(
+              key: const ValueKey('sidebar_brand_logo_btn'),
               borderRadius: BorderRadius.circular(10),
               onTap: onCommandPalette,
               child: Container(
                 width: 38,
                 height: 38,
                 decoration: BoxDecoration(
-                  color: palette.accent,
                   borderRadius: BorderRadius.circular(10),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black
+                          .withValues(alpha: palette.isDark ? 0.36 : 0.14),
+                      blurRadius: 8,
+                      offset: const Offset(0, 2),
+                    ),
+                  ],
                 ),
-                alignment: Alignment.center,
-                child: Text(
-                  'Q',
-                  style: TextStyle(
-                    color: palette.onAccent,
-                    fontWeight: FontWeight.w800,
-                    fontSize: 18,
+                clipBehavior: Clip.antiAlias,
+                child: Image.asset(
+                  'assets/brand/readerq_icon.png',
+                  width: 38,
+                  height: 38,
+                  fit: BoxFit.cover,
+                  filterQuality: FilterQuality.high,
+                  errorBuilder: (_, __, ___) => Container(
+                    color: palette.accent,
+                    alignment: Alignment.center,
+                    child: Text(
+                      'Q',
+                      style: TextStyle(
+                        color: palette.onAccent,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 18,
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -2714,6 +2740,7 @@ class _SyncFloatingPill extends StatelessWidget {
       'highlights' => syncState.total > 0
           ? '同步划线与批注 (第 ${syncState.fetched}/${syncState.total} 批)'
           : '同步划线与批注$countSuffix',
+      'reconcile' => '核对云端清单$countSuffix',
       'prefetch' => '离线下载$bucketName$countSuffix',
       'offline_bucket' => '离线下载$bucketName$countSuffix',
       _ => '正在极速增量同步...',
@@ -3106,9 +3133,35 @@ class _FloatingTtsMiniBar extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final isFollowing = ref.watch(ttsFollowScrollActiveProvider);
+    final activeDocId =
+        ref.watch(activeDocumentProvider.select((s) => s.selectedId));
+    final curViewMode = ref.watch(duoReaderViewModeProvider);
+    final isViewingSpokenTarget =
+        activeDocId == state.documentId && curViewMode == state.sourceMode;
+    final isDetached = !isFollowing || !isViewingSpokenTarget;
+
+    void resumeFollowSpokenParagraph() {
+      ReaderHaptics.lightTap();
+      final docId = state.documentId;
+      if (docId != null && activeDocId != docId) {
+        unawaited(
+          ref.read(activeDocumentProvider.notifier).selectDocument(docId),
+        );
+      }
+      ref.read(duoReaderViewModeProvider.notifier).state = state.sourceMode;
+      ref.read(ttsFollowScrollActiveProvider.notifier).state = true;
+      ref.read(ttsRefocusRequestProvider.notifier).state++;
+    }
+
+    const acousticCyan = Color(0xFF0891B2);
+    final acousticFg =
+        palette.isDark ? const Color(0xFF22D3EE) : acousticCyan;
     final subtitleText = state.isBuffering
         ? '正在合成自然段 ${state.currentBlockIndex + 1} / ${state.totalBlocks}...'
-        : '${state.sourceMode == "blog" ? "AI博客" : "段落"} ${state.currentBlockIndex + 1} / ${state.totalBlocks}${state.usingOfflineFallback ? " · 离线音色" : ""}';
+        : (isDetached
+            ? '已暂离跟读 · 点此回到第 ${state.currentBlockIndex + 1} 段'
+            : '${state.sourceMode == "blog" ? "AI博客" : "段落"} ${state.currentBlockIndex + 1} / ${state.totalBlocks}${state.usingOfflineFallback ? " · 离线音色" : ""} · 跟读中');
 
     return FrostedGlassSurface(
       palette: palette,
@@ -3118,42 +3171,105 @@ class _FloatingTtsMiniBar extends ConsumerWidget {
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       child: Row(
         children: [
-          if (state.isBuffering)
-            SizedBox(
-              width: 17,
-              height: 17,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                color: palette.accent,
-              ),
-            )
-          else
-            Icon(LucideIcons.headphones, size: 18, color: palette.accent),
-          const SizedBox(width: 9),
           Expanded(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  state.documentTitle ?? '正在朗读',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12.3,
-                    fontWeight: FontWeight.w600,
-                    color: palette.textPrimary,
+            child: GestureDetector(
+              key: const ValueKey('floating_tts_refocus_area'),
+              behavior: HitTestBehavior.opaque,
+              onTap: resumeFollowSpokenParagraph,
+              child: Row(
+                children: [
+                  if (state.isBuffering)
+                    SizedBox(
+                      width: 17,
+                      height: 17,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: acousticFg,
+                      ),
+                    )
+                  else
+                    Icon(
+                      isDetached
+                          ? LucideIcons.locateFixed
+                          : LucideIcons.audioLines,
+                      size: 18,
+                      color: acousticFg,
+                    ),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          state.documentTitle ?? '正在朗读',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12.3,
+                            fontWeight: FontWeight.w600,
+                            color: palette.textPrimary,
+                          ),
+                        ),
+                        Text(
+                          subtitleText,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 10.8,
+                            fontWeight:
+                                isDetached ? FontWeight.w700 : FontWeight.w500,
+                            color: isDetached ? acousticFg : palette.textMuted,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                Text(
-                  subtitleText,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 10.8, color: palette.textMuted),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
+          if (isDetached) ...[
+            const SizedBox(width: 4),
+            GestureDetector(
+              key: const ValueKey('floating_tts_refocus_btn'),
+              behavior: HitTestBehavior.opaque,
+              onTap: resumeFollowSpokenParagraph,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: acousticFg.withValues(
+                    alpha: palette.isDark ? 0.22 : 0.14,
+                  ),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: acousticFg.withValues(alpha: 0.45),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      LucideIcons.locateFixed,
+                      size: 11.5,
+                      color: acousticFg,
+                    ),
+                    const SizedBox(width: 3),
+                    Text(
+                      '回跟读',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        color: acousticFg,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(width: 4),
           GestureDetector(
             key: const ValueKey('floating_tts_voice_btn'),
             behavior: HitTestBehavior.opaque,
@@ -3308,7 +3424,7 @@ class _CommandPaletteDialogState extends ConsumerState<_CommandPaletteDialog> {
         }
       ),
       (
-        '立即增量同步 Readwise 10万级文库',
+        '立即增量同步 Readwise 文库',
         '$modKey⇧S',
         LucideIcons.refreshCw,
         () {
@@ -3434,6 +3550,100 @@ class _CommandPaletteDialogState extends ConsumerState<_CommandPaletteDialog> {
                 ),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Refined editorial launch splash shown briefly while local workspace initializes.
+class _ReaderQLaunchSplash extends StatelessWidget {
+  final ReaderPalette palette;
+
+  const _ReaderQLaunchSplash({required this.palette});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      key: const ValueKey('readerq_launch_splash'),
+      backgroundColor: palette.background,
+      body: Container(
+        decoration: BoxDecoration(
+          gradient: RadialGradient(
+            center: const Alignment(0, -0.18),
+            radius: 0.85,
+            colors: [
+              palette.accent.withValues(alpha: palette.isDark ? 0.14 : 0.08),
+              palette.background,
+            ],
+          ),
+        ),
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 72,
+                height: 72,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(20),
+                  boxShadow: [
+                    BoxShadow(
+                      color: palette.accent.withValues(
+                        alpha: palette.isDark ? 0.28 : 0.18,
+                      ),
+                      blurRadius: 24,
+                      spreadRadius: 1,
+                      offset: const Offset(0, 8),
+                    ),
+                  ],
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(20),
+                  child: Image.asset(
+                    'assets/brand/readerq_icon.png',
+                    width: 72,
+                    height: 72,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => Container(
+                      color: palette.accent,
+                      alignment: Alignment.center,
+                      child: const Text(
+                        'Q',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 32,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 18),
+              Text(
+                'ReaderQ',
+                style: TextStyle(
+                  fontSize: 21,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0.4,
+                  color: palette.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 14),
+              SizedBox(
+                width: 108,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(999),
+                  child: LinearProgressIndicator(
+                    minHeight: 3,
+                    backgroundColor: palette.border.withValues(alpha: 0.55),
+                    valueColor: AlwaysStoppedAnimation<Color>(palette.accent),
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),

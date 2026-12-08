@@ -3533,8 +3533,10 @@ pub fn get_offline_and_sync_status(conn: &Connection) -> Result<serde_json::Valu
     }
 
     let now_epoch = Utc::now().timestamp();
+    // Periodic full active-list ghost reconciliation runs at most once every 24h (86400s);
+    // everyday saves/moves/archives are handled in <1s by `updatedAfter` realtime delta sync!
     let needs_curated_reconcile =
-        !curated_reconcile_v2 || (now_epoch - last_curated_reconcile_epoch) > 900;
+        !curated_reconcile_v2 || (now_epoch - last_curated_reconcile_epoch) > 86400;
     let needs_highlights_alignment = has_v2_cursor || !v2_full_aligned;
 
     Ok(serde_json::json!({

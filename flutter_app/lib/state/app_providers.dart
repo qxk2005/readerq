@@ -465,6 +465,15 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
 final pendingWorkLensTriggerProvider =
     StateProvider<({String docId, int tick})?>((ref) => null);
 
+/// Whether the reading pane is currently auto-following the actively spoken TTS paragraph.
+/// Becomes `false` as soon as the user manually scrolls away; tapping the floating TTS control
+/// bar sets it back to `true` and increments `ttsRefocusRequestProvider`.
+final ttsFollowScrollActiveProvider = StateProvider<bool>((ref) => true);
+
+/// Monotonic trigger incremented when the user taps the floating TTS control bar to jump back
+/// to the currently spoken paragraph and resume auto-follow.
+final ttsRefocusRequestProvider = StateProvider<int>((ref) => 0);
+
 final settingsProvider =
     StateNotifierProvider<SettingsNotifier, AppSettings>((ref) {
   final notifier = SettingsNotifier();
@@ -595,6 +604,19 @@ class ArchivedUndoSnapshot {
 
 final lastArchivedDocProvider =
     StateProvider<ArchivedUndoSnapshot?>((ref) => null);
+
+/// Keeps split-screen workspaces (Desktop / iPad / Unfolded iPhone duo) in the
+/// `探索待读 / 课题列表` companion split stage after archiving/trashing an article
+/// opened from `home` (`首页`), instead of hijacking `navTab` into `library` (`全部文章`)
+/// or abruptly jumping back to the full-screen `HomeFeedView` gallery.
+final homeCompanionRetainedAfterTriageProvider =
+    StateProvider<bool>((ref) => false);
+
+/// Tracks whether the current `home` companion reading session was entered from
+/// `课题严选` (`'work_radar'`) vs regular Explore gallery (`'explore'`).
+/// Strictly prevents mixing unrelated full-library items below curated `严选` items.
+final homeCompanionSourceModeProvider =
+    StateProvider<String>((ref) => 'explore');
 
 /// Sub-second background Readwise V3 + OSS state synchronizer (completely silent, zero modal spinners):
 /// - `flushOutboxNow()`: 0ms immediate push for `archive / later / new`, `tags/metadata`, `highlights`, and exit-time `reading_progress`
@@ -1088,6 +1110,7 @@ class ActiveDocumentNotifier extends StateNotifier<ActiveDocumentState> {
 
     // Opening a new article clears any previous post-archive undo banner
     _ref.read(lastArchivedDocProvider.notifier).state = null;
+    _ref.read(homeCompanionRetainedAfterTriageProvider.notifier).state = false;
 
     if (state.selectedId != docId) {
       _ref.read(duoReaderViewModeProvider.notifier).state = 'reader';
@@ -2126,22 +2149,32 @@ Future<void> triageOpenDocument(
     return;
   }
 
-  // Exit current article & route cleanly by screen posture
+  // Exit current article & route cleanly by screen posture while preserving
+  // the active reading list context (`home` 探索待读/课题列表, `feeds` 订阅, or `library` 文库)!
+  final currentNavTab = ref.read(workspaceFilterProvider).navTab;
   ref.read(rightInspectorTabProvider.notifier).state = null;
   ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
   await ref.read(activeDocumentProvider.notifier).selectDocument(null);
 
   if (isSplitTwoPaneStage) {
     ref.read(duoCompanionModeProvider.notifier).state = 'list';
+    final keepHomeCompanion = currentNavTab == 'home';
+    ref.read(homeCompanionRetainedAfterTriageProvider.notifier).state =
+        keepHomeCompanion;
     ref.read(workspaceFilterProvider.notifier).update(
           (s) => s.copyWith(
-            navTab: s.navTab == 'feeds' ? 'feeds' : 'library',
+            navTab: switch (s.navTab) {
+              'home' => 'home',
+              'feeds' => 'feeds',
+              _ => 'library',
+            },
             location: (s.location == 'archive' || s.location == 'trash')
                 ? 'all'
                 : s.location,
           ),
         );
   } else {
+    ref.read(homeCompanionRetainedAfterTriageProvider.notifier).state = false;
     ref.read(workspaceFilterProvider.notifier).update(
           (s) => s.copyWith(
             navTab: s.navTab == 'feeds' ? 'feeds' : 'home',
@@ -2159,6 +2192,7 @@ Future<void> undoLastArchivedDocument(WidgetRef ref) async {
   if (snap == null) return;
   ReaderHaptics.confirmSuccess();
   ref.read(lastArchivedDocProvider.notifier).state = null;
+  ref.read(homeCompanionRetainedAfterTriageProvider.notifier).state = false;
   await ref
       .read(documentListProvider.notifier)
       .moveDocumentsOptimistic([snap.id], snap.previousLocation);

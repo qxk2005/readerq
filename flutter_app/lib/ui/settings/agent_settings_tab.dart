@@ -1026,7 +1026,13 @@ class _AgentSettingsTabState extends ConsumerState<AgentSettingsTab> {
                   onPressed:
                       _isSaving ? null : () => _saveCurrentModeFields(),
                   icon: const Icon(LucideIcons.save, size: 15),
-                  child: Text(_isSaving ? '保存中…' : '保存 Codex 与生图引擎配置'),
+                  child: Flexible(
+                    child: Text(
+                      _isSaving ? '保存中…' : '保存 Codex 与生图引擎配置',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
                 ),
               ),
             ],
@@ -1097,14 +1103,16 @@ class _AgentSettingsTabState extends ConsumerState<AgentSettingsTab> {
                                 : palette.accent,
                           ),
                           const SizedBox(width: 8),
-                          Text(
-                            rwMcpReady
-                                ? 'Readwise 官方远程 MCP (mcp2.readwise.io) 已挂载'
-                                : '尚未挂载 Readwise 官方远程 MCP',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                              color: palette.textPrimary,
+                          Flexible(
+                            child: Text(
+                              rwMcpReady
+                                  ? 'Readwise 官方远程 MCP (mcp2.readwise.io) 已挂载'
+                                  : '尚未挂载 Readwise 官方远程 MCP',
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: palette.textPrimary,
+                              ),
                             ),
                           ),
                         ],
@@ -1282,8 +1290,8 @@ class _AgentSettingsTabState extends ConsumerState<AgentSettingsTab> {
         _sectionCard(
           palette: palette,
           icon: LucideIcons.sparkles,
-          title: '阅读正文灵犀共鸣微胶囊',
-          subtitle: '打开与当前研究高度契合的文章时，在顶部与关键段落旁生成默认收起的单行微胶囊提示',
+          title: '阅读正文课题共鸣导览',
+          subtitle: '打开与当前研究高度契合的文章时，默认展开呈现文章顶部共鸣总览与关键段落洞察，并支持悬浮导览跳转',
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -1296,7 +1304,7 @@ class _AgentSettingsTabState extends ConsumerState<AgentSettingsTab> {
                       {'work_auto_reading_hints': v.toString()});
                 },
                 title: Text(
-                  '阅读正文开启「课题共鸣微胶囊」',
+                  '阅读正文开启「课题共鸣」',
                   style: TextStyle(
                     fontSize: 13.3,
                     fontWeight: FontWeight.w600,
@@ -1304,7 +1312,7 @@ class _AgentSettingsTabState extends ConsumerState<AgentSettingsTab> {
                   ),
                 ),
                 subtitle: Text(
-                  '默认克制收起为 1 行微胶囊，不打断沉浸精读，轻点即可展开查看关联启发',
+                  '默认展开呈现并支持点击跳转与悬浮导航条切换，划词高亮与语音朗读自动跳过共鸣区',
                   style: TextStyle(
                     fontSize: 11.8,
                     color: palette.textSecondary,
@@ -1661,7 +1669,13 @@ class _AgentSettingsTabState extends ConsumerState<AgentSettingsTab> {
                   onPressed:
                       _isSaving ? null : () => _saveCurrentModeFields(),
                   icon: const Icon(LucideIcons.save, size: 15),
-                  child: Text(_isSaving ? '保存并同步网关…' : '保存远程网关与 Tailscale 配置'),
+                  child: Flexible(
+                    child: Text(
+                      _isSaving ? '保存并同步网关…' : '保存远程网关与 Tailscale 配置',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
                 ),
               ),
             ],

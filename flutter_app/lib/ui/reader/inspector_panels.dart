@@ -15,6 +15,7 @@ import '../agent/unified_agent_hub.dart';
 import '../common/masterpiece_glass.dart';
 import '../common/native_markdown_view.dart';
 import '../common/tag_capsule_editor.dart';
+import 'article_info_helpers.dart';
 import 'duo_article_companion_cover.dart';
 
 /// Shared trigger allowing text-selection "AI 解释" in `NativeReadingPane`
@@ -28,12 +29,14 @@ final pendingGhostReaderPromptProvider = StateProvider<String?>((ref) => null);
 class InspectorPanels extends ConsumerStatefulWidget {
   final String initialTab;
   final bool isSheet;
+  final bool compactClose;
   final VoidCallback? onClose;
 
   const InspectorPanels({
     super.key,
     this.initialTab = 'notebook',
     this.isSheet = false,
+    this.compactClose = false,
     this.onClose,
   });
 
@@ -483,145 +486,190 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // 1. Segmented 3-Tab Switcher Header
+            // 1. Segmented 3-Tab Switcher Header (generous spacing on desktop & narrow screens)
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Container(
-                      height: 36,
-                      padding: const EdgeInsets.all(3),
-                      decoration: BoxDecoration(
-                        color: palette.surfaceElevated,
-                        borderRadius: BorderRadius.circular(9),
-                        border: Border.all(color: palette.border),
-                      ),
-                      child: Row(
-                        children: _tabs.map((tab) {
-                          final selected = _activeTab == tab.id;
-                          return Expanded(
-                            child: GestureDetector(
-                              onTap: () {
-                                setState(() => _activeTab = tab.id);
-                                if (!widget.isSheet) {
-                                  ref
-                                      .read(rightInspectorTabProvider.notifier)
-                                      .state = tab.id;
-                                }
-                              },
-                              behavior: HitTestBehavior.opaque,
-                              child: AnimatedContainer(
-                                duration: const Duration(milliseconds: 140),
-                                decoration: BoxDecoration(
-                                  color: selected
-                                      ? palette.surface
-                                      : Colors.transparent,
-                                  borderRadius: BorderRadius.circular(6),
-                                  boxShadow: selected
-                                      ? [
-                                          BoxShadow(
-                                            color: Colors.black.withValues(
-                                              alpha: palette.isDark ? 0.25 : 0.06,
+              child: LayoutBuilder(
+                builder: (context, headerConstraints) {
+                  final tightHeader = headerConstraints.maxWidth < 310;
+                  return Row(
+                    children: [
+                      Expanded(
+                        child: Container(
+                          key: const ValueKey('inspector_segmented_tab_bar'),
+                          height: 38,
+                          padding: const EdgeInsets.all(3),
+                          decoration: BoxDecoration(
+                            color: palette.surfaceElevated,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: palette.border),
+                          ),
+                          child: Row(
+                            children: _tabs.map((tab) {
+                              final selected = _activeTab == tab.id;
+                              return Expanded(
+                                child: GestureDetector(
+                                  onTap: () {
+                                    setState(() => _activeTab = tab.id);
+                                    if (!widget.isSheet) {
+                                      ref
+                                          .read(
+                                            rightInspectorTabProvider.notifier,
+                                          )
+                                          .state = tab.id;
+                                    }
+                                  },
+                                  behavior: HitTestBehavior.opaque,
+                                  child: AnimatedContainer(
+                                    duration: const Duration(milliseconds: 140),
+                                    padding: EdgeInsets.symmetric(
+                                      horizontal: tightHeader ? 3 : 6,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: selected
+                                          ? palette.surface
+                                          : Colors.transparent,
+                                      borderRadius: BorderRadius.circular(7),
+                                      boxShadow: selected
+                                          ? [
+                                              BoxShadow(
+                                                color: Colors.black.withValues(
+                                                  alpha: palette.isDark
+                                                      ? 0.25
+                                                      : 0.06,
+                                                ),
+                                                blurRadius: 4,
+                                                offset: const Offset(0, 1),
+                                              ),
+                                            ]
+                                          : const [],
+                                    ),
+                                    alignment: Alignment.center,
+                                    child: Row(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      children: [
+                                        Icon(
+                                          tab.icon,
+                                          size: tightHeader ? 12.5 : 13.5,
+                                          color: selected
+                                              ? palette.accent
+                                              : palette.textMuted,
+                                        ),
+                                        SizedBox(width: tightHeader ? 3 : 5),
+                                        Flexible(
+                                          child: Text(
+                                            tab.label,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize:
+                                                  tightHeader ? 11.5 : 12.3,
+                                              fontWeight: selected
+                                                  ? FontWeight.w700
+                                                  : FontWeight.w500,
+                                              color: selected
+                                                  ? palette.textPrimary
+                                                  : palette.textSecondary,
                                             ),
-                                            blurRadius: 4,
-                                            offset: const Offset(0, 1),
                                           ),
-                                        ]
-                                      : const [],
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }).toList(),
+                          ),
+                        ),
+                      ),
+                      if (widget.onClose != null) ...[
+                        const SizedBox(width: 8),
+                        if (widget.compactClose)
+                          Tooltip(
+                            message: '收起右侧栏',
+                            child: GestureDetector(
+                              key: const ValueKey('inspector_compact_close_btn'),
+                              behavior: HitTestBehavior.opaque,
+                              onTap: widget.onClose,
+                              child: Container(
+                                width: 34,
+                                height: 34,
+                                decoration: BoxDecoration(
+                                  color: palette.surfaceElevated,
+                                  borderRadius: BorderRadius.circular(9),
+                                  border: Border.all(color: palette.border),
+                                ),
+                                alignment: Alignment.center,
+                                child: Icon(
+                                  LucideIcons.panelRightClose,
+                                  size: 16,
+                                  color: palette.textSecondary,
+                                ),
+                              ),
+                            ),
+                          )
+                        else
+                          Tooltip(
+                            message: '返回正文',
+                            child: GestureDetector(
+                              key: const ValueKey('inspector_back_to_reader_btn'),
+                              behavior: HitTestBehavior.opaque,
+                              onTap: widget.onClose,
+                              child: Container(
+                                height: 36,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: palette.accentSoft,
+                                  borderRadius: BorderRadius.circular(9),
+                                  border: Border.all(
+                                    color: palette.accent.withValues(
+                                      alpha: 0.35,
+                                    ),
+                                  ),
                                 ),
                                 alignment: Alignment.center,
                                 child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  mainAxisSize: MainAxisSize.min,
                                   children: [
                                     Icon(
-                                      tab.icon,
-                                      size: 13,
-                                      color: selected
-                                          ? palette.accent
-                                          : palette.textMuted,
+                                      LucideIcons.chevronLeft,
+                                      size: 14,
+                                      color: palette.accent,
                                     ),
-                                    const SizedBox(width: 4),
-                                    Flexible(
-                                      child: Text(
-                                        tab.label,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          fontWeight: selected
-                                              ? FontWeight.w700
-                                              : FontWeight.w500,
-                                          color: selected
-                                              ? palette.textPrimary
-                                              : palette.textSecondary,
-                                        ),
+                                    const SizedBox(width: 2),
+                                    Text(
+                                      '正文',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: palette.accent,
                                       ),
                                     ),
                                   ],
                                 ),
                               ),
                             ),
-                          );
-                        }).toList(),
-                      ),
-                    ),
-                  ),
-                  if (widget.onClose != null) ...[
-                    const SizedBox(width: 8),
-                    Material(
-                      color: Colors.transparent,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: widget.onClose,
-                        child: Container(
-                          height: 36,
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          decoration: BoxDecoration(
-                            color: palette.accentSoft,
-                            borderRadius: BorderRadius.circular(8),
-                            border: Border.all(
-                              color: palette.accent.withValues(alpha: 0.35),
-                            ),
                           ),
-                          alignment: Alignment.center,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                LucideIcons.bookOpen,
-                                size: 13.5,
-                                color: palette.accent,
-                              ),
-                              const SizedBox(width: 5),
-                              Text(
-                                '返回正文',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                  color: palette.accent,
-                                ),
-                              ),
-                            ],
+                      ] else if (widget.isSheet) ...[
+                        const SizedBox(width: 8),
+                        ShadButton.ghost(
+                          width: 32,
+                          height: 32,
+                          padding: EdgeInsets.zero,
+                          onPressed: () => Navigator.of(context).maybePop(),
+                          child: Icon(
+                            LucideIcons.x,
+                            size: 16,
+                            color: palette.textSecondary,
                           ),
                         ),
-                      ),
-                    ),
-                  ] else if (widget.isSheet) ...[
-                    const SizedBox(width: 8),
-                    ShadButton.ghost(
-                      width: 32,
-                      height: 32,
-                      padding: EdgeInsets.zero,
-                      onPressed: () => Navigator.of(context).maybePop(),
-                      child: Icon(
-                        LucideIcons.x,
-                        size: 16,
-                        color: palette.textSecondary,
-                      ),
-                    ),
-                  ],
-                ],
+                      ],
+                    ],
+                  );
+                },
               ),
             ),
             Divider(height: 1, thickness: 1, color: palette.border),
@@ -848,6 +896,21 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
                     );
                   }).toList(),
                 ),
+              ArticleSmartTagSuggestions(
+                doc: doc,
+                palette: palette,
+                onApplyTag: (tag) {
+                  final clean = tag.trim();
+                  if (clean.isEmpty) return;
+                  if (meta.tags
+                      .any((e) => e.toLowerCase() == clean.toLowerCase())) {
+                    return;
+                  }
+                  ref
+                      .read(activeDocumentProvider.notifier)
+                      .updateDocumentMetadata(tags: [...meta.tags, clean]);
+                },
+              ),
             ],
           ),
         ),
@@ -995,19 +1058,16 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
           ),
           const SizedBox(height: 6),
           Container(
-            padding: const EdgeInsets.all(12),
+            padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
               color: palette.surface,
               borderRadius: BorderRadius.circular(10),
               border: Border.all(color: palette.border),
             ),
-            child: SelectableText(
-              meta.summary!.trim(),
-              style: TextStyle(
-                fontSize: 13,
-                height: 1.55,
-                color: palette.textPrimary,
-              ),
+            child: FormattedSummaryView(
+              summary: meta.summary!.trim(),
+              palette: palette,
+              selectable: true,
             ),
           ),
         ],

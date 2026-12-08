@@ -224,7 +224,9 @@ class TtsSmartNarratorSanitizer {
     if (b.kind == 'code_block' ||
         b.kind == 'math_block' ||
         b.kind == 'divider' ||
-        b.kind == 'image') {
+        b.kind == 'image' ||
+        b.kind == 'work_insight' ||
+        b.kind == 'resonance') {
       return '';
     }
 

@@ -14,6 +14,7 @@ import '../common/masterpiece_glass.dart';
 import '../common/tag_capsule_editor.dart';
 import '../feeds/rss_feeds_view.dart';
 import '../library/document_list_pane.dart';
+import 'article_info_helpers.dart';
 import 'reading_companion_list.dart';
 import '../video/video_studio_pane.dart';
 
@@ -70,7 +71,7 @@ Future<void> showDocumentMetadataEditorDialog({
         padding: duoSafe,
         child: ShadDialog(
         title: const Text('编辑文章标签与元数据'),
-        description: const Text('修改将实时写入本地十万级索引，并自动回写同步至 Readwise 云端。'),
+        description: const Text('修改将实时写入本地索引，并自动回写同步至 Readwise 云端。'),
         actions: [
           ShadButton.outline(
             onPressed: () => Navigator.of(ctx).pop(false),
@@ -103,6 +104,17 @@ Future<void> showDocumentMetadataEditorDialog({
                   contextTags: contextTags,
                   placeholder: '为这篇文章添加 #标签...',
                 ),
+                if (openDoc != null && openDoc.meta.id == meta.id)
+                  AnimatedBuilder(
+                    animation: tagCapsuleCtrl,
+                    builder: (_, __) => ArticleSmartTagSuggestions(
+                      doc: openDoc,
+                      palette: palette,
+                      compact: true,
+                      appliedTagsOverride: tagCapsuleCtrl.tags,
+                      onApplyTag: (tag) => tagCapsuleCtrl.addTag(tag),
+                    ),
+                  ),
                 const SizedBox(height: 14),
                 Text(
                   '文章标题',
@@ -288,12 +300,31 @@ class _DuoArticleCompanionPaneState
 
     _syncControllerIfDocChanged(doc);
 
-    // If no document is open (e.g. Library root before selection), show standard list directly
+    // If no document is open (e.g. Library root or post-archive in `home` / `feeds`),
+    // preserve the exact active workspace list (`HomeReadingCompanionPane` / `RssFeedsWorkspaceView` / `DocumentListPane`)!
     if (activeState.selectedId == null) {
       if (isFeedsContext) {
         return RssFeedsWorkspaceView(
           onOpenDocument: (d) =>
               ref.read(activeDocumentProvider.notifier).selectDocument(d.id),
+        );
+      }
+      if (navTab == 'home') {
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 4, 12),
+          child: FrostedGlassSurface(
+            palette: palette,
+            blurSigma: 24,
+            opacityBoost: 0.06,
+            borderRadius: BorderRadius.circular(22),
+            padding: EdgeInsets.zero,
+            child: HomeReadingCompanionPane(
+              isDockedToReader: false,
+              onOpenDocument: (d) => ref
+                  .read(activeDocumentProvider.notifier)
+                  .selectDocument(d.id),
+            ),
+          ),
         );
       }
       return DocumentListPane(
@@ -921,6 +952,24 @@ class _DuoArticleCompanionPaneState
               ),
             ],
 
+            if (!_inlineTagAdderOpen)
+              ArticleSmartTagSuggestions(
+                doc: doc,
+                palette: palette,
+                compact: true,
+                onApplyTag: (tag) {
+                  final clean = tag.trim();
+                  if (clean.isEmpty) return;
+                  if (meta.tags
+                      .any((e) => e.toLowerCase() == clean.toLowerCase())) {
+                    return;
+                  }
+                  ref
+                      .read(activeDocumentProvider.notifier)
+                      .updateDocumentMetadata(tags: [...meta.tags, clean]);
+                },
+              ),
+
             // 6. Summary & Global Notes Preview
             if (meta.summary != null && meta.summary!.trim().isNotEmpty) ...[
               const SizedBox(height: 14),
@@ -932,16 +981,13 @@ class _DuoArticleCompanionPaneState
                   color: palette.textMuted,
                 ),
               ),
-              const SizedBox(height: 5),
-              Text(
-                meta.summary!.trim(),
-                maxLines: 5,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12.8,
-                  height: 1.52,
-                  color: palette.textSecondary,
-                ),
+              const SizedBox(height: 6),
+              FormattedSummaryView(
+                summary: meta.summary!.trim(),
+                palette: palette,
+                selectable: false,
+                maxBlocks: 4,
+                fontSize: 12.8,
               ),
             ],
 

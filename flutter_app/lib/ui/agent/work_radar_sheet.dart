@@ -919,7 +919,228 @@ class _WorkRadarHomeStripState extends ConsumerState<WorkRadarHomeStrip> {
   }
 }
 
-/// Top-of-article Topic Resonance Micro-Capsule (collapsed single-line pill by default, tap to expand!).
+/// Live progress card shown in the top resonance slot while the background agent
+/// analyzes the article against active work/research topics, giving the reader
+/// clear real-time expectation instead of an empty gap.
+class TopicResonanceProgressCard extends StatelessWidget {
+  final ReaderPalette palette;
+  final String stageText;
+  final int elapsedSeconds;
+
+  const TopicResonanceProgressCard({
+    super.key,
+    required this.palette,
+    required this.stageText,
+    this.elapsedSeconds = 0,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final elapsedBadge = elapsedSeconds > 0 ? ' · ${elapsedSeconds}s' : '';
+    return SelectionContainer.disabled(
+      child: Container(
+        key: const ValueKey('topic_resonance_progress_card'),
+        margin: const EdgeInsets.only(top: 12, bottom: 8),
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: palette.accentSoft.withValues(alpha: 0.44),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: palette.accent.withValues(alpha: 0.34),
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(13, 11, 13, 10),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  SizedBox(
+                    width: 15,
+                    height: 15,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: palette.accent,
+                    ),
+                  ),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Text(
+                              '课题共鸣生成中$elapsedBadge',
+                              style: TextStyle(
+                                fontSize: 12.4,
+                                fontWeight: FontWeight.w800,
+                                color: palette.accent,
+                              ),
+                            ),
+                            const Spacer(),
+                            Text(
+                              '后台分析中，可继续阅读',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: palette.textMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          stageText,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            height: 1.4,
+                            color: palette.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            LinearProgressIndicator(
+              minHeight: 2.5,
+              backgroundColor: palette.accent.withValues(alpha: 0.12),
+              valueColor: AlwaysStoppedAnimation<Color>(
+                palette.accent.withValues(alpha: 0.72),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Non-intrusive frosted floating banner shown when Topic Resonance finishes
+/// generating while the user has already scrolled down reading the article,
+/// preventing unexpected layout jumps and letting the user refresh on demand.
+class FloatingResonanceReadyBanner extends StatelessWidget {
+  final DocWorkInsightModel insight;
+  final ReaderPalette palette;
+  final VoidCallback onRefreshApply;
+  final VoidCallback onDismiss;
+
+  const FloatingResonanceReadyBanner({
+    super.key,
+    required this.insight,
+    required this.palette,
+    required this.onRefreshApply,
+    required this.onDismiss,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final hitCount = insight.blockAnnotations.length;
+    final topicText = insight.matchedTopics.isNotEmpty
+        ? insight.matchedTopics.first
+        : null;
+    final summaryLabel = hitCount > 0
+        ? '课题共鸣已就绪 · 命中 $hitCount 处${topicText != null ? " ($topicText)" : ""}'
+        : '课题共鸣已就绪${topicText != null ? " · $topicText" : ""}';
+
+    return SelectionContainer.disabled(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: FrostedGlassSurface(
+          key: const ValueKey('floating_resonance_ready_banner'),
+          palette: palette,
+          blurSigma: 22,
+          opacityBoost: 0.14,
+          borderRadius: BorderRadius.circular(999),
+          customBorderColor: palette.accent.withValues(alpha: 0.45),
+          padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(LucideIcons.sparkles, size: 14, color: palette.accent),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  summaryLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: palette.textPrimary,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              GestureDetector(
+                key: const ValueKey('resonance_ready_refresh_btn'),
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  ReaderHaptics.confirmSuccess();
+                  onRefreshApply();
+                },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: palette.accent,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        LucideIcons.refreshCw,
+                        size: 11,
+                        color: Colors.white,
+                      ),
+                      SizedBox(width: 4),
+                      Text(
+                        '刷新展示',
+                        style: TextStyle(
+                          fontSize: 11.4,
+                          fontWeight: FontWeight.w800,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
+              GestureDetector(
+                key: const ValueKey('resonance_ready_dismiss_btn'),
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  ReaderHaptics.lightTap();
+                  onDismiss();
+                },
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Icon(
+                    LucideIcons.x,
+                    size: 13.5,
+                    color: palette.textMuted,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Top-of-article First-Class Topic Resonance Card (expanded by default, collapsible anytime!).
 class TopicResonanceHeaderCard extends StatefulWidget {
   final DocWorkInsightModel insight;
   final ReaderPalette palette;
@@ -938,7 +1159,7 @@ class TopicResonanceHeaderCard extends StatefulWidget {
 }
 
 class _TopicResonanceHeaderCardState extends State<TopicResonanceHeaderCard> {
-  bool _expanded = false;
+  bool _expanded = true;
 
   @override
   Widget build(BuildContext context) {
@@ -948,18 +1169,22 @@ class _TopicResonanceHeaderCardState extends State<TopicResonanceHeaderCard> {
         insight.blockAnnotations.isEmpty) {
       return const SizedBox.shrink();
     }
+    final sortedAnnotations = List<BlockWorkAnnotationModel>.from(
+      insight.blockAnnotations,
+    )..sort((a, b) => a.blockIndex.compareTo(b.blockIndex));
     return SelectionContainer.disabled(
       child: AnimatedSize(
         duration: const Duration(milliseconds: 190),
         curve: Curves.easeOutCubic,
         alignment: Alignment.topCenter,
         child: Container(
-          margin: const EdgeInsets.only(top: 10, bottom: 4),
+          key: const ValueKey('topic_resonance_header_card'),
+          margin: const EdgeInsets.only(top: 12, bottom: 8),
           decoration: BoxDecoration(
-            color: palette.accentSoft.withValues(alpha: _expanded ? 0.52 : 0.38),
+            color: palette.accentSoft.withValues(alpha: _expanded ? 0.56 : 0.40),
             borderRadius: BorderRadius.circular(_expanded ? 14 : 999),
             border: Border.all(
-              color: palette.accent.withValues(alpha: 0.36),
+              color: palette.accent.withValues(alpha: 0.42),
             ),
           ),
           child: InkWell(
@@ -970,15 +1195,15 @@ class _TopicResonanceHeaderCardState extends State<TopicResonanceHeaderCard> {
             },
             child: Padding(
               padding: EdgeInsets.symmetric(
-                horizontal: 12,
-                vertical: _expanded ? 11 : 7,
+                horizontal: 13,
+                vertical: _expanded ? 12 : 7.5,
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Row(
                     children: [
-                      Icon(LucideIcons.zap, size: 13.5, color: palette.accent),
+                      Icon(LucideIcons.zap, size: 14, color: palette.accent),
                       const SizedBox(width: 6),
                       Expanded(
                         child: Text(
@@ -986,8 +1211,8 @@ class _TopicResonanceHeaderCardState extends State<TopicResonanceHeaderCard> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
+                            fontSize: 12.4,
+                            fontWeight: FontWeight.w800,
                             color: palette.accent,
                           ),
                         ),
@@ -997,7 +1222,7 @@ class _TopicResonanceHeaderCardState extends State<TopicResonanceHeaderCard> {
                         _expanded
                             ? LucideIcons.chevronUp
                             : LucideIcons.chevronDown,
-                        size: 14,
+                        size: 14.5,
                         color: palette.accent,
                       ),
                     ],
@@ -1008,46 +1233,48 @@ class _TopicResonanceHeaderCardState extends State<TopicResonanceHeaderCard> {
                       Text(
                         insight.topSummary,
                         style: TextStyle(
-                          fontSize: 12.6,
-                          height: 1.46,
+                          fontSize: 13,
+                          height: 1.5,
                           fontWeight: FontWeight.w600,
                           color: palette.textPrimary,
                         ),
                       ),
                     ],
                     if (insight.actionableTakeaway.isNotEmpty) ...[
-                      const SizedBox(height: 5),
+                      const SizedBox(height: 6),
                       Text(
                         '💡 ${insight.actionableTakeaway}',
                         style: TextStyle(
-                          fontSize: 12,
-                          height: 1.44,
+                          fontSize: 12.2,
+                          height: 1.48,
                           color: palette.textSecondary,
                         ),
                       ),
                     ],
-                    if (insight.blockAnnotations.isNotEmpty) ...[
-                      const SizedBox(height: 8),
+                    if (sortedAnnotations.isNotEmpty) ...[
+                      const SizedBox(height: 9),
                       Wrap(
                         spacing: 6,
                         runSpacing: 6,
                         children: [
-                          for (final ann in insight.blockAnnotations)
+                          for (final ann in sortedAnnotations)
                             InkWell(
                               borderRadius: BorderRadius.circular(999),
                               onTap: () => widget.onJumpToBlock(ann.blockIndex),
                               child: Container(
                                 padding: const EdgeInsets.symmetric(
-                                    horizontal: 9, vertical: 3.5),
+                                    horizontal: 9.5, vertical: 4),
                                 decoration: BoxDecoration(
-                                  color: palette.surface.withValues(alpha: 0.8),
+                                  color: palette.surface.withValues(alpha: 0.88),
                                   borderRadius: BorderRadius.circular(999),
-                                  border: Border.all(color: palette.border),
+                                  border: Border.all(
+                                    color: palette.accent.withValues(alpha: 0.28),
+                                  ),
                                 ),
                                 child: Text(
                                   '📍 第 ${ann.blockIndex + 1} 段 · ${ann.badgeLabel}',
                                   style: TextStyle(
-                                    fontSize: 11.2,
+                                    fontSize: 11.4,
                                     fontWeight: FontWeight.w600,
                                     color: palette.textPrimary,
                                   ),
@@ -1068,7 +1295,253 @@ class _TopicResonanceHeaderCardState extends State<TopicResonanceHeaderCard> {
   }
 }
 
-/// Non-invasive Block-Anchored Work/Research Micro-Capsule (collapsed single-line pill by default!).
+/// Vertical Floating Topic-Resonance Navigation Rail shown after tapping any
+/// resonance anchor: lists `返回顶部` first followed by all resonance entries
+/// in natural reading order, with a close (`×`) button.
+class FloatingResonanceVerticalNav extends StatelessWidget {
+  final DocWorkInsightModel insight;
+  final int? activeBlockIndex;
+  final ReaderPalette palette;
+  final VoidCallback onScrollToTop;
+  final ValueChanged<int> onJumpToBlock;
+  final VoidCallback onClose;
+  final bool compact;
+
+  const FloatingResonanceVerticalNav({
+    super.key,
+    required this.insight,
+    required this.activeBlockIndex,
+    required this.palette,
+    required this.onScrollToTop,
+    required this.onJumpToBlock,
+    required this.onClose,
+    this.compact = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final sorted = List<BlockWorkAnnotationModel>.from(insight.blockAnnotations)
+      ..sort((a, b) => a.blockIndex.compareTo(b.blockIndex));
+    if (sorted.isEmpty) return const SizedBox.shrink();
+
+    const emerald = Color(0xFF059669);
+    final emeraldSoft = const Color(0xFF10B981).withValues(
+      alpha: palette.isDark ? 0.22 : 0.13,
+    );
+    final maxH = (MediaQuery.sizeOf(context).height * 0.52).clamp(180.0, 360.0);
+
+    return SelectionContainer.disabled(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: compact ? 136 : 168,
+          maxHeight: maxH,
+        ),
+        child: FrostedGlassSurface(
+          key: const ValueKey('floating_resonance_vertical_nav'),
+          palette: palette,
+          blurSigma: 22,
+          opacityBoost: 0.12,
+          borderRadius: BorderRadius.circular(14),
+          customBorderColor: palette.accent.withValues(alpha: 0.34),
+          padding: const EdgeInsets.fromLTRB(8, 7, 8, 8),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Top bar: label + Close button (`×`)
+              Row(
+                children: [
+                  Icon(LucideIcons.zap, size: 12.5, color: palette.accent),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: Text(
+                      '课题共鸣',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.2,
+                        fontWeight: FontWeight.w800,
+                        color: palette.accent,
+                      ),
+                    ),
+                  ),
+                  Tooltip(
+                    message: '关闭共鸣导览条',
+                    child: GestureDetector(
+                      key: const ValueKey('resonance_vertical_nav_close_btn'),
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {
+                        ReaderHaptics.lightTap();
+                        onClose();
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.all(2),
+                        child: Icon(
+                          LucideIcons.x,
+                          size: 13.5,
+                          color: palette.textMuted,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+
+              // 1st Entry (ALWAYS FIRST): 返回顶部
+              InkWell(
+                key: const ValueKey('resonance_nav_back_to_top'),
+                borderRadius: BorderRadius.circular(8),
+                onTap: () {
+                  ReaderHaptics.selectionTick(bypassThrottle: true);
+                  onScrollToTop();
+                },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: activeBlockIndex == null
+                        ? palette.accentSoft
+                        : palette.surfaceElevated.withValues(alpha: 0.65),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: activeBlockIndex == null
+                          ? palette.accent.withValues(alpha: 0.42)
+                          : palette.border.withValues(alpha: 0.7),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        LucideIcons.arrowUpToLine,
+                        size: 12,
+                        color: palette.accent,
+                      ),
+                      const SizedBox(width: 5),
+                      Expanded(
+                        child: Text(
+                          '返回顶部',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: palette.accent,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Divider(
+                  height: 1,
+                  color: palette.border.withValues(alpha: 0.7),
+                ),
+              ),
+
+              // All resonance items listed directly in vertical order
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var i = 0; i < sorted.length; i++) ...[
+                        if (i > 0) const SizedBox(height: 4),
+                        Builder(
+                          builder: (context) {
+                            final ann = sorted[i];
+                            final isActive =
+                                activeBlockIndex == ann.blockIndex;
+                            final label =
+                                '第${ann.blockIndex + 1}段 · ${ann.badgeLabel}';
+                            return Tooltip(
+                              message: ann.insight,
+                              child: InkWell(
+                                key: ValueKey(
+                                  'resonance_nav_item_${ann.blockIndex}',
+                                ),
+                                borderRadius: BorderRadius.circular(8),
+                                onTap: () {
+                                  ReaderHaptics.selectionTick(
+                                    bypassThrottle: true,
+                                  );
+                                  onJumpToBlock(ann.blockIndex);
+                                },
+                                child: AnimatedContainer(
+                                  duration: const Duration(milliseconds: 140),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7.5,
+                                    vertical: 5.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: isActive
+                                        ? emeraldSoft
+                                        : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(
+                                      color: isActive
+                                          ? emerald.withValues(alpha: 0.45)
+                                          : Colors.transparent,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Container(
+                                        width: 5.5,
+                                        height: 5.5,
+                                        decoration: BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          color: isActive
+                                              ? emerald
+                                              : emerald.withValues(alpha: 0.45),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: Text(
+                                          label,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 11.4,
+                                            fontWeight: isActive
+                                                ? FontWeight.w800
+                                                : FontWeight.w600,
+                                            color: isActive
+                                                ? emerald
+                                                : palette.textPrimary,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// First-Class Block-Anchored Work/Research Resonance Card (expanded by default,
+/// strictly non-selectable during cross-paragraph highlight drags!).
 class BlockMarginWorkCapsule extends ConsumerStatefulWidget {
   final BlockWorkAnnotationModel annotation;
   final ArticleBlockModel block;
@@ -1088,7 +1561,7 @@ class BlockMarginWorkCapsule extends ConsumerStatefulWidget {
 
 class _BlockMarginWorkCapsuleState
     extends ConsumerState<BlockMarginWorkCapsule> {
-  bool _expanded = false;
+  bool _expanded = true;
 
   @override
   Widget build(BuildContext context) {

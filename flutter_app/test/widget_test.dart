@@ -26,7 +26,9 @@ import 'package:readerq/ui/common/pane_split_handle.dart';
 import 'package:readerq/ui/feeds/rss_feeds_view.dart';
 import 'package:readerq/ui/home/home_feed_view.dart';
 import 'package:readerq/ui/library/document_list_pane.dart';
+import 'package:readerq/ui/reader/article_info_helpers.dart';
 import 'package:readerq/ui/reader/duo_article_companion_cover.dart';
+import 'package:readerq/ui/reader/inspector_panels.dart';
 import 'package:readerq/ui/reader/native_reading_pane.dart';
 import 'package:readerq/ui/reader/reading_companion_list.dart';
 import 'package:readerq/ui/reader/reading_more_grid_sheet.dart';
@@ -35,6 +37,7 @@ import 'package:readerq/ui/settings/settings_view.dart';
 import 'package:readerq/ui/settings/specialized_model_selectors.dart';
 import 'package:readerq/ui/video/video_studio_pane.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
+import 'package:shadcn_ui/shadcn_ui.dart';
 
 void main() {
   test('All 4 ReaderQ palettes maintain high contrast (no white-on-white)', () {
@@ -435,7 +438,7 @@ void main() {
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('Q'), findsOneWidget);
+    expect(find.byKey(const ValueKey('sidebar_brand_logo_btn')), findsOneWidget);
 
     // 3. Wide Desktop / iPad Pro (1360x900) + NativeLatexMath formula rendering
     await tester.pumpWidget(
@@ -457,7 +460,7 @@ void main() {
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('Q'), findsOneWidget);
+    expect(find.byKey(const ValueKey('sidebar_brand_logo_btn')), findsOneWidget);
     expect(find.text('∑'), findsOneWidget);
 
     // 4. iPhone duo Outer Cover Screen (466x678, trailing Liquid Glass Vertical Bar):
@@ -806,8 +809,9 @@ void main() {
     expect(capturedRef.read(activeDocumentProvider).selectedId, equals('duo_triage_1'));
     expect(capturedRef.read(activeDocumentProvider).doc?.meta.location, equals('later'));
 
-    // 2. Clicking 归档 (`archive`) on unfolded inner screen switches left pane to 标准列表 (`library`)
-    //    and right pane to transparent frosted-glass "请选择下一篇您喜爱的文章" + "撤销归档" capsule!
+    // 2. Clicking 归档 (`archive`) on unfolded inner screen while in `home` (`探索待读 / 课题列表`)
+    //    preserves `navTab == 'home'` + `HomeReadingCompanionPane` on left (NEVER hijacks to `library`!),
+    //    and renders right transparent frosted-glass "请选择下一篇您喜爱的文章" + "撤销归档" capsule!
     await triageOpenDocument(
       capturedRef,
       doc: doc1.copyWith(location: 'later'),
@@ -818,18 +822,50 @@ void main() {
     await tester.pump(const Duration(milliseconds: 200));
 
     expect(capturedRef.read(activeDocumentProvider).selectedId, isNull);
-    expect(capturedRef.read(workspaceFilterProvider).navTab, equals('library'));
+    expect(capturedRef.read(workspaceFilterProvider).navTab, equals('home'));
+    expect(
+      capturedRef.read(homeCompanionRetainedAfterTriageProvider),
+      isTrue,
+    );
+    expect(find.byKey(const ValueKey('home_reading_companion_pane')), findsOneWidget);
     expect(find.text('请选择下一篇您喜爱的文章'), findsOneWidget);
     expect(find.textContaining('撤销归档 · 回到《十人公司与智能体群'), findsOneWidget);
-    // Remaining unread doc2 is visible in the left 标准列表 ready to tap!
+    // Remaining unread doc2 is visible in the left `探索待读` list ready to tap!
     expect(find.textContaining('第二篇待读深度好文'), findsOneWidget);
+    // Archived doc1 is immediately removed from the left list
+    expect(find.byKey(const ValueKey('home_companion_duo_triage_1')), findsNothing);
 
-    // 3. Tapping 撤销归档 restores doc1 back to `later` and reopens it!
+    // 3. Tapping 撤销归档 restores doc1 back to `later` and reopens it cleanly in `home`!
     await tester.tap(find.textContaining('撤销归档 · 回到《十人公司与智能体群'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
     expect(capturedRef.read(activeDocumentProvider).selectedId, equals('duo_triage_1'));
+    expect(capturedRef.read(workspaceFilterProvider).navTab, equals('home'));
+    expect(
+      capturedRef.read(homeCompanionRetainedAfterTriageProvider),
+      isFalse,
+    );
     expect(find.text('请选择下一篇您喜爱的文章'), findsNothing);
+
+    // 3b. Archiving while in `library` preserves `library` (`DocumentListPane`)
+    capturedRef
+        .read(workspaceFilterProvider.notifier)
+        .update((s) => s.copyWith(navTab: 'library'));
+    await tester.pump();
+    await triageOpenDocument(
+      capturedRef,
+      doc: doc1,
+      targetLocation: 'archive',
+      isSplitTwoPaneStage: true,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(capturedRef.read(workspaceFilterProvider).navTab, equals('library'));
+    expect(
+      capturedRef.read(homeCompanionRetainedAfterTriageProvider),
+      isFalse,
+    );
+    expect(find.text('请选择下一篇您喜爱的文章'), findsOneWidget);
 
     // 4. Clicking 归档 (`archive`) when folded (`isSplitTwoPaneStage: false`) routes to `home` (`探索`)
     await triageOpenDocument(
@@ -841,6 +877,10 @@ void main() {
     await tester.pump();
     expect(capturedRef.read(activeDocumentProvider).selectedId, isNull);
     expect(capturedRef.read(workspaceFilterProvider).navTab, equals('home'));
+    expect(
+      capturedRef.read(homeCompanionRetainedAfterTriageProvider),
+      isFalse,
+    );
   });
 
   testWidgets(
@@ -2833,21 +2873,25 @@ void main() {
     expect(find.text('📄1'), findsOneWidget);
     expect(find.text('🌐库外补充'), findsOneWidget);
     expect(find.textContaining('关联度 91%'), findsOneWidget);
-    // Collapsed single-line micro-capsule by default!
-    expect(find.text('📍 第 3 段 · 架构借鉴'), findsNothing);
+    // First-class resonance card is expanded by default!
+    expect(find.text('📍 第 3 段 · 架构借鉴'), findsOneWidget);
 
     await tester.tap(find.text('📄1'));
     await tester.pump();
     expect(tappedCiteUrl, equals('rqcite://1'));
 
-    // Tap micro-capsule to expand details, then jump to block!
-    await tester.tap(find.textContaining('关联度 91%'));
-    await tester.pumpAndSettle();
-    expect(find.text('📍 第 3 段 · 架构借鉴'), findsOneWidget);
-
+    // Clicking anchor directly dispatches jump!
     await tester.tap(find.text('📍 第 3 段 · 架构借鉴'));
     await tester.pump();
     expect(jumpedBlock, equals(2));
+
+    // Can still collapse and re-expand cleanly when tapping header
+    await tester.tap(find.textContaining('关联度 91%'));
+    await tester.pumpAndSettle();
+    expect(find.text('📍 第 3 段 · 架构借鉴'), findsNothing);
+    await tester.tap(find.textContaining('关联度 91%'));
+    await tester.pumpAndSettle();
+    expect(find.text('📍 第 3 段 · 架构借鉴'), findsOneWidget);
   });
 
   testWidgets(
@@ -3940,24 +3984,13 @@ void main() {
     );
     await tester.pump();
 
-    // Collapsed pill must live inside a SelectionContainer with registrar == null (SelectionContainer.disabled)
+    // Expanded by default: BOTH header and green insight body must live inside SelectionContainer.disabled (registrar == null)
     final pillFinder = find.text('实验启发 · 智能路由');
     expect(pillFinder, findsOneWidget);
-    final disabledContainerFinder = find.ancestor(
-      of: pillFinder,
-      matching: find.byType(SelectionContainer),
-    );
-    expect(disabledContainerFinder, findsWidgets);
-    final collapsedContainer =
-        tester.widget<SelectionContainer>(disabledContainerFinder.first);
-    expect(collapsedContainer.registrar, isNull);
-
-    // Expand green insight box and verify its body text is ALSO excluded from SelectionArea
-    await tester.tap(pillFinder);
-    await tester.pumpAndSettle();
     final insightBodyFinder =
         find.text('可以在基准评测里记录不同供应商的吞吐与首字延迟方差。');
     expect(insightBodyFinder, findsOneWidget);
+
     final expandedDisabledContainer = tester.widget<SelectionContainer>(
       find
           .ancestor(
@@ -3967,6 +4000,19 @@ void main() {
           .first,
     );
     expect(expandedDisabledContainer.registrar, isNull);
+
+    // Collapse green insight box and verify collapsed pill is ALSO excluded from SelectionArea
+    await tester.tap(pillFinder);
+    await tester.pumpAndSettle();
+    expect(insightBodyFinder, findsNothing);
+    final disabledContainerFinder = find.ancestor(
+      of: pillFinder,
+      matching: find.byType(SelectionContainer),
+    );
+    expect(disabledContainerFinder, findsWidgets);
+    final collapsedContainer =
+        tester.widget<SelectionContainer>(disabledContainerFinder.first);
+    expect(collapsedContainer.registrar, isNull);
 
     // Multi-paragraph selection concatenated across the skipped green capsule resolves cleanly
     final resolved = DocumentHighlightAnchorMap.resolveSelectionAcrossAstBlocks(
@@ -4134,6 +4180,944 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 250));
   });
+
+  testWidgets(
+      '5+ paragraph selection uses 1600px cacheExtent and safe toolbar positioning never crashes or overflows right bar on iPhone duo',
+      (WidgetTester tester) async {
+    // 1. Verify geometry solver for short, scrolled-top, full-screen 5+ paragraph, and NaN anchors
+    const overlaySize = Size(393, 852);
+    const childSize = Size(290, 68);
+    // iPhone duo safe bounds (reserving 76pt right vertical bar + 10pt margin = right edge 307)
+    const duoSafeBounds = Rect.fromLTRB(10, 108, 307, 816);
+
+    // 1a. Short selection -> above anchor
+    final shortPos = computeSafeSelectionToolbarPosition(
+      anchorAbove: const Offset(150, 320),
+      anchorBelow: const Offset(150, 360),
+      overlaySize: overlaySize,
+      childSize: childSize,
+      safeBounds: duoSafeBounds,
+    );
+    expect(shortPos.dy, closeTo(320 - 68 - 8, 0.01));
+    expect(shortPos.dx + childSize.width, lessThanOrEqualTo(duoSafeBounds.right));
+
+    // 1b. Start scrolled off-screen (-400), end visible at y=500 -> docks cleanly below end anchor
+    final midPos = computeSafeSelectionToolbarPosition(
+      anchorAbove: const Offset(150, -400),
+      anchorBelow: const Offset(150, 500),
+      overlaySize: overlaySize,
+      childSize: childSize,
+      safeBounds: duoSafeBounds,
+    );
+    expect(midPos.dy, closeTo(510, 0.01));
+    expect(midPos.dx + childSize.width, lessThanOrEqualTo(duoSafeBounds.right));
+
+    // 1c. 5+ paragraphs spanning entire viewport (-500..960) -> docks cleanly at bottom-safe thumb zone!
+    final fullScreenPos = computeSafeSelectionToolbarPosition(
+      anchorAbove: const Offset(150, -500),
+      anchorBelow: const Offset(150, 960),
+      overlaySize: overlaySize,
+      childSize: childSize,
+      safeBounds: duoSafeBounds,
+    );
+    expect(fullScreenPos.dy, greaterThanOrEqualTo(duoSafeBounds.top));
+    expect(fullScreenPos.dy + childSize.height, lessThanOrEqualTo(duoSafeBounds.bottom));
+    expect(fullScreenPos.dy, greaterThan(650)); // Bottom thumb zone!
+    expect(fullScreenPos.dx, greaterThanOrEqualTo(duoSafeBounds.left));
+    expect(fullScreenPos.dx + childSize.width, lessThanOrEqualTo(duoSafeBounds.right));
+
+    // 1d. NaN / non-finite anchors -> still docks safely at bottom thumb zone without throwing!
+    final nanPos = computeSafeSelectionToolbarPosition(
+      anchorAbove: const Offset(double.nan, double.infinity),
+      anchorBelow: const Offset(double.negativeInfinity, double.nan),
+      overlaySize: overlaySize,
+      childSize: childSize,
+      safeBounds: duoSafeBounds,
+    );
+    expect(nanPos.dx.isFinite, isTrue);
+    expect(nanPos.dy.isFinite, isTrue);
+    expect(nanPos.dy + childSize.height, lessThanOrEqualTo(duoSafeBounds.bottom));
+
+    // 2. Verify NativeReadingPane CustomScrollView sets cacheExtent >= 1600 to keep 5+ paragraphs alive!
+    final blocks = List<ArticleBlockModel>.generate(
+      12,
+      (i) => ArticleBlockModel(
+        kind: 'paragraph',
+        text: '第 ${i + 1} 段：这是用于验证跨 5 个以上段落划线不会触发卸载空指针灰屏的正文内容。',
+        charStart: i * 40,
+        charEnd: i * 40 + 36,
+      ),
+    );
+    final meta = DocumentMeta(
+      id: 'doc_long_sel',
+      title: '长文跨多段划线测试',
+      author: 'ReaderQ',
+      category: 'article',
+      location: 'new',
+      siteName: 'woshipm.com',
+      wordCount: 1500,
+      readingTime: '5 mins',
+      createdAt: '2026-12-08T10:00:00Z',
+      readingProgress: 0.1,
+      highlightsCount: 0,
+      lastHighlightedAt: '',
+      lastActivityAt: '2026-12-08T10:00:00Z',
+      hasBody: true,
+      hasBlog: false,
+      hasSubtitles: false,
+      tags: const [],
+    );
+    final fullDoc = DocumentFull(
+      meta: meta,
+      plainText: blocks.map((b) => b.text).join('\n\n'),
+      blocks: blocks,
+      blogBlocks: const [],
+      highlights: const [],
+    );
+
+    late WidgetRef capturedRef;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          duoShellStateProvider.overrideWith(
+            (ref) => const DuoShellState(
+              isVerticalBarActive: true,
+              verticalBarEdge: 'trailing',
+              isUnfolded: false,
+              sceneWidth: 393,
+              sceneHeight: 852,
+            ),
+          ),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, [meta]),
+          ),
+          activeDocumentProvider.overrideWith(
+            (ref) => _SeededActiveDocumentNotifier(ref, {meta.id: fullDoc}),
+          ),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: Consumer(
+              builder: (context, ref, _) {
+                capturedRef = ref;
+                return const NativeReadingPane(hideTopToolbar: true);
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await capturedRef.read(activeDocumentProvider.notifier).selectDocument(meta.id);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    final scrollView = tester.widget<CustomScrollView>(
+      find.descendant(
+        of: find.byType(NativeReadingPane),
+        matching: find.byType(CustomScrollView),
+      ),
+    );
+    expect(scrollView.cacheExtent, greaterThanOrEqualTo(1600.0));
+  });
+
+  testWidgets(
+      'TTS renders distinct Acoustic Spotlight card on active block, detaches follow on manual scroll, resumes on TTS bar tap, and sidebar uses ReaderQ brand icon',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final blocks = List<ArticleBlockModel>.generate(
+      14,
+      (i) => ArticleBlockModel(
+        kind: 'paragraph',
+        text: '第 ${i + 1} 段正文：用于测试声波聚焦朗读高亮卡片、手动滑动暂离跟读与控制条一键恢复跟读功能。',
+        charStart: i * 45,
+        charEnd: i * 45 + 42,
+      ),
+    );
+    final meta = DocumentMeta(
+      id: 'doc_tts_spotlight',
+      title: '朗读聚焦与跟读控制测试',
+      author: 'ReaderQ',
+      category: 'article',
+      location: 'new',
+      siteName: 'woshipm.com',
+      wordCount: 1600,
+      readingTime: '6 mins',
+      createdAt: '2026-12-08T10:30:00Z',
+      readingProgress: 0.1,
+      highlightsCount: 0,
+      lastHighlightedAt: '',
+      lastActivityAt: '2026-12-08T10:30:00Z',
+      hasBody: true,
+      hasBlog: false,
+      hasSubtitles: false,
+      tags: const [],
+    );
+    final fullDoc = DocumentFull(
+      meta: meta,
+      plainText: blocks.map((b) => b.text).join('\n\n'),
+      blocks: blocks,
+      blogBlocks: const [],
+      highlights: const [],
+    );
+
+    final ttsCtrl = TtsAudiobookController();
+    addTearDown(ttsCtrl.dispose);
+
+    late WidgetRef capturedRef;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          ttsControllerProvider.overrideWith((ref) => ttsCtrl),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, [meta]),
+          ),
+          activeDocumentProvider.overrideWith(
+            (ref) => _SeededActiveDocumentNotifier(ref, {meta.id: fullDoc}),
+          ),
+        ],
+        child: Consumer(
+          builder: (context, ref, _) {
+            capturedRef = ref;
+            return const ReaderQApp();
+          },
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // 1. Sidebar top-left logo uses official ReaderQ brand icon image instead of plain 'Q' text!
+    final logoBtn = find.byKey(const ValueKey('sidebar_brand_logo_btn'));
+    expect(logoBtn, findsOneWidget);
+    final logoImage = tester.widget<Image>(
+      find.descendant(of: logoBtn, matching: find.byType(Image)),
+    );
+    expect(
+      (logoImage.image as AssetImage).assetName,
+      equals('assets/brand/readerq_icon.png'),
+    );
+
+    // 2. Open document in library tab and activate TTS on block 1 (`第 2 段`)
+    capturedRef.read(workspaceFilterProvider.notifier).state =
+        const WorkspaceFilter(navTab: 'library', location: 'all');
+    await capturedRef.read(activeDocumentProvider.notifier).selectDocument(meta.id);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    ttsCtrl.value = TtsPlaybackState(
+      isPlaying: true,
+      isBuffering: false,
+      documentId: meta.id,
+      documentTitle: meta.title,
+      sourceMode: 'reader',
+      currentBlockIndex: 1,
+      totalBlocks: blocks.length,
+      speed: 1.0,
+      activeProvider: 'edge',
+      activeVoice: 'zh-CN-XiaoxiaoNeural',
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Distinct Acoustic Spotlight card renders on block 1 with non-selectable `正在朗读 · 第 2 段` badge!
+    final spotlightFinder =
+        find.byKey(const ValueKey('tts_speaking_spotlight_block_1'));
+    expect(spotlightFinder, findsOneWidget);
+    final badgeFinder = find.text('正在朗读 · 第 2 段');
+    expect(badgeFinder, findsOneWidget);
+    final badgeSelectionContainer = tester.widget<SelectionContainer>(
+      find.ancestor(of: badgeFinder, matching: find.byType(SelectionContainer)).first,
+    );
+    expect(badgeSelectionContainer.registrar, isNull);
+    expect(capturedRef.read(ttsFollowScrollActiveProvider), isTrue);
+    expect(find.byKey(const ValueKey('floating_tts_refocus_btn')), findsNothing);
+
+    // 3. Manual scroll gesture detaches TTS follow and lights up `回跟读` on the floating control bar!
+    final readerScroll = find.descendant(
+      of: find.byType(NativeReadingPane),
+      matching: find.byType(CustomScrollView),
+    );
+    await tester.drag(readerScroll, const Offset(0, -240));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+
+    expect(capturedRef.read(ttsFollowScrollActiveProvider), isFalse);
+    final refocusBtn = find.byKey(const ValueKey('floating_tts_refocus_btn'));
+    expect(refocusBtn, findsOneWidget);
+
+    // 4. Tap `回跟读` on the floating TTS control bar -> immediately re-engages follow & fires refocus!
+    final prevTick = capturedRef.read(ttsRefocusRequestProvider);
+    await tester.tap(refocusBtn);
+    await tester.pumpAndSettle();
+
+    expect(capturedRef.read(ttsFollowScrollActiveProvider), isTrue);
+    expect(capturedRef.read(ttsRefocusRequestProvider), greaterThan(prevTick));
+    expect(find.byKey(const ValueKey('floating_tts_refocus_btn')), findsNothing);
+  });
+
+  test('ArticleTagRecommender & formatSummaryBlocks produce clean structured recommendations and paragraphs', () {
+    const denseSummary =
+        '10 月 10 日消息，阶跃星辰最新旗舰基座模型 Step 5 Preview 登顶 OpenRouter Trending 榜，并位列日榜全球第二，成为近期全球开发者社区最受关注的旗舰模型之一。据官方消息，这款模型即将于 10 月 15 日正式开源。（OpenRouter LLM 排行榜 Trending 榜单最新结果）（OpenRouter LLM 排行榜日榜最新结果）作为面向全球开发者的大模型聚合平台，OpenRouter 汇集了全球前沿推理服务商。它在推理延迟与吞吐稳定性上提供了直接的评测基准。模型采用稀疏 MoE 架构，兼顾速度与性价比。';
+
+    final blocks = formatSummaryBlocks(denseSummary);
+    expect(blocks.length, greaterThanOrEqualTo(4));
+    expect(
+      blocks.where((b) => b.kind == SummaryBlockKind.caption).length,
+      equals(2),
+    );
+    expect(
+      blocks.where((b) => b.kind == SummaryBlockKind.paragraph).length,
+      greaterThanOrEqualTo(2),
+    );
+
+    final doc = DocumentFull(
+      meta: const DocumentMeta(
+        id: 'doc-step5',
+        title: '阶跃 Step 5 Preview 登上 OpenRouter 全球第一，10月15日开源！',
+        summary: denseSummary,
+        author: '雷锋网',
+        siteName: 'leiphone.com',
+        location: 'feed',
+        category: 'rss',
+        tags: ['已打标签'],
+        wordCount: 820,
+        readingProgress: 0.4,
+        highlightsCount: 1,
+        hasBody: true,
+        hasSubtitles: false,
+        hasBlog: false,
+        lastActivityAt: '2026-12-08T10:00:00Z',
+      ),
+      plainText:
+          '阶跃官方公众号显示，Step 5 Preview 兼顾了旗舰级综合智能、效率与成本。模型采用稀疏 MoE 架构，对 AI编程、软件工程和智能路由做了优化。OpenRouter 路由生态正在加速演进。',
+      blocks: const [
+        ArticleBlockModel(
+          kind: 'heading',
+          text: '开源模型与智能路由的新基准',
+          charStart: 0,
+          charEnd: 12,
+        ),
+      ],
+      blogBlocks: const [],
+      highlights: const [
+        HighlightItem(
+          id: 'hl-step5-1',
+          documentId: 'doc-step5',
+          text: 'Step 5 Preview 登榜',
+          note: '',
+          color: 'yellow',
+          tags: ['模型评测', '已打标签'],
+          createdAt: '2026-12-08T10:00:00Z',
+        ),
+      ],
+    );
+
+    final libraryTags = const [
+      TagStat(
+        key: 'openrouter',
+        name: 'OpenRouter',
+        documentCount: 8,
+        highlightCount: 3,
+        totalCount: 11,
+      ),
+      TagStat(
+        key: 'ai',
+        name: 'AI',
+        documentCount: 40,
+        highlightCount: 12,
+        totalCount: 52,
+      ),
+    ];
+    final workTopics = const [
+      WorkTopicModel(
+        id: 'wt-1',
+        title: '智能路由',
+        description: '大模型路由与推理优化',
+        keywords: ['OpenRouter', '推理服务商'],
+        status: 'active',
+        updatedAt: '2026-12-08T00:00:00Z',
+      ),
+    ];
+
+    final bundle = ArticleTagRecommender.recommendLocal(
+      doc: doc,
+      libraryTags: libraryTags,
+      workTopics: workTopics,
+    );
+
+    // Excludes already-applied tag
+    expect(
+      [...bundle.existingTags, ...bundle.newTags].map((e) => e.tag),
+      isNot(contains('已打标签')),
+    );
+    // Includes existing library / highlight tags
+    expect(
+      bundle.existingTags.map((e) => e.tag),
+      containsAll(['模型评测', 'OpenRouter']),
+    );
+    // Includes fresh suggested tags (e.g. work topic / MoE / 开源模型 / Step 5)
+    expect(bundle.newTags, isNotEmpty);
+    expect(
+      bundle.newTags.map((e) => e.tag),
+      anyOf(contains('智能路由'), contains('MoE'), contains('开源模型')),
+    );
+
+    // AI JSON parser handles fenced JSON cleanly
+    final parsedAi = ArticleTagRecommender.parseAiTagResponse(
+      content: '```json\n{"existing":["OpenRouter"],"new_tags":["稀疏MoE","阶跃星辰"]}\n```',
+      appliedTags: const ['已打标签'],
+      libraryTags: libraryTags,
+    );
+    expect(parsedAi.existingTags.map((e) => e.tag), contains('OpenRouter'));
+    expect(parsedAi.newTags.map((e) => e.tag), containsAll(['稀疏MoE', '阶跃星辰']));
+  });
+
+  testWidgets(
+      'Launch splash omits 10万级 jargon, Compact Settings renders continuous horizontal-bar Scroll-Spy, and Inspector header & smart tags stay uncrowded',
+      (WidgetTester tester) async {
+    // 1. Launch splash during bootstrap loading has ReaderQ brand icon & zero `10万级` text
+    tester.view.physicalSize = const Size(390, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final pendingBootstrap = Completer<Map<String, dynamic>>();
+    await tester.pumpWidget(
+      ProviderScope(
+        key: const ValueKey('test_scope_splash'),
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) => pendingBootstrap.future),
+        ],
+        child: const ReaderQApp(),
+      ),
+    );
+    await tester.pump();
+    expect(find.byKey(const ValueKey('readerq_launch_splash')), findsOneWidget);
+    expect(find.text('ReaderQ'), findsOneWidget);
+    expect(find.textContaining('10万级'), findsNothing);
+
+    // Complete bootstrap so timer/future settles cleanly
+    pendingBootstrap.complete({'ok': true});
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // 2. Compact SettingsView renders top horizontal bar + continuous sections directly (no 2-step tree)
+    await tester.pumpWidget(
+      ProviderScope(
+        key: const ValueKey('test_scope_compact_settings'),
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith((ref) async => const LibraryStats(
+                totalDocuments: 30029,
+                totalHighlights: 27717,
+                totalTags: 520,
+              )),
+        ],
+        child: ShadApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 390,
+              height: 780,
+              child: const SettingsView(),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(find.byKey(const ValueKey('compact_continuous_settings')), findsOneWidget);
+    expect(find.byKey(const ValueKey('compact_settings_horizontal_tabs')), findsOneWidget);
+    expect(find.text('设置目录'), findsNothing);
+    // All primary categories appear in the continuous scroll stream without secondary click!
+    expect(find.text('同步与离线'), findsWidgets);
+    expect(find.text('账号与数据源'), findsWidgets);
+    expect(find.text('AI 与模型引擎'), findsWidgets);
+
+    // Tap a horizontal tab pill -> smooth jumps cleanly without exceptions
+    final aiTabPill = find.descendant(
+      of: find.byKey(const ValueKey('compact_settings_horizontal_tabs')),
+      matching: find.text('AI 与模型引擎'),
+    );
+    expect(aiTabPill, findsOneWidget);
+    await tester.tap(aiTabPill);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    // 3. InspectorPanels: Desktop compactClose uses icon button (no `返回正文`), renders smart tags + formatted summary
+    final infoDoc = DocumentFull(
+      meta: const DocumentMeta(
+        id: 'doc-inspector-polish',
+        title: '阶跃 Step 5 Preview 登上 OpenRouter 全球第一',
+        summary:
+            '阶跃星辰发布最新模型 Step 5 Preview。该模型登顶 OpenRouter Trending 榜。（OpenRouter 排行榜最新结果）作为面向全球开发者的聚合平台，它显著降低了多模型路由成本。开源社区反响热烈。',
+        author: '雷锋网',
+        siteName: 'leiphone.com',
+        location: 'inbox',
+        category: 'rss',
+        tags: [],
+        wordCount: 520,
+        readingProgress: 0.5,
+        highlightsCount: 1,
+        hasBody: true,
+        hasSubtitles: false,
+        hasBlog: false,
+        lastActivityAt: '2026-12-08T10:00:00Z',
+      ),
+      plainText: 'Step 5 Preview 采用稀疏 MoE 架构，重点优化 AI编程 与智能路由场景。',
+      blocks: const [],
+      blogBlocks: const [],
+      highlights: const [
+        HighlightItem(
+          id: 'hl-info-1',
+          documentId: 'doc-inspector-polish',
+          text: 'Step 5 Preview',
+          note: '',
+          color: 'yellow',
+          tags: ['模型评测'],
+          createdAt: '2026-12-08T10:00:00Z',
+        ),
+      ],
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        key: const ValueKey('test_scope_inspector_polish'),
+        overrides: [
+          tagStatsProvider.overrideWith((ref) async => const [
+                TagStat(
+                  key: 'openrouter',
+                  name: 'OpenRouter',
+                  documentCount: 12,
+                  highlightCount: 4,
+                  totalCount: 16,
+                ),
+              ]),
+          activeWorkTopicsListProvider.overrideWith((ref) async => const [
+                WorkTopicModel(
+                  id: 'wt-route',
+                  title: '智能路由',
+                  description: '多模型路由',
+                  keywords: ['OpenRouter'],
+                  status: 'active',
+                  updatedAt: '2026-12-08T00:00:00Z',
+                ),
+              ]),
+          cachedDocWorkInsightProvider('doc-inspector-polish')
+              .overrideWith((ref) async => null),
+          activeDocumentProvider.overrideWith((ref) {
+            final n = _SeededActiveDocumentNotifier(
+              ref,
+              {'doc-inspector-polish': infoDoc},
+            );
+            n.state = ActiveDocumentState(
+              selectedId: 'doc-inspector-polish',
+              doc: infoDoc,
+              isLoadingBody: false,
+            );
+            return n;
+          }),
+        ],
+        child: ShadApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 350,
+              height: 780,
+              child: InspectorPanels(
+                initialTab: 'info',
+                compactClose: true,
+                onClose: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(find.byKey(const ValueKey('inspector_compact_close_btn')), findsOneWidget);
+    expect(find.text('返回正文'), findsNothing);
+    expect(find.byKey(const ValueKey('article_smart_tag_suggestions')), findsOneWidget);
+    expect(find.byKey(const ValueKey('article_ai_refine_tags_btn')), findsOneWidget);
+    expect(find.text('已有标签推荐'), findsOneWidget);
+    expect(find.text('建议新增标签'), findsOneWidget);
+    expect(find.byType(FormattedSummaryView), findsOneWidget);
+
+    // Tap suggested existing tag `OpenRouter` -> applied to doc.meta.tags immediately!
+    await tester.tap(find.text('OpenRouter'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.text('#OpenRouter'), findsOneWidget);
+  });
+
+  testWidgets(
+      'First-class Topic Resonance defaults expanded, opens vertical floating nav with 返回顶部 first & close button, and stays excluded from TTS',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(980, 760);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final blocks = List<ArticleBlockModel>.generate(
+      14,
+      (i) => ArticleBlockModel(
+        kind: 'paragraph',
+        text: '第 ${i + 1} 段正文内容：OpenRouter 正在成为多模型智能路由基础设施。',
+        charStart: i * 40,
+        charEnd: i * 40 + 38,
+      ),
+    );
+    final doc = DocumentFull(
+      meta: const DocumentMeta(
+        id: 'doc-resonance-firstclass',
+        title: '对话 OpenRouter CEO：智能路由演进',
+        author: 'Z Finance',
+        siteName: 'woshipm.com',
+        location: 'new',
+        category: 'article',
+        tags: [],
+        wordCount: 980,
+        readingProgress: 0.0,
+        highlightsCount: 0,
+        hasBody: true,
+        hasSubtitles: false,
+        hasBlog: false,
+        lastActivityAt: '2026-12-08T11:00:00Z',
+      ),
+      plainText: blocks.map((b) => b.text).join('\n\n'),
+      blocks: blocks,
+      blogBlocks: const [],
+      highlights: const [],
+    );
+
+    const insight = DocWorkInsightModel(
+      documentId: 'doc-resonance-firstclass',
+      profileHash: 'hash_resonance',
+      relevanceScore: 96,
+      matchedTopics: ['智能路由'],
+      topSummary: '为智能路由提供任务分层、服务商动态选择与结果成本评估思路。',
+      actionableTakeaway: '建立分任务类型的回放集，对比固定模型与动态路由。',
+      blockAnnotations: [
+        // Deliberately unsorted to verify automatic reading-order sorting!
+        BlockWorkAnnotationModel(
+          blockIndex: 10,
+          topicId: 't_route',
+          topicTitle: '智能路由',
+          badgeLabel: '避坑指南',
+          insight: '避免仅按单次调用价格决策，需计入失败重试总成本。',
+          quoteSnippet: '第 11 段正文内容',
+        ),
+        BlockWorkAnnotationModel(
+          blockIndex: 2,
+          topicId: 't_route',
+          topicTitle: '智能路由',
+          badgeLabel: '架构借鉴',
+          insight: '可将任务先分为规划编排与确定性执行两层。',
+          quoteSnippet: '第 3 段正文内容',
+        ),
+      ],
+      updatedAt: '2026-12-08T11:00:00Z',
+    );
+
+    // 1. TTS queue strictly contains ONLY article body blocks, zero resonance text!
+    final ttsQueue = TtsSmartNarratorSanitizer.buildNaturalQueue(doc.blocks);
+    final allUtterances = ttsQueue.map((e) => e.utterance).join('\n');
+    expect(allUtterances, contains('OpenRouter 正在成为多模型智能路由基础设施'));
+    expect(allUtterances, isNot(contains('为智能路由提供任务分层')));
+    expect(allUtterances, isNot(contains('避免仅按单次调用价格决策')));
+    expect(allUtterances, isNot(contains('可将任务先分为规划编排')));
+
+    await tester.pumpWidget(
+      ProviderScope(
+        key: const ValueKey('test_scope_resonance_nav'),
+        overrides: [
+          activeDocumentProvider.overrideWith((ref) {
+            final n = _SeededActiveDocumentNotifier(
+              ref,
+              {'doc-resonance-firstclass': doc},
+            );
+            n.state = ActiveDocumentState(
+              selectedId: 'doc-resonance-firstclass',
+              doc: doc,
+              isLoadingBody: false,
+            );
+            return n;
+          }),
+        ],
+        child: ShadApp(
+          home: Scaffold(
+            body: NativeReadingPane(
+              initialWorkInsight: insight,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 220));
+
+    // 2. Top TopicResonanceHeaderCard AND inline green BlockMarginWorkCapsule are expanded by default!
+    expect(find.byKey(const ValueKey('topic_resonance_header_card')), findsOneWidget);
+    expect(find.text('为智能路由提供任务分层、服务商动态选择与结果成本评估思路。'), findsOneWidget);
+    expect(find.text('📍 第 3 段 · 架构借鉴'), findsOneWidget);
+    expect(find.text('📍 第 11 段 · 避坑指南'), findsOneWidget);
+    expect(find.text('可将任务先分为规划编排与确定性执行两层。'), findsOneWidget);
+
+    // Floating vertical nav is hidden until user taps a resonance jump anchor
+    expect(find.byKey(const ValueKey('floating_resonance_vertical_nav')), findsNothing);
+
+    // 3. Tap resonance anchor -> opens vertical floating nav with `返回顶部` FIRST + all entries listed!
+    await tester.tap(find.text('📍 第 11 段 · 避坑指南'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+
+    expect(find.byKey(const ValueKey('floating_resonance_vertical_nav')), findsOneWidget);
+    final backTopFinder = find.byKey(const ValueKey('resonance_nav_back_to_top'));
+    final firstItemFinder = find.byKey(const ValueKey('resonance_nav_item_2'));
+    final secondItemFinder = find.byKey(const ValueKey('resonance_nav_item_10'));
+    expect(backTopFinder, findsOneWidget);
+    expect(firstItemFinder, findsOneWidget);
+    expect(secondItemFinder, findsOneWidget);
+
+    // Verify vertical order: 返回顶部 < 第3段 · 架构借鉴 < 第11段 · 避坑指南
+    expect(
+      tester.getTopLeft(backTopFinder).dy,
+      lessThan(tester.getTopLeft(firstItemFinder).dy),
+    );
+    expect(
+      tester.getTopLeft(firstItemFinder).dy,
+      lessThan(tester.getTopLeft(secondItemFinder).dy),
+    );
+
+    // 4. Tap `返回顶部` -> smoothly returns to top without error; tap `×` -> closes floating nav!
+    await tester.tap(backTopFinder);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 360));
+    expect(find.byKey(const ValueKey('floating_resonance_vertical_nav')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('resonance_vertical_nav_close_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(find.byKey(const ValueKey('floating_resonance_vertical_nav')), findsNothing);
+
+    // 5. While analyzing in background, TopicResonanceProgressCard shows live expectation & stays non-selectable
+    await tester.pumpWidget(
+      ProviderScope(
+        key: const ValueKey('test_scope_resonance_progress'),
+        overrides: [
+          activeDocumentProvider.overrideWith((ref) {
+            final n = _SeededActiveDocumentNotifier(
+              ref,
+              {'doc-resonance-firstclass': doc},
+            );
+            n.state = ActiveDocumentState(
+              selectedId: 'doc-resonance-firstclass',
+              doc: doc,
+              isLoadingBody: false,
+            );
+            return n;
+          }),
+        ],
+        child: ShadApp(
+          home: Scaffold(
+            body: NativeReadingPane(
+              initialAnalyzingWorkInsight: true,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.byKey(const ValueKey('topic_resonance_progress_card')), findsOneWidget);
+    expect(find.textContaining('课题共鸣生成中'), findsOneWidget);
+
+    // 6. When ready while scrolled down, FloatingResonanceReadyBanner prompts user to refresh on demand
+    await tester.pumpWidget(
+      ProviderScope(
+        key: const ValueKey('test_scope_resonance_ready_banner'),
+        overrides: [
+          activeDocumentProvider.overrideWith((ref) {
+            final n = _SeededActiveDocumentNotifier(
+              ref,
+              {'doc-resonance-firstclass': doc},
+            );
+            n.state = ActiveDocumentState(
+              selectedId: 'doc-resonance-firstclass',
+              doc: doc,
+              isLoadingBody: false,
+            );
+            return n;
+          }),
+        ],
+        child: ShadApp(
+          home: Scaffold(
+            body: NativeReadingPane(
+              initialPendingReadyWorkInsight: insight,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.byKey(const ValueKey('floating_resonance_ready_banner')), findsOneWidget);
+    expect(find.textContaining('课题共鸣已就绪 · 命中 2 处'), findsOneWidget);
+    expect(find.byKey(const ValueKey('topic_resonance_header_card')), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('resonance_ready_refresh_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.byKey(const ValueKey('floating_resonance_ready_banner')), findsNothing);
+    expect(find.byKey(const ValueKey('topic_resonance_header_card')), findsOneWidget);
+    expect(find.byKey(const ValueKey('floating_resonance_vertical_nav')), findsOneWidget);
+  });
+
+  testWidgets(
+      'HomeReadingCompanionPane in work_radar mode shows ONLY curated 严选 items with end-of-list 返回探索页面查看更多 footer (never appends full library)',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(420, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const recDoc1 = DocumentMeta(
+      id: 'rec_1',
+      title: '从700亿的OpenRouter，看我没做起来的IoT中转梦',
+      author: '菜根老谭',
+      siteName: 'woshipm.com',
+      location: 'feed',
+      category: 'rss',
+      tags: [],
+      wordCount: 391,
+      readingProgress: 0.2,
+      highlightsCount: 0,
+      hasBody: true,
+      hasSubtitles: false,
+      hasBlog: false,
+      lastActivityAt: '2026-12-08T10:00:00Z',
+    );
+    const recDoc2 = DocumentMeta(
+      id: 'rec_2',
+      title: '闭源和开源正在撞上',
+      author: '雷锋网',
+      siteName: 'leiphone.com',
+      location: 'feed',
+      category: 'rss',
+      tags: [],
+      wordCount: 520,
+      readingProgress: 0.0,
+      highlightsCount: 0,
+      hasBody: true,
+      hasSubtitles: false,
+      hasBlog: false,
+      lastActivityAt: '2026-12-08T09:00:00Z',
+    );
+    const unrelatedLibraryDoc = DocumentMeta(
+      id: 'lib_unrelated_1',
+      title: '杀死一只知更鸟（无关完整文库文章）',
+      author: '哈珀·李',
+      siteName: 'read.local',
+      location: 'later',
+      category: 'epub',
+      tags: [],
+      wordCount: 12000,
+      readingProgress: 0.5,
+      highlightsCount: 19,
+      hasBody: true,
+      hasSubtitles: false,
+      hasBlog: false,
+      lastActivityAt: '2026-11-07T00:00:00Z',
+    );
+
+    const recs = [
+      WorkRecommendationModel(
+        document: recDoc1,
+        matchedTopicId: 't_route',
+        matchedTopicTitle: '智能路由',
+        score: 83,
+        reason: 'OpenRouter 路由实践',
+      ),
+      WorkRecommendationModel(
+        document: recDoc2,
+        matchedTopicId: 't_route',
+        matchedTopicTitle: '智能路由',
+        score: 51,
+        reason: '模型生态演进',
+      ),
+    ];
+
+    final fullRec1 = DocumentFull(
+      meta: recDoc1,
+      plainText: 'OpenRouter 内容',
+      blocks: const [],
+      blogBlocks: const [],
+      highlights: const [],
+    );
+
+    late WidgetRef capturedRef;
+    await tester.pumpWidget(
+      ProviderScope(
+        key: const ValueKey('test_scope_work_radar_companion_only'),
+        overrides: [
+          homeCompanionSourceModeProvider.overrideWith((ref) => 'work_radar'),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, const [unrelatedLibraryDoc]),
+          ),
+          activeDocumentProvider.overrideWith((ref) {
+            final n = _SeededActiveDocumentNotifier(ref, {'rec_1': fullRec1});
+            n.state = ActiveDocumentState(
+              selectedId: 'rec_1',
+              doc: fullRec1,
+              isLoadingBody: false,
+            );
+            return n;
+          }),
+        ],
+        child: ShadApp(
+          home: Scaffold(
+            body: Consumer(
+              builder: (ctx, ref, _) {
+                capturedRef = ref;
+                return HomeReadingCompanionPane(
+                  initialWorkRecs: recs,
+                  onOpenDocument: (_) {},
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Header clearly indicates `课题严选`
+    expect(find.text('课题严选'), findsOneWidget);
+    // Only the 2 curated 严选 items appear; unrelated full-library item is NEVER appended!
+    expect(find.textContaining('从700亿的OpenRouter'), findsOneWidget);
+    expect(find.textContaining('闭源和开源正在撞上'), findsOneWidget);
+    expect(find.textContaining('杀死一只知更鸟'), findsNothing);
+
+    // End-of-list footer + Return-to-Explore CTA are visible
+    expect(find.byKey(const ValueKey('home_companion_end_of_list_footer')), findsOneWidget);
+    expect(find.textContaining('已经到底了 · 共 2 篇课题严选'), findsOneWidget);
+    final returnBtn = find.byKey(const ValueKey('home_companion_return_to_explore_btn'));
+    expect(returnBtn, findsOneWidget);
+
+    // Tapping `返回探索页面查看更多` exits reading cleanly back to Explore!
+    await tester.tap(returnBtn);
+    await tester.pump();
+    expect(capturedRef.read(activeDocumentProvider).selectedId, isNull);
+    expect(capturedRef.read(homeCompanionRetainedAfterTriageProvider), isFalse);
+  });
 }
 
 class _FailingBridgeActiveDocumentNotifier extends ActiveDocumentNotifier {
@@ -4273,6 +5257,29 @@ class _SeededActiveDocumentNotifier extends ActiveDocumentNotifier {
     _docs[cur.meta.id] = toggled;
     state = state.copyWith(doc: toggled);
     return toggled;
+  }
+
+  @override
+  Future<DocumentMeta?> updateDocumentMetadata({
+    String? title,
+    String? author,
+    String? summary,
+    String? notes,
+    List<String>? tags,
+  }) async {
+    final cur = state.doc;
+    if (cur == null) return null;
+    final nextMeta = cur.meta.copyWith(
+      title: title,
+      author: author,
+      summary: summary,
+      notes: notes,
+      tags: tags,
+    );
+    final nextDoc = cur.copyWith(meta: nextMeta);
+    _docs[cur.meta.id] = nextDoc;
+    state = state.copyWith(doc: nextDoc);
+    return nextMeta;
   }
 }
 

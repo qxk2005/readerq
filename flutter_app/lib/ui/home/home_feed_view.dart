@@ -395,6 +395,7 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
   }
 
   void _openDoc(DocumentMeta doc) {
+    ref.read(homeCompanionSourceModeProvider.notifier).state = 'explore';
     ref.read(activeDocumentProvider.notifier).selectDocument(doc.id);
     widget.onOpenDocument?.call(doc);
   }
@@ -684,6 +685,9 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                         ],
                         WorkRadarHomeStrip(
                           onOpenDocument: (doc) {
+                            ref
+                                .read(homeCompanionSourceModeProvider.notifier)
+                                .state = 'work_radar';
                             if (widget.onOpenDocument != null) {
                               widget.onOpenDocument!(doc);
                             } else {

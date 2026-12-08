@@ -67,6 +67,12 @@ class NativeReadingPane extends ConsumerStatefulWidget {
   final bool isFoldableTabletop;
   final bool hideTopToolbar;
   final bool externalVideoStageHosted;
+  @visibleForTesting
+  final DocWorkInsightModel? initialWorkInsight;
+  @visibleForTesting
+  final bool initialAnalyzingWorkInsight;
+  @visibleForTesting
+  final DocWorkInsightModel? initialPendingReadyWorkInsight;
 
   const NativeReadingPane({
     super.key,
@@ -75,6 +81,9 @@ class NativeReadingPane extends ConsumerStatefulWidget {
     this.isFoldableTabletop = false,
     this.hideTopToolbar = false,
     this.externalVideoStageHosted = false,
+    this.initialWorkInsight,
+    this.initialAnalyzingWorkInsight = false,
+    this.initialPendingReadyWorkInsight,
   });
 
   @override
@@ -95,8 +104,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
 
   int _lastProgressSyncEpochMs = 0;
   double _highestSyncedProgress = 0.0;
-  int _lastManualUserScrollMs = 0;
   String? _lastAutoScrolledTtsKey;
+  String? _lastTtsBoundDocKey;
   TtsAudiobookController? _listenedTtsCtrl;
   int? _flashingBlockIndex;
   int? _flashingBlogBlockIndex;
@@ -105,9 +114,18 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
 
   // Work & Research Context Lens state
   DocWorkInsightModel? _workInsight;
+  DocWorkInsightModel? _pendingReadyWorkInsight;
   bool _isAnalyzingWorkInsight = false;
+  bool _showWorkInsightProgressCard = false;
+  String _workInsightStageText = '正在匹配你的活跃课题与关键段落…';
+  int _workInsightElapsedSec = 0;
+  Timer? _workInsightProgressDelayTimer;
+  Timer? _workInsightElapsedTimer;
+  StreamSubscription<Map<String, dynamic>>? _workInsightEventSub;
   String? _workInsightDocId;
   String? _autoCleanEvaluatedDocId;
+  bool _showResonanceNav = false;
+  int? _activeResonanceBlockIndex;
 
   // Typography Popover
   final ShadPopoverController _typoPopoverController = ShadPopoverController();
@@ -122,6 +140,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   final OverlayPortalController _desktopBlogMenuCtrl =
       OverlayPortalController();
   Offset? _selectionPointerDownPos;
+  Offset? _lastSelectionReleaseGlobalPos;
   int _selectionPointerDownButtons = 0;
   String _selectionTextAtPointerDown = '';
   String _activeSelectionText = '';
@@ -135,6 +154,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   String? _cachedBlogAnchorSignature;
   DocumentHighlightAnchorMap? _cachedBlogAnchorMap;
   static final Map<String, double> _liveScrollRatioByDocId = <String, double>{};
+  static final Map<String, Future<DocWorkInsightModel?>>
+      _inFlightWorkInsightByDocId = <String, Future<DocWorkInsightModel?>>{};
 
   static const List<({String id, Color dotColor, String label})>
       _highlightColors = [
@@ -155,6 +176,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   void dispose() {
     _listenedTtsCtrl?.removeListener(_onTtsStateChangedForFollowScroll);
     _flashClearTimer?.cancel();
+    _stopWorkInsightProgressTracking();
     _readerScrollController.removeListener(_onReaderScrolled);
     _readerScrollController.dispose();
     _readerListController.dispose();
@@ -172,37 +194,18 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     _listenedTtsCtrl!.addListener(_onTtsStateChangedForFollowScroll);
   }
 
-  void _onTtsStateChangedForFollowScroll() {
-    if (!mounted) return;
-    final ttsState = _listenedTtsCtrl?.value;
-    final doc = ref.read(activeDocumentProvider).doc;
-    if (ttsState == null ||
-        doc == null ||
-        !ttsState.isPlaying ||
-        ttsState.documentId != doc.meta.id) {
-      return;
-    }
-    if (ttsState.sourceMode != _viewMode) return;
-
-    final stepKey =
-        '${ttsState.documentId}|${ttsState.sourceMode}|${ttsState.currentBlockIndex}';
-    if (_lastAutoScrolledTtsKey == stepKey) return;
-    _lastAutoScrolledTtsKey = stepKey;
-
-    // Respect user hand scrolling: pause auto-follow for 8s after any manual scroll gesture!
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (nowMs - _lastManualUserScrollMs < 8000) return;
-
-    final targetSliverIdx = ttsState.currentBlockIndex + 1;
+  void _scrollToSpokenTtsBlock({
+    required String sourceMode,
+    required int blockIndex,
+  }) {
+    final targetSliverIdx = blockIndex + 1;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final liveTts = _listenedTtsCtrl?.value;
-      if (liveTts == null ||
-          !liveTts.isPlaying ||
-          liveTts.sourceMode != _viewMode) {
+      if (liveTts == null || !liveTts.isActive || liveTts.sourceMode != _viewMode) {
         return;
       }
-      if (liveTts.sourceMode == 'blog') {
+      if (sourceMode == 'blog') {
         if (_blogListController.isAttached &&
             _blogScrollController.hasClients &&
             _blogScrollController.position.maxScrollExtent > 1.0) {
@@ -228,6 +231,51 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         }
       }
     });
+  }
+
+  void _detachTtsAutoFollowOnManualScroll(DocumentFull doc, String mode) {
+    final ttsState = ref.read(ttsControllerProvider).value;
+    if (ttsState.isActive &&
+        ttsState.documentId == doc.meta.id &&
+        ttsState.sourceMode == mode &&
+        ref.read(ttsFollowScrollActiveProvider)) {
+      ref.read(ttsFollowScrollActiveProvider.notifier).state = false;
+    }
+  }
+
+  void _onTtsStateChangedForFollowScroll() {
+    if (!mounted) return;
+    final ttsState = _listenedTtsCtrl?.value;
+    final doc = ref.read(activeDocumentProvider).doc;
+    if (ttsState == null ||
+        doc == null ||
+        !ttsState.isActive ||
+        ttsState.documentId != doc.meta.id) {
+      return;
+    }
+    final docKey = '${ttsState.documentId}|${ttsState.sourceMode}';
+    if (_lastTtsBoundDocKey != docKey) {
+      _lastTtsBoundDocKey = docKey;
+      _lastAutoScrolledTtsKey = null;
+      if (!ref.read(ttsFollowScrollActiveProvider)) {
+        ref.read(ttsFollowScrollActiveProvider.notifier).state = true;
+      }
+    }
+    if (!ttsState.isPlaying) return;
+    if (ttsState.sourceMode != _viewMode) return;
+
+    // Respect manual scroll detach: stay detached until user explicitly taps the TTS mini bar!
+    if (!ref.read(ttsFollowScrollActiveProvider)) return;
+
+    final stepKey =
+        '${ttsState.documentId}|${ttsState.sourceMode}|${ttsState.currentBlockIndex}';
+    if (_lastAutoScrolledTtsKey == stepKey) return;
+    _lastAutoScrolledTtsKey = stepKey;
+
+    _scrollToSpokenTtsBlock(
+      sourceMode: ttsState.sourceMode,
+      blockIndex: ttsState.currentBlockIndex,
+    );
   }
 
   /// High-frequency 120Hz scroll listener: updates ONLY `_readingProgressNotifier`
@@ -303,9 +351,26 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     }
   }
 
+  void _stopWorkInsightProgressTracking() {
+    _workInsightProgressDelayTimer?.cancel();
+    _workInsightProgressDelayTimer = null;
+    _workInsightElapsedTimer?.cancel();
+    _workInsightElapsedTimer = null;
+    _workInsightEventSub?.cancel();
+    _workInsightEventSub = null;
+  }
+
   void _syncDocTransition(DocumentFull? doc) {
     final nextId = doc?.meta.id;
-    if (nextId == _currentDocId) return;
+    if (nextId == _currentDocId) {
+      // Critical fix: on first open of an uncached/async-loaded article, Frame 1 has
+      // `doc == null` or empty blocks while `selectedId` is already set. The moment
+      // `doc.blocks` arrives on Frame 2, trigger auto-clean & work-insight evaluation!
+      if (doc != null && doc.blocks.isNotEmpty) {
+        _maybeEvaluateAutoCleanAndWorkInsight(doc);
+      }
+      return;
+    }
     _currentDocId = nextId;
     _viewMode = ref.read(duoReaderViewModeProvider);
     _isPickerMode = ref.read(duoReaderPickerModeProvider);
@@ -313,10 +378,27 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     _activeSelectionText = '';
     _flashingBlockIndex = null;
     _flashingBlogBlockIndex = null;
+    _autoCleanEvaluatedDocId = null;
     if (nextId != _workInsightDocId) {
+      _stopWorkInsightProgressTracking();
       _workInsightDocId = nextId;
-      _workInsight = null;
-      _isAnalyzingWorkInsight = false;
+      _workInsight = (widget.initialWorkInsight != null &&
+              widget.initialWorkInsight!.documentId == nextId)
+          ? widget.initialWorkInsight
+          : null;
+      _pendingReadyWorkInsight =
+          (widget.initialPendingReadyWorkInsight != null &&
+                  widget.initialPendingReadyWorkInsight!.documentId == nextId)
+              ? widget.initialPendingReadyWorkInsight
+              : null;
+      _isAnalyzingWorkInsight =
+          widget.initialAnalyzingWorkInsight && nextId != null;
+      _showWorkInsightProgressCard =
+          widget.initialAnalyzingWorkInsight && nextId != null;
+      _workInsightStageText = '正在匹配你的活跃课题与关键段落…';
+      _workInsightElapsedSec = 0;
+      _showResonanceNav = false;
+      _activeResonanceBlockIndex = null;
     }
     _maybeEvaluateAutoCleanAndWorkInsight(doc);
     final cachedLive = nextId != null ? _liveScrollRatioByDocId[nextId] : null;
@@ -485,41 +567,223 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         if (!mounted || _currentDocId != docId) return;
         if (cachedRaw != null) {
           final parsed = DocWorkInsightModel.fromJson(cachedRaw);
-          if (parsed.relevanceScore >= 20) {
-            setState(() => _workInsight = parsed);
+          if (parsed.relevanceScore >= 20 &&
+              (parsed.topSummary.trim().isNotEmpty ||
+                  parsed.blockAnnotations.isNotEmpty)) {
+            setState(() {
+              _workInsight = parsed;
+              _pendingReadyWorkInsight = null;
+              _isAnalyzingWorkInsight = false;
+              _showWorkInsightProgressCard = false;
+            });
             return;
           }
         }
         if (!ref.read(settingsProvider).workAutoReadingHints) return;
       }
 
-      setState(() => _isAnalyzingWorkInsight = true);
-      final task = ReaderQCoreBridge.instance.invokeStream(
-        'analyze_doc_work_insights',
-        {'document_id': docId, 'force': force},
-      );
-      final res = await task.result as Map<String, dynamic>?;
-      if (!mounted || _currentDocId != docId) return;
+      _stopWorkInsightProgressTracking();
       setState(() {
-        _isAnalyzingWorkInsight = false;
-        _workInsight =
-            res != null ? DocWorkInsightModel.fromJson(res) : null;
+        _isAnalyzingWorkInsight = true;
+        _pendingReadyWorkInsight = null;
+        _workInsightStageText = '正在匹配你的活跃课题与关键段落…';
+        _workInsightElapsedSec = 0;
+        // On manual trigger show progress card immediately; on automatic open wait 150ms
+        // so irrelevant articles filtered by Rust's 0ms gate never flicker a loading card!
+        _showWorkInsightProgressCard = force;
       });
+
+      if (!force) {
+        _workInsightProgressDelayTimer =
+            Timer(const Duration(milliseconds: 150), () {
+          if (!mounted || _currentDocId != docId || !_isAnalyzingWorkInsight) {
+            return;
+          }
+          setState(() => _showWorkInsightProgressCard = true);
+        });
+      }
+
+      _workInsightElapsedTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted || _currentDocId != docId || !_isAnalyzingWorkInsight) {
+          return;
+        }
+        setState(() {
+          _workInsightElapsedSec++;
+          if (_workInsightElapsedSec == 3 &&
+              _workInsightStageText == '正在匹配你的活跃课题与关键段落…') {
+            _workInsightStageText = '智能体正在深度研读段落，提炼与你课题相关的核心启发…';
+          } else if (_workInsightElapsedSec == 9 &&
+              !_workInsightStageText.contains('整理')) {
+            _workInsightStageText = '正在生成结构化共鸣摘要与段落锚点…';
+          }
+        });
+      });
+
+      final existingInFlight = !force ? _inFlightWorkInsightByDocId[docId] : null;
+      late final Future<DocWorkInsightModel?> analysisFuture;
+
+      if (existingInFlight != null) {
+        analysisFuture = existingInFlight;
+        if (mounted && _currentDocId == docId) {
+          setState(() {
+            _showWorkInsightProgressCard = true;
+            _workInsightStageText = '后台正在继续生成课题共鸣，请稍候…';
+          });
+        }
+      } else {
+        final task = ReaderQCoreBridge.instance.invokeStream(
+          'analyze_doc_work_insights',
+          {'document_id': docId, 'force': force},
+        );
+
+        _workInsightEventSub = task.events.listen((evt) {
+          if (!mounted || _currentDocId != docId || !_isAnalyzingWorkInsight) {
+            return;
+          }
+          final kind = (evt['event'] ?? '').toString();
+          final statusMsg =
+              (evt['message'] ?? evt['status'] ?? evt['label'] ?? '')
+                  .toString()
+                  .trim();
+          if (kind == 'chunk' || kind == 'delta') {
+            if (!_workInsightStageText.contains('整理')) {
+              setState(() {
+                _showWorkInsightProgressCard = true;
+                _workInsightStageText = '正在整理关联段落批注与可执行建议…';
+              });
+            }
+          } else if (statusMsg.isNotEmpty) {
+            setState(() {
+              _showWorkInsightProgressCard = true;
+              _workInsightStageText = statusMsg;
+            });
+          }
+        });
+
+        analysisFuture = task.result.then((raw) {
+          final map = raw as Map<String, dynamic>?;
+          return map != null ? DocWorkInsightModel.fromJson(map) : null;
+        }).whenComplete(() {
+          _inFlightWorkInsightByDocId.remove(docId);
+        });
+        _inFlightWorkInsightByDocId[docId] = analysisFuture;
+      }
+
+      final parsed = await analysisFuture;
+      _stopWorkInsightProgressTracking();
+      if (!mounted || _currentDocId != docId) return;
+
+      final hasMeaningfulInsight = parsed != null &&
+          parsed.relevanceScore >= 20 &&
+          (parsed.topSummary.trim().isNotEmpty ||
+              parsed.blockAnnotations.isNotEmpty);
+
+      if (!hasMeaningfulInsight) {
+        setState(() {
+          _isAnalyzingWorkInsight = false;
+          _showWorkInsightProgressCard = false;
+          _pendingReadyWorkInsight = null;
+        });
+        return;
+      }
+
+      // Smart UX: if user is still near top of the article, reveal immediately;
+      // if user has already scrolled down reading, keep layout rock-steady and
+      // show a floating "课题共鸣已就绪 · 刷新展示" banner!
+      final scrolledDown = _readerScrollController.hasClients &&
+          _readerScrollController.offset > 220.0;
+      if (scrolledDown && !force) {
+        ReaderHaptics.selectionTick();
+        setState(() {
+          _isAnalyzingWorkInsight = false;
+          _showWorkInsightProgressCard = false;
+          _pendingReadyWorkInsight = parsed;
+        });
+      } else {
+        ReaderHaptics.selectionTick();
+        setState(() {
+          _isAnalyzingWorkInsight = false;
+          _showWorkInsightProgressCard = false;
+          _pendingReadyWorkInsight = null;
+          _workInsight = parsed;
+        });
+      }
     } catch (_) {
+      _stopWorkInsightProgressTracking();
       if (mounted && _currentDocId == docId) {
-        setState(() => _isAnalyzingWorkInsight = false);
+        setState(() {
+          _isAnalyzingWorkInsight = false;
+          _showWorkInsightProgressCard = false;
+        });
       }
     }
   }
 
-  void _jumpToReaderBlockIndex(DocumentFull doc, int blockIdx) {
+  void _applyPendingReadyWorkInsight() {
+    final pending = _pendingReadyWorkInsight;
+    if (pending == null) return;
+    setState(() {
+      _workInsight = pending;
+      _pendingReadyWorkInsight = null;
+      if (pending.blockAnnotations.isNotEmpty) {
+        _showResonanceNav = true;
+      }
+    });
+  }
+
+  void _jumpToReaderBlockIndex(
+    DocumentFull doc,
+    int blockIdx, {
+    bool openResonanceNav = false,
+  }) {
     if (blockIdx < 0 || blockIdx >= doc.blocks.length) return;
     _handlePendingJumpOffset(doc, doc.blocks[blockIdx].charStart);
-    setState(() => _flashingBlockIndex = blockIdx);
+    setState(() {
+      _flashingBlockIndex = blockIdx;
+      if (openResonanceNav) {
+        _showResonanceNav = true;
+        _activeResonanceBlockIndex = blockIdx;
+      }
+    });
     _flashClearTimer?.cancel();
     _flashClearTimer = Timer(const Duration(milliseconds: 2000), () {
       if (mounted) setState(() => _flashingBlockIndex = null);
     });
+  }
+
+  void _scrollReaderToTop() {
+    setState(() => _activeResonanceBlockIndex = null);
+    if (_readerScrollController.hasClients) {
+      _readerScrollController.animateTo(
+        0.0,
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
+  /// Defensive guard ensuring text from Topic Resonance header/margin insight cards
+  /// can NEVER leak into highlights, clipboard copy, or AI prompts even if a platform
+  /// drag gesture crosses an expanded green resonance card.
+  String _stripWorkInsightFromSelection(String raw) {
+    final insight = _workInsight;
+    if (insight == null || raw.trim().isEmpty) return raw;
+    var cleaned = raw;
+    final candidates = <String>[
+      if (insight.topSummary.trim().isNotEmpty) insight.topSummary.trim(),
+      if (insight.actionableTakeaway.trim().isNotEmpty)
+        insight.actionableTakeaway.trim(),
+      for (final ann in insight.blockAnnotations) ...[
+        if (ann.insight.trim().isNotEmpty) ann.insight.trim(),
+        '${ann.badgeLabel} · ${ann.topicTitle}',
+      ],
+    ];
+    for (final c in candidates) {
+      if (c.length >= 4 && cleaned.contains(c)) {
+        cleaned = cleaned.replaceAll(c, '');
+      }
+    }
+    return cleaned;
   }
 
   DocumentHighlightAnchorMap _resolveHighlightAnchors(DocumentFull doc) {
@@ -867,8 +1131,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     String rawSelectedText, {
     bool isAiBlog = false,
   }) {
-    final clean =
-        DocumentHighlightAnchorMap.trimAllUnicodeWhitespace(rawSelectedText);
+    final clean = DocumentHighlightAnchorMap.trimAllUnicodeWhitespace(
+      _stripWorkInsightFromSelection(rawSelectedText),
+    );
     if (clean.isEmpty) return '';
     final activeBlocks = isAiBlog ? doc.blogBlocks : doc.blocks;
     final resolved = _resolveSelectionAcrossBlocks(
@@ -1025,8 +1290,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     String color = 'yellow',
     bool? forceAiBlog,
   }) async {
-    final clean =
-        DocumentHighlightAnchorMap.trimAllUnicodeWhitespace(rawSelectedText);
+    final clean = DocumentHighlightAnchorMap.trimAllUnicodeWhitespace(
+      _stripWorkInsightFromSelection(rawSelectedText),
+    );
     if (clean.isEmpty) return;
 
     final isAiBlog = forceAiBlog ?? (_viewMode == 'blog');
@@ -2237,6 +2503,19 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         unawaited(_loadOrAnalyzeWorkInsight(doc, force: true));
       }
     });
+    ref.listen<int>(ttsRefocusRequestProvider, (_, __) {
+      if (!mounted || doc == null) return;
+      final liveTts = ref.read(ttsControllerProvider).value;
+      if (!liveTts.isActive || liveTts.documentId != doc.meta.id) return;
+      if (_viewMode != liveTts.sourceMode) {
+        setState(() => _viewMode = liveTts.sourceMode);
+      }
+      _lastAutoScrolledTtsKey = null;
+      _scrollToSpokenTtsBlock(
+        sourceMode: liveTts.sourceMode,
+        blockIndex: liveTts.currentBlockIndex,
+      );
+    });
 
     final pendingJumpReq = ref.watch(pendingJumpHighlightRequestProvider);
     if (doc != null && pendingJumpReq != null) {
@@ -3423,6 +3702,97 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     );
   }
 
+  /// Safely resolves selection context-menu anchors without triggering Flutter 3.27.4's
+  /// `SelectableRegionState.startGlyphHeight` / `endGlyphHeight` null-assertion crash
+  /// (`startSelectionPoint!.lineHeight`) when a 5+ paragraph selection scrolls its start or
+  /// end sliver out of viewport cache.
+  TextSelectionToolbarAnchors _resolveSafeContextMenuAnchors(
+    BuildContext menuCtx,
+    SelectableRegionState selectableRegionState,
+  ) {
+    bool isValidOffset(Offset? o) =>
+        o != null && o.dx.isFinite && o.dy.isFinite;
+
+    try {
+      final anchors = selectableRegionState.contextMenuAnchors;
+      if (isValidOffset(anchors.primaryAnchor)) {
+        final sec = isValidOffset(anchors.secondaryAnchor)
+            ? anchors.secondaryAnchor!
+            : anchors.primaryAnchor;
+        return TextSelectionToolbarAnchors(
+          primaryAnchor: anchors.primaryAnchor,
+          secondaryAnchor: sec,
+        );
+      }
+    } catch (_) {
+      // Expected on Flutter 3.27.4 when either selection handle scrolled off-screen!
+    }
+
+    // Fallback 1: `selectionEndpoints` gracefully handles `start == null` or `end == null`
+    // and returns the still-visible endpoint near where the user lifted their finger.
+    try {
+      final renderBox =
+          selectableRegionState.context.findRenderObject() as RenderBox?;
+      final endpoints = selectableRegionState.selectionEndpoints;
+      if (renderBox != null && renderBox.hasSize && endpoints.isNotEmpty) {
+        final anchors = TextSelectionToolbarAnchors.fromSelection(
+          renderBox: renderBox,
+          startGlyphHeight: 24.0,
+          endGlyphHeight: 24.0,
+          selectionEndpoints: endpoints,
+        );
+        if (isValidOffset(anchors.primaryAnchor)) {
+          final sec = isValidOffset(anchors.secondaryAnchor)
+              ? anchors.secondaryAnchor!
+              : anchors.primaryAnchor;
+          return TextSelectionToolbarAnchors(
+            primaryAnchor: anchors.primaryAnchor,
+            secondaryAnchor: sec,
+          );
+        }
+      }
+    } catch (_) {}
+
+    // Fallback 2: Use last finger/pointer release position or reading viewport safe bottom-center.
+    final lastPt = _lastSelectionReleaseGlobalPos;
+    if (isValidOffset(lastPt)) {
+      return TextSelectionToolbarAnchors(
+        primaryAnchor: lastPt!,
+        secondaryAnchor: lastPt,
+      );
+    }
+    final sz = MediaQuery.sizeOf(menuCtx);
+    final safeBottomCenter = Offset(
+      sz.width * 0.44,
+      (sz.height - 110.0).clamp(120.0, math.max(120.0, sz.height - 60.0)),
+    );
+    return TextSelectionToolbarAnchors(
+      primaryAnchor: safeBottomCenter,
+      secondaryAnchor: safeBottomCenter,
+    );
+  }
+
+  Rect _resolveSelectionToolbarSafeBounds(BuildContext menuCtx) {
+    final mq = MediaQuery.of(menuCtx);
+    final duoState = ref.read(duoShellStateProvider);
+    final leftInset = math.max(
+      mq.padding.left,
+      (duoState.isVerticalBarActive && duoState.isLeading) ? 76.0 : 0.0,
+    );
+    final rightInset = math.max(
+      mq.padding.right,
+      (duoState.isVerticalBarActive && !duoState.isLeading) ? 76.0 : 0.0,
+    );
+    final topInset = math.max(mq.padding.top, 8.0) + 48.0;
+    final bottomInset = math.max(mq.padding.bottom, 12.0) + 12.0;
+
+    final left = leftInset + 10.0;
+    final right = math.max(left + 220.0, mq.size.width - rightInset - 10.0);
+    final top = topInset;
+    final bottom = math.max(top + 80.0, mq.size.height - bottomInset);
+    return Rect.fromLTRB(left, top, right, bottom);
+  }
+
   Widget _wrapSelectionAreaWithMouseAutoToolbar({
     required GlobalKey<SelectionAreaState> selectionKey,
     required OverlayPortalController portalCtrl,
@@ -3447,10 +3817,11 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         if (reg == null || _activeSelectionText.trim().isEmpty) {
           return const SizedBox.shrink();
         }
-        final anchors = reg.contextMenuAnchors;
+        final anchors = _resolveSafeContextMenuAnchors(overlayCtx, reg);
         return _ReaderSelectionToolbar(
           anchorAbove: anchors.primaryAnchor,
           anchorBelow: anchors.secondaryAnchor ?? anchors.primaryAnchor,
+          safeBounds: _resolveSelectionToolbarSafeBounds(overlayCtx),
           palette: palette,
           colorDots: _highlightColors,
           onQuickColor: (colorId) {
@@ -3534,7 +3905,11 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             }
           }
         },
+        onPointerMove: (evt) {
+          _lastSelectionReleaseGlobalPos = evt.position;
+        },
         onPointerUp: (evt) {
+          _lastSelectionReleaseGlobalPos = evt.position;
           if (evt.kind != PointerDeviceKind.mouse &&
               evt.kind != PointerDeviceKind.trackpad &&
               evt.kind != PointerDeviceKind.stylus) {
@@ -3566,6 +3941,152 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         },
         child: selectionArea,
       ),
+    );
+  }
+
+  /// Wraps a paragraph AST block with its active state decoration:
+  /// - Point-to-point highlight picker anchor (`isPickerAnchor`)
+  /// - Citation/search jump flash (`isFlashing`)
+  /// - Distinct cool cyan-teal Acoustic Spotlight Card (`isTtsSpeakingBlock`) with left
+  ///   cyan→indigo gradient wave bar and `SelectionContainer.disabled` status pill so it is
+  ///   unmistakably separate from yellow/green/blue/purple/red text highlights!
+  Widget _wrapBlockWithStateDecoration({
+    required bool isPickerAnchor,
+    required bool isFlashing,
+    required bool isTtsSpeakingBlock,
+    required bool ttsIsPlaying,
+    required bool ttsIsBuffering,
+    required int blockIndex,
+    required ReaderPalette palette,
+    required Widget child,
+  }) {
+    if (isTtsSpeakingBlock && !isPickerAnchor && !isFlashing) {
+      const cyanBase = Color(0xFF06B6D4);
+      final acousticFg =
+          palette.isDark ? const Color(0xFF22D3EE) : const Color(0xFF0891B2);
+      final statusLabel = ttsIsBuffering
+          ? '合成中…'
+          : (ttsIsPlaying ? '正在朗读' : '已暂停朗读');
+
+      return Container(
+        key: ValueKey('tts_speaking_spotlight_block_$blockIndex'),
+        margin: const EdgeInsets.only(bottom: 14),
+        decoration: BoxDecoration(
+          color: cyanBase.withValues(alpha: palette.isDark ? 0.14 : 0.085),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: cyanBase.withValues(alpha: palette.isDark ? 0.36 : 0.30),
+            width: 1.0,
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: cyanBase.withValues(alpha: palette.isDark ? 0.10 : 0.08),
+              blurRadius: 12,
+              offset: const Offset(0, 3),
+            ),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(11),
+          child: Stack(
+            children: [
+              Positioned(
+                left: 0,
+                top: 0,
+                bottom: 0,
+                width: 3.5,
+                child: DecoratedBox(
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        Color(0xFF06B6D4),
+                        Color(0xFF3B82F6),
+                        Color(0xFF6366F1),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(13, 8, 12, 9),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SelectionContainer.disabled(
+                      child: Padding(
+                        padding: const EdgeInsets.only(bottom: 5),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: acousticFg.withValues(
+                                  alpha: palette.isDark ? 0.22 : 0.13,
+                                ),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    ttsIsPlaying || ttsIsBuffering
+                                        ? LucideIcons.audioLines
+                                        : LucideIcons.pause,
+                                    size: 11,
+                                    color: acousticFg,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '$statusLabel · 第 ${blockIndex + 1} 段',
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: acousticFg,
+                                      height: 1.2,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    child,
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 220),
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: (isPickerAnchor || isFlashing)
+          ? const EdgeInsets.symmetric(horizontal: 10, vertical: 6)
+          : EdgeInsets.zero,
+      decoration: BoxDecoration(
+        color: isPickerAnchor
+            ? palette.accentSoft
+            : (isFlashing
+                ? palette.highlightBg('yellow')
+                : Colors.transparent),
+        borderRadius: BorderRadius.circular(8),
+        border: isPickerAnchor
+            ? Border.all(color: palette.accent, width: 1.5)
+            : null,
+      ),
+      child: child,
     );
   }
 
@@ -3691,12 +4212,15 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     final scrollView = NotificationListener<UserScrollNotification>(
       onNotification: (notif) {
         if (notif.direction != ScrollDirection.idle) {
-          _lastManualUserScrollMs = DateTime.now().millisecondsSinceEpoch;
+          _detachTtsAutoFollowOnManualScroll(doc, 'reader');
         }
         return false;
       },
       child: CustomScrollView(
         controller: _readerScrollController,
+        // Keep ~12–15 paragraphs alive above & below viewport so dragging a 5+ paragraph
+        // highlight never unmounts the start sliver (preventing text truncation & null handles).
+        cacheExtent: 1600.0,
         slivers: [
         SuperSliverList.builder(
           listController: _readerListController,
@@ -3736,8 +4260,18 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                           TopicResonanceHeaderCard(
                             insight: _workInsight!,
                             palette: palette,
-                            onJumpToBlock: (bi) =>
-                                _jumpToReaderBlockIndex(doc, bi),
+                            onJumpToBlock: (bi) => _jumpToReaderBlockIndex(
+                              doc,
+                              bi,
+                              openResonanceNav: true,
+                            ),
+                          )
+                        else if (_isAnalyzingWorkInsight &&
+                            _showWorkInsightProgressCard)
+                          TopicResonanceProgressCard(
+                            palette: palette,
+                            stageText: _workInsightStageText,
+                            elapsedSeconds: _workInsightElapsedSec,
                           ),
                       ],
                     ),
@@ -3805,39 +4339,14 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                             onTap: _isPickerMode
                                 ? () => _handlePickerBlockTap(doc, blockIdx)
                                 : null,
-                            child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 220),
-                              margin: const EdgeInsets.only(bottom: 14),
-                              padding: (isPickerAnchor ||
-                                      isFlashing ||
-                                      isTtsSpeakingBlock)
-                                  ? const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                      vertical: 6,
-                                    )
-                                  : EdgeInsets.zero,
-                              decoration: BoxDecoration(
-                                color: isPickerAnchor
-                                    ? palette.accentSoft
-                                    : (isFlashing
-                                        ? palette.highlightBg('yellow')
-                                        : (isTtsSpeakingBlock
-                                            ? palette.accentSoft
-                                                .withValues(alpha: 0.45)
-                                            : Colors.transparent)),
-                                borderRadius: BorderRadius.circular(8),
-                                border: isPickerAnchor
-                                    ? Border.all(
-                                        color: palette.accent, width: 1.5)
-                                    : (isTtsSpeakingBlock
-                                        ? Border(
-                                            left: BorderSide(
-                                              color: palette.accent,
-                                              width: 3,
-                                            ),
-                                          )
-                                        : null),
-                              ),
+                            child: _wrapBlockWithStateDecoration(
+                              isPickerAnchor: isPickerAnchor,
+                              isFlashing: isFlashing,
+                              isTtsSpeakingBlock: isTtsSpeakingBlock,
+                              ttsIsPlaying: ttsState.isPlaying,
+                              ttsIsBuffering: ttsState.isBuffering,
+                              blockIndex: blockIdx,
+                              palette: palette,
                               child: IgnorePointer(
                                 ignoring: _isPickerMode,
                                 child: _AstBlockRenderer(
@@ -3897,111 +4406,163 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     );
 
     // When Picker Mode is active, disable drag text selection so single taps are instant & unambiguous!
-    if (_isPickerMode) {
-      return scrollView;
-    }
-
-    return _wrapSelectionAreaWithMouseAutoToolbar(
-      selectionKey: _readerSelectionKey,
-      portalCtrl: _desktopReaderMenuCtrl,
-      doc: doc,
-      palette: palette,
-      isAiBlog: false,
-      selectionArea: SelectionArea(
-        key: _readerSelectionKey,
-        onSelectionChanged: (selectedContent) {
-          final next = selectedContent?.plainText ?? '';
-          _activeSelectionText = next;
-          final nextLen = next.trim().length;
-          if (nextLen == 0) {
-            _lastSelectionHapticLen = 0;
-            if (_desktopReaderMenuCtrl.isShowing) {
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted && _desktopReaderMenuCtrl.isShowing) {
-                  _desktopReaderMenuCtrl.hide();
+    final Widget readerSurface = _isPickerMode
+        ? scrollView
+        : _wrapSelectionAreaWithMouseAutoToolbar(
+            selectionKey: _readerSelectionKey,
+            portalCtrl: _desktopReaderMenuCtrl,
+            doc: doc,
+            palette: palette,
+            isAiBlog: false,
+            selectionArea: SelectionArea(
+              key: _readerSelectionKey,
+              onSelectionChanged: (selectedContent) {
+                final next = selectedContent?.plainText ?? '';
+                _activeSelectionText = next;
+                final nextLen = next.trim().length;
+                if (nextLen == 0) {
+                  _lastSelectionHapticLen = 0;
+                  if (_desktopReaderMenuCtrl.isShowing) {
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (mounted && _desktopReaderMenuCtrl.isShowing) {
+                        _desktopReaderMenuCtrl.hide();
+                      }
+                    });
+                  }
+                } else if ((nextLen - _lastSelectionHapticLen).abs() >= 2) {
+                  _lastSelectionHapticLen = nextLen;
+                  ReaderHaptics.selectionTick();
                 }
-              });
-            }
-          } else if ((nextLen - _lastSelectionHapticLen).abs() >= 2) {
-            _lastSelectionHapticLen = nextLen;
-            ReaderHaptics.selectionTick();
-          }
-        },
-      contextMenuBuilder: (menuCtx, selectableRegionState) {
-        return _ReaderSelectionToolbar(
-          anchorAbove: selectableRegionState.contextMenuAnchors.primaryAnchor,
-          anchorBelow: selectableRegionState.contextMenuAnchors.secondaryAnchor ??
-              selectableRegionState.contextMenuAnchors.primaryAnchor,
-          palette: palette,
-          colorDots: _highlightColors,
-          onQuickColor: (colorId) {
-            final text = _activeSelectionText;
-            selectableRegionState.hideToolbar();
-            selectableRegionState.clearSelection();
-            _handleSelectionHighlight(
-              doc: doc,
-              rawSelectedText: text,
-              openAnnotationDialog: false,
-              color: colorId,
-            );
-          },
-          onAnnotateHighlight: () {
-            final text = _activeSelectionText;
-            selectableRegionState.hideToolbar();
-            selectableRegionState.clearSelection();
-            _handleSelectionHighlight(
-              doc: doc,
-              rawSelectedText: text,
-              openAnnotationDialog: true,
-            );
-          },
-          onAskAi: () {
-            final formatted = _formatSelectionForClipboardOrAi(
-              doc,
-              _activeSelectionText,
-            );
-            selectableRegionState.hideToolbar();
-            selectableRegionState.clearSelection();
-            _askGhostReaderAboutSelection(context, formatted);
-          },
-          onGenerateVisual: () {
-            final formatted = _formatSelectionForClipboardOrAi(
-              doc,
-              _activeSelectionText,
-            );
-            selectableRegionState.hideToolbar();
-            selectableRegionState.clearSelection();
-            showVisualStudioDialog(
-              context,
-              documentId: doc.meta.id,
-              documentTitle: doc.meta.title,
-              selectedQuote: formatted,
-            );
-          },
-          onCopy: () {
-            final formatted = _formatSelectionForClipboardOrAi(
-              doc,
-              _activeSelectionText,
-            );
-            Clipboard.setData(ClipboardData(text: formatted));
-            selectableRegionState.hideToolbar();
-            selectableRegionState.clearSelection();
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  formatted.contains('![')
-                      ? '已复制图文 Markdown 内容'
-                      : '已复制选中文本',
+              },
+              contextMenuBuilder: (menuCtx, selectableRegionState) {
+                final anchors = _resolveSafeContextMenuAnchors(
+                  menuCtx,
+                  selectableRegionState,
+                );
+                return _ReaderSelectionToolbar(
+                  anchorAbove: anchors.primaryAnchor,
+                  anchorBelow: anchors.secondaryAnchor ?? anchors.primaryAnchor,
+                  safeBounds: _resolveSelectionToolbarSafeBounds(menuCtx),
+                  palette: palette,
+                  colorDots: _highlightColors,
+                  onQuickColor: (colorId) {
+                    final text = _activeSelectionText;
+                    selectableRegionState.hideToolbar();
+                    selectableRegionState.clearSelection();
+                    _handleSelectionHighlight(
+                      doc: doc,
+                      rawSelectedText: text,
+                      openAnnotationDialog: false,
+                      color: colorId,
+                    );
+                  },
+                  onAnnotateHighlight: () {
+                    final text = _activeSelectionText;
+                    selectableRegionState.hideToolbar();
+                    selectableRegionState.clearSelection();
+                    _handleSelectionHighlight(
+                      doc: doc,
+                      rawSelectedText: text,
+                      openAnnotationDialog: true,
+                    );
+                  },
+                  onAskAi: () {
+                    final formatted = _formatSelectionForClipboardOrAi(
+                      doc,
+                      _activeSelectionText,
+                    );
+                    selectableRegionState.hideToolbar();
+                    selectableRegionState.clearSelection();
+                    _askGhostReaderAboutSelection(context, formatted);
+                  },
+                  onGenerateVisual: () {
+                    final formatted = _formatSelectionForClipboardOrAi(
+                      doc,
+                      _activeSelectionText,
+                    );
+                    selectableRegionState.hideToolbar();
+                    selectableRegionState.clearSelection();
+                    showVisualStudioDialog(
+                      context,
+                      documentId: doc.meta.id,
+                      documentTitle: doc.meta.title,
+                      selectedQuote: formatted,
+                    );
+                  },
+                  onCopy: () {
+                    final formatted = _formatSelectionForClipboardOrAi(
+                      doc,
+                      _activeSelectionText,
+                    );
+                    Clipboard.setData(ClipboardData(text: formatted));
+                    selectableRegionState.hideToolbar();
+                    selectableRegionState.clearSelection();
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          formatted.contains('![')
+                              ? '已复制图文 Markdown 内容'
+                              : '已复制选中文本',
+                        ),
+                        duration: const Duration(milliseconds: 1000),
+                        behavior: SnackBarBehavior.floating,
+                      ),
+                    );
+                  },
+                );
+              },
+              child: scrollView,
+            ),
+          );
+
+    final showFloatingResonanceNav = _showResonanceNav &&
+        _workInsight != null &&
+        _workInsight!.blockAnnotations.isNotEmpty;
+    final pendingReadyInsight = _pendingReadyWorkInsight;
+
+    return LayoutBuilder(
+      builder: (ctx, box) {
+        final isCompact = box.maxWidth < 480;
+        return Stack(
+          children: [
+            Positioned.fill(child: readerSurface),
+            if (pendingReadyInsight != null)
+              Positioned(
+                top: isCompact ? 10 : 14,
+                left: 12,
+                right: 12,
+                child: Align(
+                  alignment: Alignment.topCenter,
+                  child: FloatingResonanceReadyBanner(
+                    insight: pendingReadyInsight,
+                    palette: palette,
+                    onRefreshApply: _applyPendingReadyWorkInsight,
+                    onDismiss: () =>
+                        setState(() => _pendingReadyWorkInsight = null),
+                  ),
                 ),
-                duration: const Duration(milliseconds: 1000),
-                behavior: SnackBarBehavior.floating,
               ),
-            );
-          },
+            if (showFloatingResonanceNav)
+              Positioned(
+                top: isCompact ? 12 : 20,
+                right: isCompact ? 8 : 14,
+                child: FloatingResonanceVerticalNav(
+                  insight: _workInsight!,
+                  activeBlockIndex: _activeResonanceBlockIndex,
+                  palette: palette,
+                  compact: isCompact,
+                  onScrollToTop: _scrollReaderToTop,
+                  onJumpToBlock: (bi) => _jumpToReaderBlockIndex(
+                    doc,
+                    bi,
+                    openResonanceNav: true,
+                  ),
+                  onClose: () => setState(() => _showResonanceNav = false),
+                ),
+              ),
+          ],
         );
       },
-        child: scrollView,
-      ),
     );
   }
 
@@ -4185,12 +4746,13 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     final blogScrollView = NotificationListener<UserScrollNotification>(
       onNotification: (notif) {
         if (notif.direction != ScrollDirection.idle) {
-          _lastManualUserScrollMs = DateTime.now().millisecondsSinceEpoch;
+          _detachTtsAutoFollowOnManualScroll(doc, 'blog');
         }
         return false;
       },
       child: CustomScrollView(
         controller: _blogScrollController,
+        cacheExtent: 1600.0,
         slivers: [
         SuperSliverList.builder(
           listController: _blogListController,
@@ -4346,38 +4908,14 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                                   isAiBlog: true,
                                 )
                             : null,
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 220),
-                          margin: const EdgeInsets.only(bottom: 14),
-                          padding: (isPickerAnchor ||
-                                  isFlashing ||
-                                  isTtsSpeakingBlock)
-                              ? const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 6,
-                                )
-                              : EdgeInsets.zero,
-                          decoration: BoxDecoration(
-                            color: isPickerAnchor
-                                ? palette.accentSoft
-                                : (isFlashing
-                                    ? palette.highlightBg('yellow')
-                                    : (isTtsSpeakingBlock
-                                        ? palette.accentSoft
-                                            .withValues(alpha: 0.45)
-                                        : Colors.transparent)),
-                            borderRadius: BorderRadius.circular(8),
-                            border: isPickerAnchor
-                                ? Border.all(color: palette.accent, width: 1.5)
-                                : (isTtsSpeakingBlock
-                                    ? Border(
-                                        left: BorderSide(
-                                          color: palette.accent,
-                                          width: 3,
-                                        ),
-                                      )
-                                    : null),
-                          ),
+                        child: _wrapBlockWithStateDecoration(
+                          isPickerAnchor: isPickerAnchor,
+                          isFlashing: isFlashing,
+                          isTtsSpeakingBlock: isTtsSpeakingBlock,
+                          ttsIsPlaying: ttsState.isPlaying,
+                          ttsIsBuffering: ttsState.isBuffering,
+                          blockIndex: blockIdx,
+                          palette: palette,
                           child: IgnorePointer(
                             ignoring: _isPickerMode,
                             child: _AstBlockRenderer(
@@ -4462,10 +5000,12 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
           }
         },
       contextMenuBuilder: (menuCtx, selectableRegionState) {
+        final anchors =
+            _resolveSafeContextMenuAnchors(menuCtx, selectableRegionState);
         return _ReaderSelectionToolbar(
-          anchorAbove: selectableRegionState.contextMenuAnchors.primaryAnchor,
-          anchorBelow: selectableRegionState.contextMenuAnchors.secondaryAnchor ??
-              selectableRegionState.contextMenuAnchors.primaryAnchor,
+          anchorAbove: anchors.primaryAnchor,
+          anchorBelow: anchors.secondaryAnchor ?? anchors.primaryAnchor,
+          safeBounds: _resolveSelectionToolbarSafeBounds(menuCtx),
           palette: palette,
           colorDots: _highlightColors,
           onQuickColor: (colorId) {
@@ -6996,9 +7536,106 @@ class _IsolatedOriginalWebViewState extends State<_IsolatedOriginalWebView> {
 // =============================================================================
 // CUSTOM CONTEXT MENU, TYPOGRAPHY POPOVER & HELPER WIDGETS
 // =============================================================================
+/// Pure, testable geometry solver for `_ReaderSelectionToolbar`:
+/// 1. Prefers placing above `anchorAbove` for short/medium selections.
+/// 2. Falls back to placing below `anchorBelow` (near finger release point) when `anchorAbove` is off-screen.
+/// 3. When a 5+ paragraph selection fills or exceeds the viewport, docks cleanly at the bottom-safe
+///    thumb zone centered horizontally inside `safeBounds` (never overlapping the iPhone duo right bar!).
+@visibleForTesting
+Offset computeSafeSelectionToolbarPosition({
+  required Offset anchorAbove,
+  required Offset anchorBelow,
+  required Size overlaySize,
+  required Size childSize,
+  required Rect safeBounds,
+}) {
+  final minX = safeBounds.left.clamp(0.0, math.max(0.0, overlaySize.width - childSize.width));
+  final maxX = math.max(
+    minX,
+    math.min(safeBounds.right - childSize.width, overlaySize.width - childSize.width),
+  );
+  final minY = safeBounds.top.clamp(0.0, math.max(0.0, overlaySize.height - childSize.height));
+  final maxY = math.max(
+    minY,
+    math.min(safeBounds.bottom - childSize.height, overlaySize.height - childSize.height),
+  );
+
+  final safeAbove = (anchorAbove.dx.isFinite && anchorAbove.dy.isFinite)
+      ? anchorAbove
+      : Offset(safeBounds.center.dx, -9999.0);
+  final safeBelow = (anchorBelow.dx.isFinite && anchorBelow.dy.isFinite)
+      ? anchorBelow
+      : Offset(safeBounds.center.dx, overlaySize.height + 9999.0);
+
+  double clampXFor(double centerX) {
+    final target = centerX - childSize.width / 2.0;
+    return target.clamp(minX, maxX).toDouble();
+  }
+
+  final aboveY = safeAbove.dy - childSize.height - 8.0;
+  final belowY = safeBelow.dy + 10.0;
+
+  // 1. Short/medium selection that fits cleanly above the top anchor
+  if (aboveY >= minY && aboveY <= maxY) {
+    return Offset(clampXFor(safeAbove.dx), aboveY);
+  }
+  // 2. Multi-paragraph selection where top scrolled off-screen, but bottom anchor fits below
+  if (belowY >= minY && belowY <= maxY) {
+    return Offset(clampXFor(safeBelow.dx), belowY);
+  }
+  // 3. Long 5+ paragraph / full-screen selection: dock cleanly at bottom-safe thumb zone!
+  final bottomThumbY = (maxY - 6.0).clamp(minY, maxY).toDouble();
+  return Offset(clampXFor(safeBounds.center.dx), bottomThumbY);
+}
+
+class _SafeSelectionToolbarLayoutDelegate extends SingleChildLayoutDelegate {
+  final Offset anchorAbove;
+  final Offset anchorBelow;
+  final Rect safeBounds;
+
+  const _SafeSelectionToolbarLayoutDelegate({
+    required this.anchorAbove,
+    required this.anchorBelow,
+    required this.safeBounds,
+  });
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
+    final maxW = math.min(
+      360.0,
+      math.max(200.0, math.min(constraints.maxWidth, safeBounds.width)),
+    );
+    return BoxConstraints(
+      minWidth: 0,
+      maxWidth: maxW,
+      minHeight: 0,
+      maxHeight: math.max(60.0, constraints.maxHeight),
+    );
+  }
+
+  @override
+  Offset getPositionForChild(Size size, Size childSize) {
+    return computeSafeSelectionToolbarPosition(
+      anchorAbove: anchorAbove,
+      anchorBelow: anchorBelow,
+      overlaySize: size,
+      childSize: childSize,
+      safeBounds: safeBounds,
+    );
+  }
+
+  @override
+  bool shouldRelayout(_SafeSelectionToolbarLayoutDelegate oldDelegate) {
+    return anchorAbove != oldDelegate.anchorAbove ||
+        anchorBelow != oldDelegate.anchorBelow ||
+        safeBounds != oldDelegate.safeBounds;
+  }
+}
+
 class _ReaderSelectionToolbar extends StatelessWidget {
   final Offset anchorAbove;
   final Offset anchorBelow;
+  final Rect? safeBounds;
   final ReaderPalette palette;
   final List<({String id, Color dotColor, String label})> colorDots;
   final void Function(String colorId) onQuickColor;
@@ -7010,6 +7647,7 @@ class _ReaderSelectionToolbar extends StatelessWidget {
   const _ReaderSelectionToolbar({
     required this.anchorAbove,
     required this.anchorBelow,
+    this.safeBounds,
     required this.palette,
     required this.colorDots,
     required this.onQuickColor,
@@ -7021,12 +7659,22 @@ class _ReaderSelectionToolbar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final mq = MediaQuery.of(context);
+    final effectiveBounds = safeBounds ??
+        Rect.fromLTRB(
+          mq.padding.left + 10.0,
+          mq.padding.top + 56.0,
+          math.max(mq.padding.left + 230.0, mq.size.width - mq.padding.right - 10.0),
+          math.max(mq.padding.top + 136.0, mq.size.height - mq.padding.bottom - 16.0),
+        );
     return CustomSingleChildLayout(
-      delegate: TextSelectionToolbarLayoutDelegate(
+      delegate: _SafeSelectionToolbarLayoutDelegate(
         anchorAbove: anchorAbove,
         anchorBelow: anchorBelow,
+        safeBounds: effectiveBounds,
       ),
       child: Material(
+        key: const ValueKey('reader_selection_toolbar'),
         color: Colors.transparent,
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),

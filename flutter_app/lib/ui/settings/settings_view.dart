@@ -98,9 +98,15 @@ class SettingsView extends ConsumerStatefulWidget {
 class _SettingsViewState extends ConsumerState<SettingsView> {
   String _selectedTab = 'sync';
   final ScrollController _detailScrollCtrl = ScrollController();
+  final ScrollController _compactScrollCtrl = ScrollController();
+  final ScrollController _compactTabBarCtrl = ScrollController();
   final TextEditingController _navSearchCtrl = TextEditingController();
   String _navSearchQuery = '';
   final Map<String, GlobalKey> _sectionAnchorKeys = <String, GlobalKey>{};
+  final Map<String, GlobalKey> _compactCategoryKeys = <String, GlobalKey>{};
+  final Map<String, GlobalKey> _compactTabChipKeys = <String, GlobalKey>{};
+  final GlobalKey _compactViewportKey = GlobalKey();
+  DateTime? _compactProgrammaticScrollUntil;
   final Set<String> _expandedCategoryIds = <String>{'sync'};
   String? _activeSubSectionId = 'sync_diff';
   String? _highlightedSectionId;
@@ -206,16 +212,12 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       _controllersHydrated = true;
     }
     _detailScrollCtrl.addListener(_onDetailScrolled);
+    _compactScrollCtrl.addListener(_onCompactScrolled);
     _refreshIcloudStatus();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && ReaderQCoreBridge.instance.isInitialized) {
         unawaited(_probeCloudDiffNow());
         unawaited(_refreshTtsCacheStats());
-        unawaited(
-          ref
-              .read(syncControllerProvider.notifier)
-              .ensureEnabledOfflineBucketsIfNeeded(),
-        );
       }
     });
   }
@@ -400,6 +402,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     _highlightClearTimer?.cancel();
     _detailScrollCtrl.removeListener(_onDetailScrolled);
     _detailScrollCtrl.dispose();
+    _compactScrollCtrl.removeListener(_onCompactScrolled);
+    _compactScrollCtrl.dispose();
+    _compactTabBarCtrl.dispose();
     _navSearchCtrl.dispose();
     _readwiseTokenCtrl.dispose();
     _openaiKeyCtrl.dispose();
@@ -1130,6 +1135,460 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     }
   }
 
+  /// Scroll-Spy for Compact / Folded iPhone duo continuous-scroll settings:
+  /// Highlights whichever top-level category header has scrolled into focus
+  /// and keeps its pill centered in the horizontal top bar.
+  void _onCompactScrolled() {
+    if (!mounted || !_compactScrollCtrl.hasClients) return;
+    final guardUntil = _compactProgrammaticScrollUntil;
+    if (guardUntil != null && DateTime.now().isBefore(guardUntil)) {
+      return;
+    }
+
+    final cats = _buildCategoriesSpec(
+      isApple: IcloudConfigSyncService.instance.isApplePlatform,
+    );
+    if (cats.isEmpty) return;
+
+    double viewportTop = 160.0;
+    final vpBox = _compactViewportKey.currentContext?.findRenderObject();
+    if (vpBox is RenderBox && vpBox.hasSize) {
+      viewportTop = vpBox.localToGlobal(Offset.zero).dy;
+    }
+
+    // Threshold slightly below the top of the scrollable area so the section
+    // comfortably entering the upper viewport becomes active immediately.
+    final spyLine = viewportTop + 72.0;
+    String matchedCatId = cats.first.id;
+    for (final cat in cats) {
+      final ctx = _compactCategoryKeys[cat.id]?.currentContext;
+      if (ctx == null) continue;
+      final box = ctx.findRenderObject();
+      if (box is RenderBox && box.hasSize) {
+        final dy = box.localToGlobal(Offset.zero).dy;
+        if (dy <= spyLine) {
+          matchedCatId = cat.id;
+        }
+      }
+    }
+
+    // Near the bottom of the scroll view, highlight the final visible category.
+    final pos = _compactScrollCtrl.position;
+    if (pos.maxScrollExtent > 0 && pos.pixels >= pos.maxScrollExtent - 24) {
+      for (var i = cats.length - 1; i >= 0; i--) {
+        if (_compactCategoryKeys[cats[i].id]?.currentContext != null) {
+          matchedCatId = cats[i].id;
+          break;
+        }
+      }
+    }
+
+    if (matchedCatId != _selectedTab) {
+      setState(() => _selectedTab = matchedCatId);
+      _revealCompactTabPill(matchedCatId);
+    }
+  }
+
+  void _revealCompactTabPill(String categoryId) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final chipCtx = _compactTabChipKeys[categoryId]?.currentContext;
+      if (chipCtx != null) {
+        Scrollable.ensureVisible(
+          chipCtx,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          alignment: 0.35,
+        );
+      }
+    });
+  }
+
+  void _jumpToCompactCategory(String categoryId) {
+    ReaderHaptics.selectionTick(bypassThrottle: true);
+    _compactProgrammaticScrollUntil =
+        DateTime.now().add(const Duration(milliseconds: 520));
+    setState(() => _selectedTab = categoryId);
+    _revealCompactTabPill(categoryId);
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final sectionCtx = _compactCategoryKeys[categoryId]?.currentContext;
+      if (sectionCtx != null) {
+        Scrollable.ensureVisible(
+          sectionCtx,
+          duration: const Duration(milliseconds: 300),
+          curve: Curves.easeOutCubic,
+          alignment: 0.01,
+        );
+      }
+    });
+  }
+
+  Widget _buildCategoryPanel(
+    String categoryId,
+    ReaderPalette palette,
+    AppSettings settings,
+    AsyncValue<LibraryStats> statsAsync,
+  ) {
+    return switch (categoryId) {
+      'accounts' => _buildAccountsAndSourcesTab(palette, settings),
+      'ai_engine' => _buildAiEngineTab(palette, settings),
+      'agent' => AgentSettingsTab(
+          key: const ValueKey('settings_panel_agent_work'),
+          mode: AgentSettingsPanelMode.agentMcpAndWork,
+          wrapSection: _wrapSectionAnchor,
+        ),
+      'gateway' => AgentSettingsTab(
+          key: const ValueKey('settings_panel_remote_gateway'),
+          mode: AgentSettingsPanelMode.remoteTailscaleGateway,
+          wrapSection: _wrapSectionAnchor,
+        ),
+      'vault' => _buildOssAndVaultTab(palette),
+      'storage' =>
+        _buildStorageAndMigrationTab(palette, settings, statsAsync),
+      'appearance' => _buildAppearanceAndTtsTab(palette, settings),
+      _ => _buildSyncAndOfflineTab(palette, settings),
+    };
+  }
+
+  Widget _buildCompactContinuousSettings({
+    required ReaderPalette palette,
+    required AppSettings settings,
+    required AsyncValue<LibraryStats> statsAsync,
+    required List<_SettingsCategorySpec> categories,
+  }) {
+    final q = _navSearchQuery.trim().toLowerCase();
+    final isSearching = q.isNotEmpty;
+    final visibleCategories = isSearching
+        ? categories.where((cat) {
+            if (cat.label.toLowerCase().contains(q) ||
+                cat.subtitle.toLowerCase().contains(q)) {
+              return true;
+            }
+            return cat.subSections.any(
+              (s) => '${s.label} ${s.keywords}'.toLowerCase().contains(q),
+            );
+          }).toList()
+        : categories;
+
+    final activeCatId = visibleCategories.any((c) => c.id == _selectedTab)
+        ? _selectedTab
+        : (visibleCategories.isNotEmpty ? visibleCategories.first.id : 'sync');
+
+    final mq = MediaQuery.of(context);
+    final boostedScaler = TextScaler.linear(
+      math.max(mq.textScaler.scale(1.0), 1.05),
+    );
+
+    return Column(
+      key: const ValueKey('compact_continuous_settings'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Sticky Header: Large Title + Search + Horizontal Scrollable Category Bar
+        FrostedGlassSurface(
+          palette: palette,
+          borderRadius: BorderRadius.zero,
+          blurSigma: 24,
+          opacityBoost: 0.04,
+          customBorderColor: Colors.transparent,
+          borderWidth: 0,
+          showShadow: false,
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '系统设置',
+                      style: TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.3,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 9,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: palette.accentSoft,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: palette.accent.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: Text(
+                      'v2.0.5',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        color: palette.accent,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              SizedBox(
+                height: 38,
+                child: ShadInput(
+                  controller: _navSearchCtrl,
+                  onChanged: (v) => setState(() => _navSearchQuery = v),
+                  placeholder: Text(
+                    '搜索设置项（如 Tailscale / 生图 / 朗读）…',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      color: palette.textMuted,
+                    ),
+                  ),
+                  style: TextStyle(
+                    fontSize: 14,
+                    color: palette.textPrimary,
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  prefix: Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: Icon(
+                      LucideIcons.search,
+                      size: 15,
+                      color: palette.textMuted,
+                    ),
+                  ),
+                  suffix: isSearching
+                      ? GestureDetector(
+                          onTap: () {
+                            _navSearchCtrl.clear();
+                            setState(() => _navSearchQuery = '');
+                          },
+                          child: Icon(
+                            LucideIcons.x,
+                            size: 15,
+                            color: palette.textMuted,
+                          ),
+                        )
+                      : null,
+                ),
+              ),
+              if (visibleCategories.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                SingleChildScrollView(
+                  key: const ValueKey('compact_settings_horizontal_tabs'),
+                  controller: _compactTabBarCtrl,
+                  scrollDirection: Axis.horizontal,
+                  physics: const BouncingScrollPhysics(),
+                  child: Row(
+                    children: [
+                      for (var i = 0; i < visibleCategories.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 8),
+                        Builder(
+                          builder: (context) {
+                            final cat = visibleCategories[i];
+                            final selected = activeCatId == cat.id;
+                            final chipKey = _compactTabChipKeys.putIfAbsent(
+                              cat.id,
+                              () => GlobalKey(),
+                            );
+                            return GestureDetector(
+                              key: chipKey,
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () => _jumpToCompactCategory(cat.id),
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 160),
+                                height: 38,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 13,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: selected
+                                      ? palette.accent
+                                      : palette.surfaceElevated
+                                          .withValues(alpha: 0.85),
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(
+                                    color: selected
+                                        ? palette.accent
+                                        : palette.border,
+                                    width: selected ? 1.2 : 1.0,
+                                  ),
+                                  boxShadow: selected
+                                      ? [
+                                          BoxShadow(
+                                            color: palette.accent
+                                                .withValues(alpha: 0.24),
+                                            blurRadius: 8,
+                                            offset: const Offset(0, 2),
+                                          ),
+                                        ]
+                                      : const [],
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      cat.icon,
+                                      size: 15,
+                                      color: selected
+                                          ? Colors.white
+                                          : palette.textSecondary,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      cat.label,
+                                      style: TextStyle(
+                                        fontSize: 13.8,
+                                        fontWeight: selected
+                                            ? FontWeight.w800
+                                            : FontWeight.w600,
+                                        color: selected
+                                            ? Colors.white
+                                            : palette.textPrimary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        Divider(height: 1, thickness: 1, color: palette.border),
+
+        // Continuous Unified Vertical Settings Stream (All sections rendered sequentially)
+        Expanded(
+          key: _compactViewportKey,
+          child: MediaQuery(
+            data: mq.copyWith(textScaler: boostedScaler),
+            child: visibleCategories.isEmpty
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Text(
+                        '未找到匹配「$_navSearchQuery」的设置项',
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          color: palette.textMuted,
+                        ),
+                      ),
+                    ),
+                  )
+                : SingleChildScrollView(
+                    key: const ValueKey('compact_settings_main_scroll'),
+                    controller: _compactScrollCtrl,
+                    padding: EdgeInsets.fromLTRB(
+                      14,
+                      16,
+                      14,
+                      88 + mq.padding.bottom,
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (var i = 0; i < visibleCategories.length; i++) ...[
+                          if (i > 0) ...[
+                            const SizedBox(height: 24),
+                            Divider(
+                              height: 1,
+                              color: palette.border.withValues(alpha: 0.7),
+                            ),
+                            const SizedBox(height: 22),
+                          ],
+                          Builder(
+                            builder: (context) {
+                              final cat = visibleCategories[i];
+                              final sectionKey =
+                                  _compactCategoryKeys.putIfAbsent(
+                                cat.id,
+                                () => GlobalKey(),
+                              );
+                              return Column(
+                                key: sectionKey,
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 12),
+                                    child: Row(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.center,
+                                      children: [
+                                        Container(
+                                          width: 34,
+                                          height: 34,
+                                          decoration: BoxDecoration(
+                                            color: palette.accentSoft,
+                                            borderRadius:
+                                                BorderRadius.circular(10),
+                                          ),
+                                          child: Icon(
+                                            cat.icon,
+                                            size: 17,
+                                            color: palette.accent,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                cat.label,
+                                                style: TextStyle(
+                                                  fontSize: 17.5,
+                                                  fontWeight: FontWeight.w800,
+                                                  color: palette.textPrimary,
+                                                ),
+                                              ),
+                                              const SizedBox(height: 2),
+                                              Text(
+                                                cat.subtitle,
+                                                style: TextStyle(
+                                                  fontSize: 12.8,
+                                                  height: 1.35,
+                                                  color: palette.textSecondary,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  _buildCategoryPanel(
+                                    cat.id,
+                                    palette,
+                                    settings,
+                                    statsAsync,
+                                  ),
+                                ],
+                              );
+                            },
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+          ),
+        ),
+      ],
+    );
+  }
+
   void _jumpToSection(
     String categoryId,
     String? subSectionId, {
@@ -1600,7 +2059,6 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     final palette = ref.watch(paletteProvider);
     final settings = ref.watch(settingsProvider);
     final statsAsync = ref.watch(libraryStatsProvider);
-    final compactMode = ref.watch(settingsCompactPaneModeProvider);
     final glassScope = MasterpieceGlassScope.of(context);
     final isApple = IcloudConfigSyncService.instance.isApplePlatform;
     final categories = _buildCategoriesSpec(isApple: isApple);
@@ -1609,40 +2067,29 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             .firstOrNull ??
         categories.first;
 
-    final Widget activeTabContent = switch (_selectedTab) {
-      'accounts' => _buildAccountsAndSourcesTab(palette, settings),
-      'ai_engine' => _buildAiEngineTab(palette, settings),
-      'agent' => AgentSettingsTab(
-          key: const ValueKey('settings_panel_agent_work'),
-          mode: AgentSettingsPanelMode.agentMcpAndWork,
-          wrapSection: _wrapSectionAnchor,
-        ),
-      'gateway' => AgentSettingsTab(
-          key: const ValueKey('settings_panel_remote_gateway'),
-          mode: AgentSettingsPanelMode.remoteTailscaleGateway,
-          wrapSection: _wrapSectionAnchor,
-        ),
-      'vault' => _buildOssAndVaultTab(palette),
-      'storage' =>
-        _buildStorageAndMigrationTab(palette, settings, statsAsync),
-      'appearance' => _buildAppearanceAndTtsTab(palette, settings),
-      _ => _buildSyncAndOfflineTab(palette, settings),
-    };
-
     return ColoredBox(
       color: glassScope.enabled ? Colors.transparent : palette.background,
       child: LayoutBuilder(
         builder: (context, constraints) {
           final isMailSplitLayout = constraints.maxWidth >= 640.0;
 
-          // Compact outer/phone screen: Mail Folder Tree <-> Detail Page
-          if (!isMailSplitLayout && compactMode == 'tree') {
-            return _buildMailStyleSettingsSidebar(
+          // Compact / Folded iPhone duo & Portrait Phone:
+          // Sticky top horizontal category bar + unified continuous vertical scroll + live Scroll-Spy!
+          if (!isMailSplitLayout) {
+            return _buildCompactContinuousSettings(
               palette: palette,
+              settings: settings,
+              statsAsync: statsAsync,
               categories: categories,
-              isCompactFullScreen: true,
             );
           }
+
+          final activeTabContent = _buildCategoryPanel(
+            _selectedTab,
+            palette,
+            settings,
+            statsAsync,
+          );
 
           final detailStream = Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1656,8 +2103,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                 customBorderColor: Colors.transparent,
       borderWidth: 0,
       showShadow: false,
-                padding: EdgeInsets.symmetric(
-                  horizontal: isMailSplitLayout ? 24 : 14,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 24,
                   vertical: 13,
                 ),
                 child: Container(
@@ -1672,43 +2119,6 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                   padding: const EdgeInsets.only(bottom: 2),
                   child: Row(
                     children: [
-                      if (!isMailSplitLayout) ...[
-                        InkWell(
-                          borderRadius: BorderRadius.circular(8),
-                          onTap: () {
-                            ReaderHaptics.lightTap();
-                            ref
-                                .read(settingsCompactPaneModeProvider.notifier)
-                                .state = 'tree';
-                          },
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 4,
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  LucideIcons.chevronLeft,
-                                  size: 16,
-                                  color: palette.accent,
-                                ),
-                                const SizedBox(width: 2),
-                                Text(
-                                  '设置目录',
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w700,
-                                    color: palette.accent,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                      ],
                       Container(
                         width: 30,
                         height: 30,
@@ -1757,9 +2167,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                 child: SingleChildScrollView(
                   controller: _detailScrollCtrl,
                   padding: EdgeInsets.fromLTRB(
-                    isMailSplitLayout ? 24 : 16,
+                    24,
                     18,
-                    isMailSplitLayout ? 24 : 16,
+                    24,
                     64 + MediaQuery.paddingOf(context).bottom,
                   ),
                   child: Align(
@@ -1773,10 +2183,6 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
               ),
             ],
           );
-
-          if (!isMailSplitLayout) {
-            return detailStream;
-          }
 
           return Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3565,14 +3971,17 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(
-                      '移动端 Zstd 冷缓存 LRU 配额上限',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                        color: palette.textPrimary,
+                    Expanded(
+                      child: Text(
+                        '移动端 Zstd 冷缓存 LRU 配额上限',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: palette.textPrimary,
+                        ),
                       ),
                     ),
+                    const SizedBox(width: 8),
                     Text(
                       '${settings.coldCacheQuotaMb} MB',
                       style: TextStyle(
@@ -3696,8 +4105,13 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                             )
                           : const Icon(LucideIcons.folderOpen, size: 15),
                       onPressed: _pickAndMigrateLegacyDb,
-                      child: Text(
-                          _isMigrating ? '正在高速无损迁移...' : '选择旧版数据库文件导入'),
+                      child: Flexible(
+                        child: Text(
+                          _isMigrating ? '正在高速无损迁移...' : '选择旧版数据库文件导入',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
                     ),
                     if (hasWorkspaceLegacyDb)
                       ShadButton.outline(
@@ -3705,7 +4119,13 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                         icon: const Icon(LucideIcons.zap, size: 15),
                         onPressed: () =>
                             _runLegacyMigration(_workspaceLegacyDbPath),
-                        child: const Text('快捷导入工作区 data/readerq.db'),
+                        child: const Flexible(
+                          child: Text(
+                            '快捷导入工作区 data/readerq.db',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
                       ),
                   ],
                 ),
@@ -4080,8 +4500,11 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                 const SizedBox(height: 18),
 
                 // Serif vs Sans toggle
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     Text(
                       '正文字体风格',
@@ -4093,6 +4516,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                     ),
                     Wrap(
                       spacing: 8,
+                      runSpacing: 6,
                       children: [
                         _buildPresetPill(
                           palette: palette,
@@ -4738,14 +5162,17 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w600,
-                  color: palette.textPrimary,
+              Expanded(
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: palette.textPrimary,
+                  ),
                 ),
               ),
+              const SizedBox(width: 8),
               Text(
                 valueText,
                 style: TextStyle(

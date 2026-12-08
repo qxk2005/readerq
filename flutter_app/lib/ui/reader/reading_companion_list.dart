@@ -1677,18 +1677,22 @@ class _HoverMicroAction extends StatelessWidget {
 
 /// Reading-mode companion pane for the `探索` (`home`) tab whenever an article is open:
 /// - Hides the date, weekday (`星期X`), and world masterpiece exhibition placard completely.
-/// - Renders a clean, cardless single-column `图片 + 标题` list inside the unified reading sheet,
-///   merging `课题严选` recommendations + library items, with auto-scroll to active item.
+/// - Strictly respects the entry context (`homeCompanionSourceModeProvider`):
+///   * `'work_radar'`: Shows ONLY curated `课题严选` articles with an editorial "已经到底了 · 返回探索页面查看更多" footer (NEVER concatenates full library!).
+///   * `'explore'`: Shows regular Explore gallery articles without mixing unrelated lists.
 class HomeReadingCompanionPane extends ConsumerStatefulWidget {
   final void Function(DocumentMeta doc) onOpenDocument;
   final VoidCallback? onCollapsePane;
   final bool isDockedToReader;
+  @visibleForTesting
+  final List<WorkRecommendationModel>? initialWorkRecs;
 
   const HomeReadingCompanionPane({
     super.key,
     required this.onOpenDocument,
     this.onCollapsePane,
     this.isDockedToReader = true,
+    this.initialWorkRecs,
   });
 
   @override
@@ -1710,6 +1714,9 @@ class _HomeReadingCompanionPaneState
   @override
   void initState() {
     super.initState();
+    if (widget.initialWorkRecs != null) {
+      _workRecs = widget.initialWorkRecs!;
+    }
     _loadWorkRecommendations();
     _scrollController.addListener(_onScrollPagination);
   }
@@ -1724,6 +1731,8 @@ class _HomeReadingCompanionPaneState
 
   void _onScrollPagination() {
     if (!_scrollController.hasClients) return;
+    // Never paginate full library while viewing strictly curated `课题严选` list!
+    if (ref.read(homeCompanionSourceModeProvider) == 'work_radar') return;
     final pos = _scrollController.position;
     if (pos.pixels >= pos.maxScrollExtent - 260) {
       ref.read(documentListProvider.notifier).loadMore();
@@ -1731,11 +1740,12 @@ class _HomeReadingCompanionPaneState
   }
 
   Future<void> _loadWorkRecommendations() async {
+    if (widget.initialWorkRecs != null) return;
     if (!ReaderQCoreBridge.instance.isInitialized) return;
     try {
       final raw = await ReaderQCoreBridge.instance.call(
         'recommend_work_articles',
-        {'limit': 12},
+        {'limit': 24},
       ) as List<dynamic>?;
       if (!mounted || raw == null) return;
       setState(() {
@@ -1747,12 +1757,21 @@ class _HomeReadingCompanionPaneState
     } catch (_) {}
   }
 
-  List<({DocumentMeta doc, String? badge})> _buildMergedItems(
+  void _returnToExploreGallery() {
+    ReaderHaptics.lightTap();
+    ref.read(rightInspectorTabProvider.notifier).state = null;
+    ref.read(homeCompanionRetainedAfterTriageProvider.notifier).state = false;
+    ref.read(activeDocumentProvider.notifier).selectDocument(null);
+  }
+
+  List<({DocumentMeta doc, String? badge})> _buildCompanionItems(
     ActiveDocumentState activeDoc,
-    List<DocumentMeta> libraryItems,
-  ) {
+    List<DocumentMeta> libraryItems, {
+    required bool isWorkRadarMode,
+    String? justArchivedId,
+  }) {
     final seen = <String>{};
-    final merged = <({DocumentMeta doc, String? badge})>[];
+    final items = <({DocumentMeta doc, String? badge})>[];
     final workBadgeById = <String, String>{};
 
     for (final rec in _workRecs) {
@@ -1760,31 +1779,57 @@ class _HomeReadingCompanionPaneState
       workBadgeById[rec.document.id] = '严选 ${rec.score}%';
     }
 
-    for (final rec in _workRecs) {
-      if (rec.document.location == 'trash') continue;
-      if (seen.add(rec.document.id)) {
-        merged.add((doc: rec.document, badge: workBadgeById[rec.document.id]));
+    if (isWorkRadarMode) {
+      // STRICT `课题严选` mode: ONLY curated topic articles, NEVER append full library!
+      for (final rec in _workRecs) {
+        if (rec.document.location == 'trash' ||
+            rec.document.location == 'archive' ||
+            rec.document.id == justArchivedId) {
+          continue;
+        }
+        if (seen.add(rec.document.id)) {
+          items.add((doc: rec.document, badge: workBadgeById[rec.document.id]));
+        }
       }
-    }
-
-    for (final item in libraryItems) {
-      if (item.location == 'trash') continue;
-      if (seen.add(item.id)) {
-        merged.add((doc: item, badge: workBadgeById[item.id]));
+      final openMeta = activeDoc.doc?.meta;
+      if (openMeta != null &&
+          openMeta.location != 'trash' &&
+          openMeta.location != 'archive' &&
+          openMeta.id != justArchivedId &&
+          seen.add(openMeta.id)) {
+        items.insert(
+          0,
+          (doc: openMeta, badge: workBadgeById[openMeta.id]),
+        );
       }
-    }
-
-    final openMeta = activeDoc.doc?.meta;
-    if (openMeta != null && seen.add(openMeta.id)) {
-      merged.insert(
-        0,
-        (doc: openMeta, badge: workBadgeById[openMeta.id]),
-      );
+    } else {
+      // Regular Explore gallery mode: ONLY regular explore items (never mix work recs)
+      for (final item in libraryItems) {
+        if (item.location == 'trash' ||
+            item.location == 'archive' ||
+            item.id == justArchivedId) {
+          continue;
+        }
+        if (seen.add(item.id)) {
+          items.add((doc: item, badge: workBadgeById[item.id]));
+        }
+      }
+      final openMeta = activeDoc.doc?.meta;
+      if (openMeta != null &&
+          openMeta.location != 'trash' &&
+          openMeta.location != 'archive' &&
+          openMeta.id != justArchivedId &&
+          seen.add(openMeta.id)) {
+        items.insert(
+          0,
+          (doc: openMeta, badge: workBadgeById[openMeta.id]),
+        );
+      }
     }
 
     final q = _localQuery.trim().toLowerCase();
-    if (q.isEmpty) return merged;
-    return merged.where((entry) {
+    if (q.isEmpty) return items;
+    return items.where((entry) {
       final d = entry.doc;
       return d.title.toLowerCase().contains(q) ||
           (d.author?.toLowerCase().contains(q) ?? false) ||
@@ -1832,6 +1877,9 @@ class _HomeReadingCompanionPaneState
     final palette = ref.watch(paletteProvider);
     final activeDoc = ref.watch(activeDocumentProvider);
     final listState = ref.watch(documentListProvider);
+    final justArchivedId = ref.watch(lastArchivedDocProvider)?.id;
+    final sourceMode = ref.watch(homeCompanionSourceModeProvider);
+    final isWorkRadarMode = sourceMode == 'work_radar';
     final duoState = ref.watch(duoShellStateProvider);
     final glassActive = MasterpieceGlassScope.isActive(context);
     final mq = MediaQuery.of(context);
@@ -1839,7 +1887,12 @@ class _HomeReadingCompanionPaneState
     final headerMetrics = DockedReadingPaperScope.maybeOf(context)?.metrics ??
         DockedReadingHeaderMetrics.compute(mq: mq, duoState: duoState);
 
-    final items = _buildMergedItems(activeDoc, listState.items);
+    final items = _buildCompanionItems(
+      activeDoc,
+      listState.items,
+      isWorkRadarMode: isWorkRadarMode,
+      justArchivedId: justArchivedId,
+    );
     _ensureSelectedVisible(activeDoc.selectedId, items);
 
     final headerRow = Row(
@@ -1877,11 +1930,15 @@ class _HomeReadingCompanionPaneState
             ),
           ),
         ] else ...[
-          Icon(LucideIcons.compass, size: 15, color: palette.accent),
+          Icon(
+            isWorkRadarMode ? LucideIcons.target : LucideIcons.compass,
+            size: 15,
+            color: palette.accent,
+          ),
           const SizedBox(width: 6),
           Expanded(
             child: Text(
-              '探索待读',
+              isWorkRadarMode ? '课题严选' : '探索待读',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
@@ -1917,11 +1974,7 @@ class _HomeReadingCompanionPaneState
             child: GestureDetector(
               key: const ValueKey('home_companion_back_to_gallery_btn'),
               behavior: HitTestBehavior.opaque,
-              onTap: () {
-                ReaderHaptics.lightTap();
-                ref.read(rightInspectorTabProvider.notifier).state = null;
-                ref.read(activeDocumentProvider.notifier).selectDocument(null);
-              },
+              onTap: _returnToExploreGallery,
               child: Container(
                 height: 27,
                 padding: const EdgeInsets.symmetric(horizontal: 8.5),
@@ -1976,79 +2029,193 @@ class _HomeReadingCompanionPaneState
       ],
     );
 
+    final contentColumn = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (widget.isDockedToReader)
+          DockedReadingCompanionHeaderShell(
+            barKey: const ValueKey('home_companion_header_bar'),
+            palette: palette,
+            metrics: headerMetrics,
+            child: headerRow,
+          )
+        else
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 10, 8),
+            child: headerRow,
+          ),
+        Expanded(
+          child: CustomScrollView(
+            controller: _scrollController,
+            slivers: [
+              SliverPadding(
+                padding: EdgeInsets.only(
+                  top: 6.0,
+                  bottom: 18 + mq.padding.bottom,
+                ),
+                sliver: SuperSliverList.builder(
+                  listController: _listController,
+                  extentEstimation: (_, __) => 114.0,
+                  itemCount: items.length,
+                  itemBuilder: (context, index) {
+                    final entry = items[index];
+                    final doc = entry.doc;
+                    final isSelected = doc.id == activeDoc.selectedId;
+                    final nextSelected = index + 1 < items.length &&
+                        items[index + 1].doc.id == activeDoc.selectedId;
+                    final isLast = index == items.length - 1;
+                    return ReadingCompanionArticleTile(
+                      key: ValueKey('home_companion_${doc.id}'),
+                      doc: doc,
+                      isSelected: isSelected,
+                      isDockedToReader: widget.isDockedToReader,
+                      showBottomDivider: !nextSelected && !isLast,
+                      palette: palette,
+                      badgeLabel: entry.badge,
+                      onTap: () => widget.onOpenDocument(doc),
+                      onMove: (loc) {
+                        if (isSelected &&
+                            (loc == 'archive' || loc == 'trash')) {
+                          triageOpenDocument(
+                            ref,
+                            doc: doc,
+                            targetLocation: loc,
+                            isSplitTwoPaneStage: true,
+                          );
+                        } else {
+                          ref
+                              .read(documentListProvider.notifier)
+                              .moveDocumentsOptimistic([doc.id], loc);
+                        }
+                      },
+                    );
+                  },
+                ),
+              ),
+              if (isWorkRadarMode || !listState.hasMore)
+                SliverToBoxAdapter(
+                  child: Padding(
+                    key: const ValueKey('home_companion_end_of_list_footer'),
+                    padding: EdgeInsets.fromLTRB(
+                      16,
+                      items.isEmpty ? 36 : 16,
+                      16,
+                      26 + mq.padding.bottom,
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Divider(
+                                height: 1,
+                                color: palette.border.withValues(alpha: 0.7),
+                              ),
+                            ),
+                            Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 10),
+                              child: Text(
+                                isWorkRadarMode
+                                    ? (items.isEmpty
+                                        ? '本批课题严选已全部读完'
+                                        : '已经到底了 · 共 ${items.length} 篇课题严选')
+                                    : '已经到底了',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: palette.textMuted,
+                                ),
+                              ),
+                            ),
+                            Expanded(
+                              child: Divider(
+                                height: 1,
+                                color: palette.border.withValues(alpha: 0.7),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        GestureDetector(
+                          key: const ValueKey(
+                            'home_companion_return_to_explore_btn',
+                          ),
+                          behavior: HitTestBehavior.opaque,
+                          onTap: _returnToExploreGallery,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: palette.accentSoft,
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                color: palette.accent.withValues(alpha: 0.38),
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  LucideIcons.compass,
+                                  size: 13.5,
+                                  color: palette.accent,
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  '返回探索页面查看更多',
+                                  style: TextStyle(
+                                    fontSize: 12.2,
+                                    fontWeight: FontWeight.w700,
+                                    color: palette.accent,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+
+    if (widget.isDockedToReader && !inUnifiedSheet && glassActive) {
+      return FrostedGlassSurface(
+        key: const ValueKey('home_reading_companion_pane'),
+        palette: palette,
+        blurSigma: 26,
+        opacityBoost: 0.04,
+        borderRadius: BorderRadius.zero,
+        showShadow: false,
+        customBorderColor: Colors.transparent,
+        child: Container(
+          decoration: BoxDecoration(
+            border: Border(
+              right: BorderSide(
+                color: palette.border.withValues(alpha: 0.55),
+                width: 1,
+              ),
+            ),
+          ),
+          child: contentColumn,
+        ),
+      );
+    }
+
     return ColoredBox(
       key: const ValueKey('home_reading_companion_pane'),
       color: inUnifiedSheet
           ? DockedReadingPaperScope.leftListSecondaryTint(palette)
           : (glassActive ? Colors.transparent : palette.sidebarBg),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (widget.isDockedToReader)
-            DockedReadingCompanionHeaderShell(
-              barKey: const ValueKey('home_companion_header_bar'),
-              palette: palette,
-              metrics: headerMetrics,
-              child: headerRow,
-            )
-          else
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 10, 8),
-              child: headerRow,
-            ),
-          Expanded(
-            child: CustomScrollView(
-              controller: _scrollController,
-              slivers: [
-                SliverPadding(
-                  padding: EdgeInsets.only(
-                    top: 6.0,
-                    bottom: 18 + mq.padding.bottom,
-                  ),
-                  sliver: SuperSliverList.builder(
-                    listController: _listController,
-                    extentEstimation: (_, __) => 114.0,
-                    itemCount: items.length,
-                    itemBuilder: (context, index) {
-                      final entry = items[index];
-                      final doc = entry.doc;
-                      final isSelected = doc.id == activeDoc.selectedId;
-                      final nextSelected = index + 1 < items.length &&
-                          items[index + 1].doc.id == activeDoc.selectedId;
-                      final isLast = index == items.length - 1;
-                      return ReadingCompanionArticleTile(
-                        key: ValueKey('home_companion_${doc.id}'),
-                        doc: doc,
-                        isSelected: isSelected,
-                        isDockedToReader: widget.isDockedToReader,
-                        showBottomDivider: !nextSelected && !isLast,
-                        palette: palette,
-                        badgeLabel: entry.badge,
-                        onTap: () => widget.onOpenDocument(doc),
-                        onMove: (loc) {
-                          if (isSelected &&
-                              (loc == 'archive' || loc == 'trash')) {
-                            triageOpenDocument(
-                              ref,
-                              doc: doc,
-                              targetLocation: loc,
-                              isSplitTwoPaneStage: true,
-                            );
-                          } else {
-                            ref
-                                .read(documentListProvider.notifier)
-                                .moveDocumentsOptimistic([doc.id], loc);
-                          }
-                        },
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
+      child: contentColumn,
     );
   }
 }

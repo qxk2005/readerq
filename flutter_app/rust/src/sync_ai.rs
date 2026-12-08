@@ -1896,7 +1896,7 @@ where
             .ok()
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
-        !ver_ok || (Utc::now().timestamp() - last_epoch) > 900
+        !ver_ok || (Utc::now().timestamp() - last_epoch) > 86400
     };
     if need_reconcile && !cancel.load(Ordering::Relaxed) {
         let _ = reconcile_curated_buckets_with_cloud(
@@ -2191,14 +2191,40 @@ where
     }
 
     if !cancel.load(Ordering::Relaxed) {
-        let _ = reconcile_curated_buckets_with_cloud(
-            db_path,
-            &client,
-            token,
-            &cancel,
-            &mut on_progress,
-        )
-        .await;
+        let should_reconcile = if full_sync {
+            true
+        } else {
+            let conn = open_db(db_path)?;
+            let ver_ok = conn
+                .query_row(
+                    "SELECT value FROM sync_state WHERE key = 'curated_reconcile_ver'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .as_deref()
+                == Some("2");
+            let last_epoch: i64 = conn
+                .query_row(
+                    "SELECT value FROM sync_state WHERE key = 'last_curated_reconcile_epoch'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            !ver_ok || (Utc::now().timestamp() - last_epoch) > 86400
+        };
+        if should_reconcile {
+            let _ = reconcile_curated_buckets_with_cloud(
+                db_path,
+                &client,
+                token,
+                &cancel,
+                &mut on_progress,
+            )
+            .await;
+        }
     }
 
     {
