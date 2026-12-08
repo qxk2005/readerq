@@ -54,6 +54,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios
+      - name: Expose Rust toolchain to Xcode script phases
+        run: |
+          # Xcode `Run Script` phases (CocoaPods readerq_ffi) run with a sanitized PATH;
+          # make `cargo`/`rustc`/`rustup` always resolvable from /usr/local/bin.
+          echo "HOME=$HOME"
+          echo "cargo at: $(command -v cargo || echo MISSING)"
+          sudo mkdir -p /usr/local/bin
+          for bin in cargo rustc rustup; do
+            src="$(command -v $bin || true)"
+            if [ -n "$src" ]; then sudo ln -sf "$src" "/usr/local/bin/$bin"; fi
+          done
+          ls -la /usr/local/bin/cargo
+          /usr/local/bin/cargo --version
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.27.4'
