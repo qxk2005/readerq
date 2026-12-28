@@ -93,7 +93,7 @@ This version has breaking changes — APIs, conventions, and file structure may 
    - **禁止未经用户确认擅自上传 Google Play**；仅在用户明确回复同意后执行发布命令。
 
 2. **标准发布命令与参数**：
-   - 常规同步更新（自动递增 `flutter_app/pubspec.yaml` Build 号 → 16 KB 对齐编译 `prod` Release AAB → 6 项本地合规巡检 → Google Play Android Publisher API v3 直传内部测试）：
+   - 常规同步更新（自动递增 `flutter_app/pubspec.yaml` Build 号 → 16 KB 对齐编译 `prod` Release AAB → 7 项本地合规巡检 → Google Play Android Publisher API v3 直传内部测试）：
      ```bash
      ./flutter_app/scripts/android_play_internal.sh
      ```

@@ -63,6 +63,7 @@ tasks.register("buildRustAndroid", Exec) {
     inputs.dir("${rustDir}/src")
     inputs.files("${rustDir}/Cargo.toml", "${rustDir}/Cargo.lock")
     inputs.property("rustflags", combinedRustFlags)
+    inputs.property("cargoNdkNoStrip", true)
     outputs.dir(jniOutDir)
     workingDir rustDir
     environment "RUSTFLAGS", combinedRustFlags
@@ -77,7 +78,7 @@ tasks.register("buildRustAndroid", Exec) {
             }
         }
     }
-    commandLine "sh", "-c", "cargo ndk -t arm64-v8a -o '${jniOutDir.absolutePath}' build --release"
+    commandLine "sh", "-c", "cargo ndk --no-strip -t arm64-v8a -o '${jniOutDir.absolutePath}' build --release"
 }
 
 preBuild.dependsOn("buildRustAndroid")

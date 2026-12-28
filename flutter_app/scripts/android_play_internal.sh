@@ -7,7 +7,7 @@ set -euo pipefail
 # 特性：
 #   - 强制启用 16 KB 内存页对齐编译 Rust Core + Flutter Release AAB（prod 风味）
 #   - 默认自动递增 flutter_app/pubspec.yaml 中的 Build 号（绝不触碰 Git Tag）
-#   - 自动执行 6 项本地合规巡检（版本号、AAB 体积、正式签名、16KB 对齐、Manifest、512 商店图标）
+#   - 自动执行 7 项本地合规巡检（版本号、AAB 体积、正式签名、16KB 对齐、Manifest、R8/符号表、512 商店图标）
 #   - 零第三方依赖：使用系统自带 python3 + openssl + curl 调用 Google Play Android Publisher API v3
 #   - 支持 --update-store-icon 在同一次发布事务中把 Play 商店图标更新为最新 512×512 黄底黑字 Q
 # ==============================================================================
@@ -42,7 +42,7 @@ usage() {
   ./flutter_app/scripts/android_play_internal.sh [选项]
 
 选项:
-  --build-only             仅执行 16KB 对齐 prod AAB 编译与 6 项本地合规巡检，不上传（默认不递增 Build 号）
+  --build-only             仅执行 16KB 对齐 prod AAB 编译与 7 项本地合规巡检，不上传（默认不递增 Build 号）
   --bump                   强制递增 pubspec.yaml 中的 Build 号（+1）
   --no-bump                跳过 Build 号自增（适合复用当前 Build 号上传或重试）
   --build-number <N>       显式指定本次 Build 号（纯数字，例如 20010）
@@ -265,45 +265,45 @@ log_step "2/4 编译 Android prod Release AAB（含 16 KB 页对齐 Rust 核心�
 )
 log_ok "AAB 编译完成：$AAB_PATH"
 
-# 6 项本地合规巡检
-log_step "3/4 执行 6 项发布前合规巡检"
+# 7 项本地合规巡检
+log_step "3/4 执行 7 项发布前合规巡检"
 
 # 巡检 1：版本号与 versionCode 格式
 if [[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$TARGET_BUILD" =~ ^[0-9]+$ ]]; then
-  log_ok "[1/6] 版本号合法：versionName=${VERSION_NAME}, versionCode=${TARGET_BUILD}"
+  log_ok "[1/7] 版本号合法：versionName=${VERSION_NAME}, versionCode=${TARGET_BUILD}"
 else
-  log_err "[1/6] 版本号格式异常：$VERSION_NAME+$TARGET_BUILD"
+  log_err "[1/7] 版本号格式异常：$VERSION_NAME+$TARGET_BUILD"
   exit 1
 fi
 
 # 巡检 2：AAB 文件存在与体积
 if [[ ! -f "$AAB_PATH" ]]; then
-  log_err "[2/6] 未找到 AAB 产物：$AAB_PATH"
+  log_err "[2/7] 未找到 AAB 产物：$AAB_PATH"
   exit 1
 fi
 AAB_SIZE_BYTES="$(wc -c < "$AAB_PATH" | tr -d ' ')"
 AAB_SIZE_MB="$(python3 -c "print(f'{$AAB_SIZE_BYTES / (1024*1024):.1f}')")"
 if (( AAB_SIZE_BYTES < 1048576 )); then
-  log_err "[2/6] AAB 体积异常偏小：${AAB_SIZE_MB} MB"
+  log_err "[2/7] AAB 体积异常偏小：${AAB_SIZE_MB} MB"
   exit 1
 fi
-log_ok "[2/6] AAB 产物有效：${AAB_SIZE_MB} MB"
+log_ok "[2/7] AAB 产物有效：${AAB_SIZE_MB} MB"
 
 # 巡检 3：签名证书检查（禁止上传 Debug 签名）
 CERT_INFO="$(keytool -printcert -jarfile "$AAB_PATH" 2>&1 || true)"
 if echo "$CERT_INFO" | grep -qiE "CN=Android Debug|不是已签名的 jar|Not a signed jar"; then
-  log_err "[3/6] 签名检查失败：当前 AAB 使用了 Debug 证书或未签名！"
+  log_err "[3/7] 签名检查失败：当前 AAB 使用了 Debug 证书或未签名！"
   log_err "请检查 android/keystore.properties 与正式 keystore 路径后重试。"
   exit 1
 fi
 CERT_OWNER="$(echo "$CERT_INFO" | grep -E "所有者:|Owner:" | head -n 1 | xargs || true)"
-log_ok "[3/6] 正式发布签名校验通过（${CERT_OWNER:-已签名}）"
+log_ok "[3/7] 正式发布签名校验通过（${CERT_OWNER:-已签名}）"
 
 # 巡检 4：16 KB ELF 内存页对齐检查
 ANDROID_SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
 READELF_BIN="$(ls "$ANDROID_SDK_DIR"/ndk/*/toolchains/llvm/prebuilt/*/bin/llvm-readelf 2>/dev/null | sort -V | tail -n 1 || true)"
 if [[ -z "$READELF_BIN" ]]; then
-  log_err "[4/6] 未找到 NDK llvm-readelf，无法核验 16 KB ELF 对齐（ANDROID_SDK_DIR=${ANDROID_SDK_DIR}）"
+  log_err "[4/7] 未找到 NDK llvm-readelf，无法核验 16 KB ELF 对齐（ANDROID_SDK_DIR=${ANDROID_SDK_DIR}）"
   exit 1
 fi
 python3 - "$AAB_PATH" "$READELF_BIN" <<'PY'
@@ -342,23 +342,41 @@ if failures:
     sys.exit("\n".join(failures))
 print(f"OK:{checked}")
 PY
-log_ok "[4/6] 16 KB ELF 内存页对齐巡检全部通过（arm64-v8a 所有 .so 均 >= 0x4000）"
+log_ok "[4/7] 16 KB ELF 内存页对齐巡检全部通过（arm64-v8a 所有 .so 均 >= 0x4000）"
 
 # 巡检 5：AndroidManifest 深链与前台服务声明
 if ! grep -q 'android:scheme="readerq"' "$ANDROID_MANIFEST"; then
-  log_err "[5/6] AndroidManifest.xml 缺少 readerq:// 深链 intent-filter"
+  log_err "[5/7] AndroidManifest.xml 缺少 readerq:// 深链 intent-filter"
   exit 1
 fi
 if ! grep -q 'FOREGROUND_SERVICE_MEDIA_PLAYBACK' "$ANDROID_MANIFEST"; then
-  log_err "[5/6] AndroidManifest.xml 缺少 FOREGROUND_SERVICE_MEDIA_PLAYBACK 权限声明"
+  log_err "[5/7] AndroidManifest.xml 缺少 FOREGROUND_SERVICE_MEDIA_PLAYBACK 权限声明"
   exit 1
 fi
-log_ok "[5/6] AndroidManifest.xml 深链与前台媒体服务声明完整"
+log_ok "[5/7] AndroidManifest.xml 深链与前台媒体服务声明完整"
 
-# 巡检 6：512×512 Play 商店图标检查
+# 巡检 6：R8 去混淆映射文件与原生调试符号表检查
+python3 - "$AAB_PATH" <<'PY'
+import sys, zipfile
+
+aab = sys.argv[1]
+map_entry = "BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map"
+sym_prefix = "BUNDLE-METADATA/com.android.tools.build.debugsymbols/arm64-v8a/"
+with zipfile.ZipFile(aab) as z:
+    names = z.namelist()
+    if map_entry not in names or z.getinfo(map_entry).file_size <= 0:
+        sys.exit(f"缺少或为空的 R8 去混淆映射文件: {map_entry}")
+    syms = [n for n in names if n.startswith(sym_prefix) and n.endswith(".so.sym") and z.getinfo(n).file_size > 0]
+    if not syms:
+        sys.exit(f"缺少 arm64-v8a 原生调试符号表 (.so.sym): {sym_prefix}")
+    print(f"OK:map={z.getinfo(map_entry).file_size}B,syms={len(syms)}")
+PY
+log_ok "[6/7] R8 去混淆映射 (proguard.map) 与原生调试符号表 (.so.sym) 已内嵌"
+
+# 巡检 7：512×512 Play 商店图标检查
 if [[ "$UPDATE_STORE_ICON" == "true" ]]; then
   if [[ ! -f "$STORE_ICON_PATH" ]]; then
-    log_err "[6/6] 未找到商店图标文件：$STORE_ICON_PATH"
+    log_err "[7/7] 未找到商店图标文件：$STORE_ICON_PATH"
     exit 1
   fi
   python3 - "$STORE_ICON_PATH" <<'PY'
@@ -375,13 +393,13 @@ with open(sys.argv[1], 'rb') as f:
     if w != 512 or h != 512:
         sys.exit(f"商店图标尺寸必须为 512x512，当前为 {w}x{h}")
 PY
-  log_ok "[6/6] Play 商店图标校验通过：512×512 PNG（${STORE_ICON_PATH}）"
+  log_ok "[7/7] Play 商店图标校验通过：512×512 PNG（${STORE_ICON_PATH}）"
 else
-  log_ok "[6/6] 跳过商店图标检查（未传 --update-store-icon）"
+  log_ok "[7/7] 跳过商店图标检查（未传 --update-store-icon）"
 fi
 
 if [[ "$MODE" == "build-only" ]]; then
-  printf '\n\033[0;32m🎉 本地构建与 6 项合规巡检全部通过！\033[0m\n'
+  printf '\n\033[0;32m🎉 本地构建与 7 项合规巡检全部通过！\033[0m\n'
   printf '  AAB 路径：%s\n' "$AAB_PATH"
   printf '  版本信息：%s (%s)\n\n' "$VERSION_NAME" "$TARGET_BUILD"
   exit 0

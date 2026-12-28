@@ -42,13 +42,13 @@ cp flutter_app/.env.play.example flutter_app/.env.play.local
 所有日常更新都在项目根目录执行：
 
 ```bash
-# 1. 标准一键发布到内部测试（自动 Build 号 +1 -> 16KB 对齐编译 -> 6 项合规巡检 -> API 直传发布）
+# 1. 标准一键发布到内部测试（自动 Build 号 +1 -> 16KB 对齐编译 -> 7 项合规巡检 -> API 直传发布）
 ./flutter_app/scripts/android_play_internal.sh
 
 # 2. 复用当前 Build 号上传，并同步将商店图标换成最新 512×512 黄底黑字 Q
 ./flutter_app/scripts/android_play_internal.sh --no-bump --update-store-icon
 
-# 3. 仅本地编译并运行 6 项合规巡检（不改版本号、不上传）
+# 3. 仅本地编译并运行 7 项合规巡检（不改版本号、不上传）
 ./flutter_app/scripts/android_play_internal.sh --build-only --no-bump
 
 # 4. 上传为草稿（不直接 rollout 生效）
