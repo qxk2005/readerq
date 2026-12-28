@@ -5,8 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
 
 /// Synchronizes live "读客日报 · ReaderQ" NYT-style Home Screen Widget snapshots
-/// into the shared iOS App Group (`group.ai.qiuyang.readerq`) and triggers
-/// `WidgetCenter.shared.reloadAllTimelines()`.
+/// to iOS WidgetKit (App Group Keychain + `reloadAllTimelines()`) and
+/// Android AppWidget (`SharedPreferences` + `AppWidgetManager`).
 class IosWidgetBridgeService {
   IosWidgetBridgeService._();
   static final IosWidgetBridgeService instance = IosWidgetBridgeService._();
@@ -18,7 +18,7 @@ class IosWidgetBridgeService {
   bool _isPushing = false;
   bool _pendingRepush = false;
 
-  bool get isSupported => !kIsWeb && Platform.isIOS;
+  bool get isSupported => !kIsWeb && (Platform.isIOS || Platform.isAndroid);
 
   void scheduleRefresh() {
     if (!isSupported || !ReaderQCoreBridge.instance.isInitialized) return;

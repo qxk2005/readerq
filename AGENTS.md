@@ -85,3 +85,27 @@ This version has breaking changes — APIs, conventions, and file structure may 
    - iOS TestFlight 更新**完全独立于全平台正式发版 SOP**，执行该脚本时**绝不**触发 `git tag`、`git push` 或 GitHub Actions 正式打包。
    - 本机自动上传凭据保存在 `flutter_app/.env.testflight.local` 与 `~/.appstoreconnect/private_keys/AuthKey_*.p8`（均不入库），严禁将其内容写入仓库或日志。
    - 注意 App Store Connect 单日高频上传约 20～25 次可能触发 24 小时限流（`ITMS-90382`），密集微调建议本地真机调试，阶段性稳定后再推 TestFlight。
+
+# 🤖 Android Google Play 内部测试更新协同规则
+
+1. **主动询问原则（先确认、再上传）**：
+   - 凡是改动影响了 Android 端会运行的代码（包括 `flutter_app/lib/`、`flutter_app/rust/`、`flutter_app/android/` 或 `flutter_app/packages/readerq_ffi/`），在完成修改与测试验证后，**必须主动询问用户是否需要同步更新 Google Play 内部测试**；纯文档改动或纯 iOS / macOS / Windows 专属改动无需打扰。
+   - **禁止未经用户确认擅自上传 Google Play**；仅在用户明确回复同意后执行发布命令。
+
+2. **标准发布命令与参数**：
+   - 常规同步更新（自动递增 `flutter_app/pubspec.yaml` Build 号 → 16 KB 对齐编译 `prod` Release AAB → 6 项本地合规巡检 → Google Play Android Publisher API v3 直传内部测试）：
+     ```bash
+     ./flutter_app/scripts/android_play_internal.sh
+     ```
+   - 复用当前 Build 号重试，或一并更新商店 `512×512` 图标：
+     ```bash
+     ./flutter_app/scripts/android_play_internal.sh --no-bump --update-store-icon
+     ```
+   - 仅本地构建与合规巡检（不递增 Build 号、不上传）：
+     ```bash
+     ./flutter_app/scripts/android_play_internal.sh --build-only --no-bump
+     ```
+
+3. **边界与安全约束**：
+   - Google Play 内部测试更新**完全独立于全平台正式发版 SOP**，执行该脚本时**绝不**修改 `package.json`、触发 `git tag`、`git push` 或 GitHub Actions 正式打包。
+   - 本机自动上传凭据保存在 `flutter_app/.env.play.local` 与 `~/.googleplay/readerq-play-publisher.json`（均不入库），严禁将其内容写入仓库或日志。

@@ -1,7 +1,39 @@
+import java.util.Properties
+
 plugins {
     id "com.android.application"
     id "kotlin-android"
     id "dev.flutter.flutter-gradle-plugin"
+}
+
+def keystoreProps = new Properties()
+def keystorePropsFile = [
+    rootProject.file("keystore.properties"),
+    rootProject.file("../../android/keystore.properties"),
+].find { it.exists() }
+File resolvedReleaseStoreFile = null
+
+if (keystorePropsFile != null) {
+    def canonicalPropsFile = keystorePropsFile.canonicalFile
+    canonicalPropsFile.withInputStream { stream ->
+        keystoreProps.load(new InputStreamReader(stream, "UTF-8"))
+    }
+    def rawStoreFile = keystoreProps.getProperty("storeFile")?.trim()
+    def storePassword = keystoreProps.getProperty("storePassword")?.trim()
+    def keyAlias = keystoreProps.getProperty("keyAlias")?.trim()
+    def keyPassword = keystoreProps.getProperty("keyPassword")?.trim()
+    if (rawStoreFile && storePassword && keyAlias && keyPassword) {
+        def baseDir = canonicalPropsFile.parentFile
+        def candidates = []
+        def directFile = new File(rawStoreFile)
+        if (directFile.isAbsolute()) {
+            candidates << directFile.canonicalFile
+        } else {
+            candidates << new File(baseDir, rawStoreFile).canonicalFile
+            candidates << new File(new File(baseDir, "app"), rawStoreFile).canonicalFile
+        }
+        resolvedReleaseStoreFile = candidates.find { it.exists() }
+    }
 }
 
 android {
@@ -21,9 +53,20 @@ android {
     defaultConfig {
         applicationId = "readerq.qiuyang.ai"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+    }
+
+    signingConfigs {
+        if (resolvedReleaseStoreFile != null) {
+            release {
+                storeFile resolvedReleaseStoreFile
+                storePassword keystoreProps.getProperty("storePassword").trim()
+                keyAlias keystoreProps.getProperty("keyAlias").trim()
+                keyPassword keystoreProps.getProperty("keyPassword").trim()
+            }
+        }
     }
 
     flavorDimensions += "channel"
@@ -44,9 +87,15 @@ android {
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.debug
+            signingConfig = (resolvedReleaseStoreFile != null) ? signingConfigs.release : signingConfigs.debug
             minifyEnabled = false
             shrinkResources = false
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
         }
     }
 }

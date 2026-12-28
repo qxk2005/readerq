@@ -152,6 +152,9 @@ class IosDuoShellService {
 
   bool get isSupportedPlatform => !kIsWeb && Platform.isIOS;
 
+  bool get isDeepLinkPlatform =>
+      !kIsWeb && (Platform.isIOS || Platform.isAndroid);
+
   @visibleForTesting
   void debugEmitCommand(
     String action, [
@@ -185,10 +188,12 @@ class IosDuoShellService {
   }
 
   Future<void> initialize() async {
-    if (_initialized || !isSupportedPlatform) return;
+    if (_initialized || !isDeepLinkPlatform) return;
     _initialized = true;
 
     _channel.setMethodCallHandler(_handleNativeCall);
+
+    if (!isSupportedPlatform) return;
 
     try {
       final raw =
@@ -313,10 +318,10 @@ class IosDuoShellService {
     } catch (_) {}
   }
 
-  /// Drains any cold-start `readerq://` deep-link URL queued by `SceneDelegate` before Flutter booted,
+  /// Drains any cold-start `readerq://` deep-link URL queued by native host before Flutter booted,
   /// and marks the Dart workspace ready to receive live `onNativeCommand` deep links immediately.
   Future<void> consumePendingDeepLink() async {
-    if (!isSupportedPlatform) return;
+    if (!isDeepLinkPlatform) return;
     try {
       final raw = await _channel
           .invokeMapMethod<dynamic, dynamic>('consumePendingDeepLink');

@@ -373,14 +373,31 @@ class _AgentVisualCardState extends ConsumerState<AgentVisualCard> {
         return;
       }
 
-      if (Platform.isIOS) {
+      if (Platform.isIOS || Platform.isAndroid) {
+        final safeFileName = _buildSafeDownloadFileName();
         final res = await _mediaSaverChannel.invokeMapMethod<String, dynamic>(
           'saveImageToPhotos',
-          {'path': localPng},
+          {'path': localPng, 'fileName': safeFileName},
         );
         if (res?['ok'] == true) {
+          ReaderHaptics.lightTap();
           if (surfaceCtx.mounted) {
             showSafeReaderToast(surfaceCtx, '✅ 已保存高清图片至系统相册');
+          }
+          return;
+        }
+        if (Platform.isAndroid) {
+          final bytes = await File(localPng).readAsBytes();
+          final saved = await FilePicker.platform.saveFile(
+            dialogTitle: '保存高清图解',
+            fileName: safeFileName,
+            type: FileType.custom,
+            allowedExtensions: const ['png'],
+            bytes: bytes,
+          );
+          if (saved != null && saved.isNotEmpty && surfaceCtx.mounted) {
+            ReaderHaptics.lightTap();
+            showSafeReaderToast(surfaceCtx, '✅ 已保存高清图片至本机');
           }
           return;
         }
@@ -388,22 +405,6 @@ class _AgentVisualCardState extends ConsumerState<AgentVisualCard> {
           [XFile(localPng, mimeType: 'image/png')],
           text: widget.asset.title,
         );
-        return;
-      }
-
-      if (Platform.isAndroid) {
-        final bytes = await File(localPng).readAsBytes();
-        final saved = await FilePicker.platform.saveFile(
-          dialogTitle: '保存高清图解',
-          fileName: _buildSafeDownloadFileName(),
-          type: FileType.custom,
-          allowedExtensions: const ['png'],
-          bytes: bytes,
-        );
-        if (saved != null && saved.isNotEmpty && surfaceCtx.mounted) {
-          ReaderHaptics.lightTap();
-          showSafeReaderToast(surfaceCtx, '✅ 已保存高清图片至本机');
-        }
         return;
       }
 
@@ -544,7 +545,9 @@ class _AgentVisualCardState extends ConsumerState<AgentVisualCard> {
                               color: palette.accent,
                             ),
                             child: Text(
-                              Platform.isIOS ? '存入相册' : '下载图片',
+                              (Platform.isIOS || Platform.isAndroid)
+                                  ? '存入相册'
+                                  : '下载图片',
                               style: TextStyle(
                                 fontSize: 12.2,
                                 fontWeight: FontWeight.w600,
@@ -817,8 +820,9 @@ class _AgentVisualCardState extends ConsumerState<AgentVisualCard> {
                     ),
                   IconButton(
                     visualDensity: VisualDensity.compact,
-                    tooltip:
-                        Platform.isIOS ? '保存到系统相册' : '下载保存高清图片到本机',
+                    tooltip: (Platform.isIOS || Platform.isAndroid)
+                        ? '保存到系统相册'
+                        : '下载保存高清图片到本机',
                     onPressed: _isDownloading
                         ? null
                         : () => _downloadToDevice(context),

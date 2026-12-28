@@ -384,7 +384,9 @@ class _AdaptiveWorkspaceShellState
           ref.read(duoVideoFullscreenProvider.notifier).state = false;
           final requestedView =
               (cmd.payload['view'] ?? '').toString().trim().toLowerCase();
-          if (requestedView == 'blog' || requestedView == 'reader') {
+          if (requestedView == 'blog' ||
+              requestedView == 'reader' ||
+              requestedView == 'web') {
             ref.read(duoReaderViewModeProvider.notifier).state = requestedView;
           }
           final rawSeed = cmd.payload['seed_meta'];

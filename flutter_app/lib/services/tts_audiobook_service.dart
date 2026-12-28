@@ -416,7 +416,7 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
 
   String? _activeDocCoverUrl;
   String? _activeDocSourceUrl;
-  bool _applePlayerPausedMidChunk = false;
+  bool _nativePlayerPausedMidChunk = false;
 
   List<({int blockIdx, String utterance})> _queue = const [];
   List<double> _chunkEstSecs = const [];
@@ -432,6 +432,9 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
 
   bool get _isApplePlatform =>
       !kIsWeb && (Platform.isIOS || Platform.isMacOS);
+
+  bool get _usesNativeNowPlayingBridge =>
+      !kIsWeb && (Platform.isIOS || Platform.isMacOS || Platform.isAndroid);
 
   void syncSettings(AppSettings settings) {
     final nextProv = settings.ttsProvider.trim().isEmpty
@@ -508,7 +511,7 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
 
     if (_isFlutterTestEnv) return;
 
-    if (_isApplePlatform) {
+    if (_usesNativeNowPlayingBridge) {
       _nowPlayingChannel.setMethodCallHandler((call) async {
         if (call.method == 'onChunkComplete') {
           final expectedEpoch = _utteranceEpoch;
@@ -518,7 +521,7 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
                 !value.isPlaying) {
               return;
             }
-            _applePlayerPausedMidChunk = false;
+            _nativePlayerPausedMidChunk = false;
             _advanceNext();
           });
           return null;
@@ -557,7 +560,7 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
         return null;
       });
     } else {
-      // Android & Windows audio focus + `audioplayers` playback
+      // Windows & Linux audio focus + `audioplayers` playback
       try {
         final session = await audio_sess.AudioSession.instance;
         await session.configure(
@@ -592,7 +595,7 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
 
     try {
       await _fallbackTts.setSharedInstance(true);
-      if (!_isApplePlatform) {
+      if (!_usesNativeNowPlayingBridge && !_isApplePlatform && Platform.isIOS) {
         // On Apple platforms `NowPlayingAudioBridge` manages `.playback` + `.longFormAudio` exclusively!
         await _fallbackTts.setIosAudioCategory(
           IosTextToSpeechAudioCategory.playback,
@@ -690,9 +693,9 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
   }
 
   Future<void> _stopEnginesOnly() async {
-    _applePlayerPausedMidChunk = false;
+    _nativePlayerPausedMidChunk = false;
     if (_isFlutterTestEnv) return;
-    if (_isApplePlatform) {
+    if (_usesNativeNowPlayingBridge) {
       try {
         await _nowPlayingChannel.invokeMethod('stopPlayback');
       } catch (_) {}
@@ -707,7 +710,7 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
   }
 
   Future<void> _syncNowPlayingCenter() async {
-    if (!_isApplePlatform || _isFlutterTestEnv) return;
+    if (!_usesNativeNowPlayingBridge || _isFlutterTestEnv) return;
     try {
       if (!value.isActive) {
         await _nowPlayingChannel.invokeMethod('clearNowPlaying');
@@ -919,7 +922,7 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
 
     // Kick off current + next 2 paragraphs concurrently on Rust Tokio!
     final canPlayNeuralAudio =
-        wantsCloudNeural && (_isApplePlatform || _audioPlayer != null);
+        wantsCloudNeural && (_usesNativeNowPlayingBridge || _audioPlayer != null);
     if (canPlayNeuralAudio) {
       final curTask = _ensureChunkSynthesized(
         _queueCursor,
@@ -942,8 +945,8 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
         );
         try {
           final clampedRate = value.speed.clamp(0.75, 2.0);
-          if (_isApplePlatform) {
-            _applePlayerPausedMidChunk = false;
+          if (_usesNativeNowPlayingBridge) {
+            _nativePlayerPausedMidChunk = false;
             await _syncNowPlayingCenter();
             await _nowPlayingChannel.invokeMethod('playFile', {
               'path': synthesized.audioPath,
@@ -1004,8 +1007,8 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
       _utteranceEpoch++;
       if (!_isFlutterTestEnv) {
         if (!value.usingOfflineFallback) {
-          if (_isApplePlatform) {
-            _applePlayerPausedMidChunk = value.isPlaying;
+          if (_usesNativeNowPlayingBridge) {
+            _nativePlayerPausedMidChunk = value.isPlaying;
             try {
               await _nowPlayingChannel.invokeMethod('pausePlayback');
             } catch (_) {}
@@ -1028,10 +1031,10 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
       unawaited(_syncNowPlayingCenter());
     } else {
       if (!_isFlutterTestEnv && !value.usingOfflineFallback) {
-        if (_isApplePlatform && _applePlayerPausedMidChunk) {
+        if (_usesNativeNowPlayingBridge && _nativePlayerPausedMidChunk) {
           try {
             _utteranceEpoch++;
-            _applePlayerPausedMidChunk = false;
+            _nativePlayerPausedMidChunk = false;
             value = value.copyWith(isPlaying: true, isPaused: false);
             await _nowPlayingChannel.invokeMethod('resumePlayback', {
               'rate': value.speed.clamp(0.75, 2.0),
@@ -1040,7 +1043,7 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
             unawaited(_syncNowPlayingCenter());
             return;
           } catch (_) {}
-        } else if (!_isApplePlatform &&
+        } else if (!_usesNativeNowPlayingBridge &&
             _audioPlayer != null &&
             _audioPlayer!.state == PlayerState.paused) {
           try {
@@ -1096,7 +1099,7 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
 
     if (value.isPlaying) {
       if (!value.usingOfflineFallback) {
-        if (_isApplePlatform) {
+        if (_usesNativeNowPlayingBridge) {
           try {
             await _nowPlayingChannel.invokeMethod('setPlaybackRate', {
               'rate': clamped,
@@ -1165,7 +1168,7 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
       if (audioPath.isEmpty || !File(audioPath).existsSync()) {
         return (ok: false, message: '未获取到试听音频文件');
       }
-      if (_isApplePlatform) {
+      if (_usesNativeNowPlayingBridge) {
         await _nowPlayingChannel.invokeMethod('playFile', {
           'path': audioPath,
           'rate': value.speed.clamp(0.75, 2.0),
@@ -1188,7 +1191,7 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
 
   Future<void> stopPreview() async {
     if (_isFlutterTestEnv) return;
-    if (_isApplePlatform && !value.isActive) {
+    if (_usesNativeNowPlayingBridge && !value.isActive) {
       try {
         await _nowPlayingChannel.invokeMethod('stopPlayback');
       } catch (_) {}

@@ -52,8 +52,10 @@ app.*.map.json
 /android/local.properties
 /android/**/GeneratedPluginRegistrant.java
 
-# iOS TestFlight local secrets & archive outputs
+# iOS TestFlight / Android Play local secrets & archive outputs
 .env*.local
 *.p8
 *.ipa
 *.xcarchive
+*service-account*.json
+play-publisher*.json

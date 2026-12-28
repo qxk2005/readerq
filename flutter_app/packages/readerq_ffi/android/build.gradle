@@ -55,10 +55,17 @@ android {
 tasks.register("buildRustAndroid", Exec) {
     def rustDir = file("../../../rust")
     def jniOutDir = file("src/main/jniLibs")
+    def androidRustFlags = "-C link-arg=-Wl,-z,max-page-size=16384"
+    def existingRustFlags = System.getenv("RUSTFLAGS")
+    def combinedRustFlags = (existingRustFlags != null && !existingRustFlags.trim().isEmpty())
+        ? "${existingRustFlags.trim()} ${androidRustFlags}"
+        : androidRustFlags
     inputs.dir("${rustDir}/src")
     inputs.files("${rustDir}/Cargo.toml", "${rustDir}/Cargo.lock")
+    inputs.property("rustflags", combinedRustFlags)
     outputs.dir(jniOutDir)
     workingDir rustDir
+    environment "RUSTFLAGS", combinedRustFlags
     environment "PATH", "${System.getProperty('user.home')}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${System.getenv('PATH')}"
     def sdkDir = android.sdkDirectory
     if (sdkDir != null && sdkDir.exists()) {

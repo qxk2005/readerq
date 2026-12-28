@@ -1131,7 +1131,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       const _SettingsCategorySpec(
         id: 'notifications',
         label: '通知与推送',
-        subtitle: 'Bark iPhone 推送服务器、AI 博客完成与后台同步异常提醒',
+        subtitle: 'Bark 推送服务器、AI 博客完成与后台同步异常提醒',
         icon: LucideIcons.bell,
         subSections: [
           _SettingsSubSectionSpec(
