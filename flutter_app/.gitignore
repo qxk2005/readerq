@@ -51,3 +51,9 @@ app.*.map.json
 /android/.gradle/
 /android/local.properties
 /android/**/GeneratedPluginRegistrant.java
+
+# iOS TestFlight local secrets & archive outputs
+.env*.local
+*.p8
+*.ipa
+*.xcarchive

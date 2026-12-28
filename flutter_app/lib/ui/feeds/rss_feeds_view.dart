@@ -14,6 +14,7 @@ import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
 import '../common/pane_split_handle.dart';
+import '../common/swipeable_article_row.dart';
 import '../reader/reading_companion_list.dart';
 import '../reader/unified_reading_paper.dart';
 
@@ -1514,7 +1515,8 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
                         }
                         return false;
                       },
-                      child: ListView.separated(
+                      child: ArticleSwipeGroupScope(
+                        child: ListView.separated(
                         controller: _streamScrollCtrl,
                         padding: (widget.forceCompactListOnly &&
                                 selectedDocId != null)
@@ -1561,6 +1563,59 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
                             );
                           }
                           final doc = effectiveItems[index];
+                          final swipeCfg = ref.watch(
+                            settingsProvider.select(
+                              (s) => (s.listSwipeEnabled, s.listSwipeActions),
+                            ),
+                          );
+                          final isSelectedRss = doc.id == selectedDocId;
+                          Future<void> handleRssMove(String loc) async {
+                            if (isSelectedRss &&
+                                (loc == 'archive' || loc == 'trash')) {
+                              await triageOpenDocument(
+                                ref,
+                                doc: doc,
+                                targetLocation: loc,
+                                isSplitTwoPaneStage:
+                                    MediaQuery.sizeOf(context).width >= 620,
+                              );
+                            }
+                            await ref
+                                .read(rssWorkspaceProvider.notifier)
+                                .moveFeedDocOptimistic(doc.id, loc);
+                          }
+
+                          final resolvedSwipeActions =
+                              ArticleListSwipeActionIds.resolveForLocation(
+                            swipeCfg.$2,
+                            doc.location,
+                          )
+                                  .map(
+                                    (id) => describeArticleSwipeAction(
+                                      id,
+                                      currentLocation: doc.location,
+                                    ),
+                                  )
+                                  .toList(growable: false);
+
+                          void handleRssSwipeAction(String actionId) {
+                            executeArticleSwipeAction(
+                              context: context,
+                              ref: ref,
+                              doc: doc,
+                              actionId: actionId,
+                              onMoveLocation: handleRssMove,
+                              onUndoMoveLocation: (prevLoc) async {
+                                await ref
+                                    .read(rssWorkspaceProvider.notifier)
+                                    .moveFeedDocOptimistic(doc.id, prevLoc);
+                                await ref
+                                    .read(rssWorkspaceProvider.notifier)
+                                    .reloadLocal(silent: true);
+                              },
+                            );
+                          }
+
                           if (widget.forceCompactListOnly &&
                               selectedDocId != null) {
                             final nextSelected =
@@ -1568,37 +1623,51 @@ class _RssFeedsWorkspaceViewState extends ConsumerState<RssFeedsWorkspaceView> {
                                     effectiveItems[index + 1].id ==
                                         selectedDocId;
                             final isLast = index == effectiveItems.length - 1;
-                            return ReadingCompanionArticleTile(
-                              key: ValueKey('rss_companion_${doc.id}'),
-                              doc: doc,
-                              isSelected: doc.id == selectedDocId,
-                              isDockedToReader: widget.isDockedSidebar,
-                              showBottomDivider: !nextSelected && !isLast,
-                              palette: palette,
-                              onTap: () => widget.onOpenDocument(doc),
-                              onMove: (loc) => ref
-                                  .read(rssWorkspaceProvider.notifier)
-                                  .moveFeedDocOptimistic(doc.id, loc),
+                            return SwipeableArticleRow(
+                              key: ValueKey('swipe_rss_companion_${doc.id}'),
+                              rowId: doc.id,
+                              enabled: swipeCfg.$1,
+                              actions: resolvedSwipeActions,
+                              borderRadius: 11.0,
+                              trayPadding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 2,
+                              ),
+                              onActionTap: handleRssSwipeAction,
+                              child: ReadingCompanionArticleTile(
+                                key: ValueKey('rss_companion_${doc.id}'),
+                                doc: doc,
+                                isSelected: isSelectedRss,
+                                isDockedToReader: widget.isDockedSidebar,
+                                showBottomDivider: !nextSelected && !isLast,
+                                palette: palette,
+                                onTap: () => widget.onOpenDocument(doc),
+                                onMove: handleRssMove,
+                              ),
                             );
                           }
-                            return _RssStreamArticleCard(
+                          return SwipeableArticleRow(
+                            key: ValueKey('swipe_rss_card_${doc.id}'),
+                            rowId: doc.id,
+                            enabled: swipeCfg.$1,
+                            actions: resolvedSwipeActions,
+                            borderRadius: 13.0,
+                            trayPadding: EdgeInsets.zero,
+                            onActionTap: handleRssSwipeAction,
+                            child: _RssStreamArticleCard(
                               doc: doc,
-                              selected: doc.id == selectedDocId,
+                              selected: isSelectedRss,
                               palette: palette,
                               glassScope: glassScope,
                               onOpen: () => widget.onOpenDocument(doc),
-                              onMoveToInbox: () => ref
-                                  .read(rssWorkspaceProvider.notifier)
-                                  .moveFeedDocOptimistic(doc.id, 'new'),
-                              onMoveToLater: () => ref
-                                  .read(rssWorkspaceProvider.notifier)
-                                  .moveFeedDocOptimistic(doc.id, 'later'),
-                              onArchive: () => ref
-                                  .read(rssWorkspaceProvider.notifier)
-                                  .moveFeedDocOptimistic(doc.id, 'archive'),
-                            );
-                          },
-                        ),
+                              onMoveToInbox: () => handleRssMove('new'),
+                              onMoveToLater: () => handleRssMove('later'),
+                              onArchive: () => handleRssMove('archive'),
+                            ),
+                          );
+                        },
+                      ),
+                      ),
                     ),
         ),
       ],

@@ -3,10 +3,9 @@ import 'dart:io';
 import 'dart:ui' show ImageFilter;
 
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:flutter/foundation.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:readerq_ffi/readerq_ffi.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 import 'package:super_sliver_list/super_sliver_list.dart';
 
@@ -17,6 +16,7 @@ import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../agent/work_radar_sheet.dart';
 import '../common/masterpiece_glass.dart';
+import '../common/swipeable_article_row.dart';
 import 'unified_reading_paper.dart';
 
 /// Calm Official Readwise Reader + Superhuman-inspired unified document row:
@@ -1684,15 +1684,12 @@ class HomeReadingCompanionPane extends ConsumerStatefulWidget {
   final void Function(DocumentMeta doc) onOpenDocument;
   final VoidCallback? onCollapsePane;
   final bool isDockedToReader;
-  @visibleForTesting
-  final List<WorkRecommendationModel>? initialWorkRecs;
 
   const HomeReadingCompanionPane({
     super.key,
     required this.onOpenDocument,
     this.onCollapsePane,
     this.isDockedToReader = true,
-    this.initialWorkRecs,
   });
 
   @override
@@ -1706,7 +1703,6 @@ class _HomeReadingCompanionPaneState
   final ListController _listController = ListController();
   final TextEditingController _searchController = TextEditingController();
 
-  List<WorkRecommendationModel> _workRecs = const [];
   bool _showSearch = false;
   String _localQuery = '';
   String? _lastAutoScrolledDocId;
@@ -1714,10 +1710,6 @@ class _HomeReadingCompanionPaneState
   @override
   void initState() {
     super.initState();
-    if (widget.initialWorkRecs != null) {
-      _workRecs = widget.initialWorkRecs!;
-    }
-    _loadWorkRecommendations();
     _scrollController.addListener(_onScrollPagination);
   }
 
@@ -1739,24 +1731,6 @@ class _HomeReadingCompanionPaneState
     }
   }
 
-  Future<void> _loadWorkRecommendations() async {
-    if (widget.initialWorkRecs != null) return;
-    if (!ReaderQCoreBridge.instance.isInitialized) return;
-    try {
-      final raw = await ReaderQCoreBridge.instance.call(
-        'recommend_work_articles',
-        {'limit': 24},
-      ) as List<dynamic>?;
-      if (!mounted || raw == null) return;
-      setState(() {
-        _workRecs = raw
-            .map((e) =>
-                WorkRecommendationModel.fromJson(e as Map<String, dynamic>))
-            .toList();
-      });
-    } catch (_) {}
-  }
-
   void _returnToExploreGallery() {
     ReaderHaptics.lightTap();
     ref.read(rightInspectorTabProvider.notifier).state = null;
@@ -1768,20 +1742,21 @@ class _HomeReadingCompanionPaneState
     ActiveDocumentState activeDoc,
     List<DocumentMeta> libraryItems, {
     required bool isWorkRadarMode,
+    required List<WorkRecommendationModel> recommendations,
     String? justArchivedId,
   }) {
     final seen = <String>{};
     final items = <({DocumentMeta doc, String? badge})>[];
     final workBadgeById = <String, String>{};
 
-    for (final rec in _workRecs) {
+    for (final rec in recommendations) {
       // Compact, calm micro-pill (`严选 95%`) placed quietly on the bottom meta line
       workBadgeById[rec.document.id] = '严选 ${rec.score}%';
     }
 
     if (isWorkRadarMode) {
       // STRICT `课题严选` mode: ONLY curated topic articles, NEVER append full library!
-      for (final rec in _workRecs) {
+      for (final rec in recommendations) {
         if (rec.document.location == 'trash' ||
             rec.document.location == 'archive' ||
             rec.document.id == justArchivedId) {
@@ -1790,17 +1765,6 @@ class _HomeReadingCompanionPaneState
         if (seen.add(rec.document.id)) {
           items.add((doc: rec.document, badge: workBadgeById[rec.document.id]));
         }
-      }
-      final openMeta = activeDoc.doc?.meta;
-      if (openMeta != null &&
-          openMeta.location != 'trash' &&
-          openMeta.location != 'archive' &&
-          openMeta.id != justArchivedId &&
-          seen.add(openMeta.id)) {
-        items.insert(
-          0,
-          (doc: openMeta, badge: workBadgeById[openMeta.id]),
-        );
       }
     } else {
       // Regular Explore gallery mode: ONLY regular explore items (never mix work recs)
@@ -1870,16 +1834,23 @@ class _HomeReadingCompanionPaneState
 
   @override
   Widget build(BuildContext context) {
-    // Re-query topic recommendations immediately whenever OSS sync or topic edits complete!
-    ref.listen<int>(workTopicsVersionProvider, (_, __) => _loadWorkRecommendations());
-    ref.listen<int>(libraryRefreshTickProvider, (_, __) => _loadWorkRecommendations());
-
     final palette = ref.watch(paletteProvider);
     final activeDoc = ref.watch(activeDocumentProvider);
     final listState = ref.watch(documentListProvider);
     final justArchivedId = ref.watch(lastArchivedDocProvider)?.id;
     final sourceMode = ref.watch(homeCompanionSourceModeProvider);
     final isWorkRadarMode = sourceMode == 'work_radar';
+    final radar = ref.watch(workRadarRecommendationsProvider);
+    final groups = radar.valueOrNull ?? const <WorkRadarTopicArticles>[];
+    final topicId = isWorkRadarMode
+        ? activeWorkRadarTopicId(groups, ref.watch(workRadarTopicIdProvider))
+        : null;
+    final recommendations = workRadarArticles(groups, topicId).take(24).toList();
+    if (isWorkRadarMode) {
+      ref.listen<String?>(workRadarTopicIdProvider, (_, __) {
+        if (_scrollController.hasClients) _scrollController.jumpTo(0);
+      });
+    }
     final duoState = ref.watch(duoShellStateProvider);
     final glassActive = MasterpieceGlassScope.isActive(context);
     final mq = MediaQuery.of(context);
@@ -1891,9 +1862,19 @@ class _HomeReadingCompanionPaneState
       activeDoc,
       listState.items,
       isWorkRadarMode: isWorkRadarMode,
+      recommendations: recommendations,
       justArchivedId: justArchivedId,
     );
     _ensureSelectedVisible(activeDoc.selectedId, items);
+    final footerText = switch ((isWorkRadarMode, items.isEmpty)) {
+      (false, _) => '已经到底了',
+      (true, false) => '已经到底了 · 共 ${items.length} 篇课题严选',
+      _ when radar.isLoading => '正在载入课题文章…',
+      _ when radar.hasError => '课题文章暂时无法载入',
+      _ when _localQuery.trim().isNotEmpty => '没有符合筛选的文章',
+      _ when topicId != null => '此课题暂无严选待读文章',
+      _ => '暂无课题严选待读文章',
+    };
 
     final headerRow = Row(
       children: [
@@ -2044,8 +2025,17 @@ class _HomeReadingCompanionPaneState
             padding: const EdgeInsets.fromLTRB(12, 10, 10, 8),
             child: headerRow,
           ),
+        if (isWorkRadarMode && groups.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 6, 10, 2),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: WorkRadarTopicPicker(groups: groups),
+            ),
+          ),
         Expanded(
-          child: CustomScrollView(
+          child: ArticleSwipeGroupScope(
+            child: CustomScrollView(
             controller: _scrollController,
             slivers: [
               SliverPadding(
@@ -2058,36 +2048,94 @@ class _HomeReadingCompanionPaneState
                   extentEstimation: (_, __) => 114.0,
                   itemCount: items.length,
                   itemBuilder: (context, index) {
+                    final swipeCfg = ref.watch(
+                      settingsProvider.select(
+                        (s) => (s.listSwipeEnabled, s.listSwipeActions),
+                      ),
+                    );
                     final entry = items[index];
                     final doc = entry.doc;
                     final isSelected = doc.id == activeDoc.selectedId;
                     final nextSelected = index + 1 < items.length &&
                         items[index + 1].doc.id == activeDoc.selectedId;
                     final isLast = index == items.length - 1;
-                    return ReadingCompanionArticleTile(
-                      key: ValueKey('home_companion_${doc.id}'),
-                      doc: doc,
-                      isSelected: isSelected,
-                      isDockedToReader: widget.isDockedToReader,
-                      showBottomDivider: !nextSelected && !isLast,
-                      palette: palette,
-                      badgeLabel: entry.badge,
-                      onTap: () => widget.onOpenDocument(doc),
-                      onMove: (loc) {
-                        if (isSelected &&
-                            (loc == 'archive' || loc == 'trash')) {
-                          triageOpenDocument(
-                            ref,
-                            doc: doc,
-                            targetLocation: loc,
-                            isSplitTwoPaneStage: true,
-                          );
-                        } else {
+                    Future<void> handleMove(String loc) async {
+                      if (isSelected && (loc == 'archive' || loc == 'trash')) {
+                        await triageOpenDocument(
+                          ref,
+                          doc: doc,
+                          targetLocation: loc,
+                          isSplitTwoPaneStage: true,
+                        );
+                      } else {
+                        if (isSelected) {
                           ref
-                              .read(documentListProvider.notifier)
-                              .moveDocumentsOptimistic([doc.id], loc);
+                              .read(activeDocumentProvider.notifier)
+                              .setLocalMetaLocation(loc);
                         }
+                        await ref
+                            .read(documentListProvider.notifier)
+                            .moveDocumentsOptimistic([doc.id], loc);
+                      }
+                    }
+
+                    final resolvedSwipeActions =
+                        ArticleListSwipeActionIds.resolveForLocation(
+                      swipeCfg.$2,
+                      doc.location,
+                    )
+                            .map(
+                              (id) => describeArticleSwipeAction(
+                                id,
+                                currentLocation: doc.location,
+                              ),
+                            )
+                            .toList(growable: false);
+
+                    return SwipeableArticleRow(
+                      key: ValueKey('swipe_home_companion_${doc.id}'),
+                      rowId: doc.id,
+                      enabled: swipeCfg.$1,
+                      actions: resolvedSwipeActions,
+                      borderRadius: 11.0,
+                      trayPadding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      onActionTap: (actionId) {
+                        executeArticleSwipeAction(
+                          context: context,
+                          ref: ref,
+                          doc: doc,
+                          actionId: actionId,
+                          onMoveLocation: handleMove,
+                          onUndoMoveLocation: (prevLoc) async {
+                            await ref
+                                .read(documentListProvider.notifier)
+                                .moveDocumentsOptimistic([doc.id], prevLoc);
+                            if (ref.read(activeDocumentProvider).selectedId ==
+                                doc.id) {
+                              ref
+                                  .read(activeDocumentProvider.notifier)
+                                  .setLocalMetaLocation(prevLoc);
+                            }
+                            await ref
+                                .read(documentListProvider.notifier)
+                                .refresh();
+                          },
+                        );
                       },
+                      child: ReadingCompanionArticleTile(
+                        key: ValueKey('home_companion_${doc.id}'),
+                        doc: doc,
+                        isSelected: isSelected,
+                        isDockedToReader: widget.isDockedToReader,
+                        showBottomDivider: !nextSelected && !isLast,
+                        palette: palette,
+                        badgeLabel: entry.badge,
+                        onTap: () => widget.onOpenDocument(doc),
+                        onMove: handleMove,
+                      ),
                     );
                   },
                 ),
@@ -2117,11 +2165,7 @@ class _HomeReadingCompanionPaneState
                               padding:
                                   const EdgeInsets.symmetric(horizontal: 10),
                               child: Text(
-                                isWorkRadarMode
-                                    ? (items.isEmpty
-                                        ? '本批课题严选已全部读完'
-                                        : '已经到底了 · 共 ${items.length} 篇课题严选')
-                                    : '已经到底了',
+                                footerText,
                                 style: TextStyle(
                                   fontSize: 11.5,
                                   fontWeight: FontWeight.w600,
@@ -2182,6 +2226,7 @@ class _HomeReadingCompanionPaneState
                   ),
                 ),
             ],
+          ),
           ),
         ),
       ],

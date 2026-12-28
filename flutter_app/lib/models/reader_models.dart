@@ -102,6 +102,113 @@ abstract final class ReaderTopBarActionIds {
   }
 }
 
+/// Canonical action IDs for the left-swipe reveal action drawer on article list rows
+/// (Companion List, Library List, and RSS Feeds List).
+/// Persisted in SQLite (`list_swipe_enabled` / `list_swipe_actions`) and synced across devices.
+abstract final class ArticleListSwipeActionIds {
+  static const String archive = 'archive';
+  static const String trash = 'trash';
+  static const String later = 'later';
+  static const String inbox = 'inbox';
+  static const String tags = 'tags';
+  static const String copyLink = 'copy_link';
+  static const String openExternal = 'open_external';
+  static const String more = 'more';
+
+  static const int maxActionCount = 3;
+
+  static const List<String> allOrderedIds = [
+    archive,
+    trash,
+    more,
+    later,
+    inbox,
+    tags,
+    copyLink,
+    openExternal,
+  ];
+
+  static const Set<String> allValidIds = {
+    archive,
+    trash,
+    later,
+    inbox,
+    tags,
+    copyLink,
+    openExternal,
+    more,
+  };
+
+  static const List<String> defaultActions = [
+    archive,
+    trash,
+    more,
+  ];
+
+  static List<String> parseStoredJson(Object? raw) {
+    final parsed = _extractRawList(raw);
+    if (parsed == null || parsed.isEmpty) {
+      return defaultActions;
+    }
+    final seen = <String>{};
+    final out = <String>[];
+    for (final item in parsed) {
+      final id = item.trim();
+      if (allValidIds.contains(id) && seen.add(id)) {
+        out.add(id);
+        if (out.length >= maxActionCount) break;
+      }
+    }
+    return out.isEmpty ? defaultActions : List<String>.unmodifiable(out);
+  }
+
+  static List<String>? _extractRawList(Object? raw) {
+    if (raw == null) return null;
+    if (raw is List) {
+      return raw.map((e) => e.toString()).toList();
+    }
+    final str = raw.toString().trim();
+    if (str.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(str);
+      if (decoded is List) {
+        return decoded.map((e) => e.toString()).toList();
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Resolves the effective display/execution action IDs for a specific document location,
+  /// avoiding redundant actions (e.g. an already-archived item swaps `archive` -> `inbox`;
+  /// a trashed item swaps `trash` -> `inbox`), deduplicating cleanly.
+  static List<String> resolveForLocation(
+    List<String> configured,
+    String currentLocation,
+  ) {
+    final loc = currentLocation.trim().toLowerCase();
+    final out = <String>[];
+    final seen = <String>{};
+    for (final rawId in configured) {
+      String effective = rawId;
+      if (loc == 'archive' && rawId == archive) {
+        effective = inbox;
+      } else if (loc == 'trash' && rawId == trash) {
+        effective = inbox;
+      } else if (loc == 'trash' && rawId == archive) {
+        continue;
+      } else if (loc == 'new' && rawId == inbox) {
+        effective = later;
+      } else if (loc == 'later' && rawId == later) {
+        effective = inbox;
+      }
+      if (allValidIds.contains(effective) && seen.add(effective)) {
+        out.add(effective);
+      }
+    }
+    return out;
+  }
+}
+
 class DocumentMeta {
   final String id;
   final String? url;
@@ -905,6 +1012,23 @@ class AppSettings {
   final bool agentAutoVisual;
   final bool autoCleanArticleNoise;
   final List<String>? pinnedReaderActions;
+  final bool listSwipeEnabled;
+  final List<String> listSwipeActions;
+  final bool barkEnabled;
+  final String? barkServerUrl;
+  final String? barkDeviceKey;
+  final String barkGroup;
+  final bool barkIsArchive;
+  final bool barkNotifyBlogComplete;
+  final bool barkNotifyBlogError;
+  final bool barkNotifySyncError;
+  final bool barkNotifyInMobileForeground;
+  final String barkCompleteLevel;
+  final String barkCompleteSound;
+  final String barkErrorLevel;
+  final String barkErrorSound;
+  final String? barkIcon;
+  final String? barkCustomUrl;
 
   const AppSettings({
     this.readwiseToken,
@@ -979,6 +1103,23 @@ class AppSettings {
     this.agentAutoVisual = false,
     this.autoCleanArticleNoise = true,
     this.pinnedReaderActions,
+    this.listSwipeEnabled = true,
+    this.listSwipeActions = ArticleListSwipeActionIds.defaultActions,
+    this.barkEnabled = false,
+    this.barkServerUrl,
+    this.barkDeviceKey,
+    this.barkGroup = 'ReaderQ',
+    this.barkIsArchive = true,
+    this.barkNotifyBlogComplete = true,
+    this.barkNotifyBlogError = true,
+    this.barkNotifySyncError = true,
+    this.barkNotifyInMobileForeground = false,
+    this.barkCompleteLevel = 'active',
+    this.barkCompleteSound = 'minuet',
+    this.barkErrorLevel = 'timeSensitive',
+    this.barkErrorSound = 'alarm',
+    this.barkIcon,
+    this.barkCustomUrl,
   });
 
   List<String> resolvePinnedReaderActions({required bool isCompact}) {
@@ -1021,6 +1162,23 @@ class AppSettings {
     double? ttsSpeed,
     List<String>? pinnedReaderActions,
     bool clearPinnedReaderActions = false,
+    bool? listSwipeEnabled,
+    List<String>? listSwipeActions,
+    bool? barkEnabled,
+    String? barkServerUrl,
+    String? barkDeviceKey,
+    String? barkGroup,
+    bool? barkIsArchive,
+    bool? barkNotifyBlogComplete,
+    bool? barkNotifyBlogError,
+    bool? barkNotifySyncError,
+    bool? barkNotifyInMobileForeground,
+    String? barkCompleteLevel,
+    String? barkCompleteSound,
+    String? barkErrorLevel,
+    String? barkErrorSound,
+    String? barkIcon,
+    String? barkCustomUrl,
   }) {
     return AppSettings(
       readwiseToken: readwiseToken,
@@ -1099,6 +1257,25 @@ class AppSettings {
       pinnedReaderActions: clearPinnedReaderActions
           ? null
           : (pinnedReaderActions ?? this.pinnedReaderActions),
+      listSwipeEnabled: listSwipeEnabled ?? this.listSwipeEnabled,
+      listSwipeActions: listSwipeActions ?? this.listSwipeActions,
+      barkEnabled: barkEnabled ?? this.barkEnabled,
+      barkServerUrl: barkServerUrl ?? this.barkServerUrl,
+      barkDeviceKey: barkDeviceKey ?? this.barkDeviceKey,
+      barkGroup: barkGroup ?? this.barkGroup,
+      barkIsArchive: barkIsArchive ?? this.barkIsArchive,
+      barkNotifyBlogComplete:
+          barkNotifyBlogComplete ?? this.barkNotifyBlogComplete,
+      barkNotifyBlogError: barkNotifyBlogError ?? this.barkNotifyBlogError,
+      barkNotifySyncError: barkNotifySyncError ?? this.barkNotifySyncError,
+      barkNotifyInMobileForeground:
+          barkNotifyInMobileForeground ?? this.barkNotifyInMobileForeground,
+      barkCompleteLevel: barkCompleteLevel ?? this.barkCompleteLevel,
+      barkCompleteSound: barkCompleteSound ?? this.barkCompleteSound,
+      barkErrorLevel: barkErrorLevel ?? this.barkErrorLevel,
+      barkErrorSound: barkErrorSound ?? this.barkErrorSound,
+      barkIcon: barkIcon ?? this.barkIcon,
+      barkCustomUrl: barkCustomUrl ?? this.barkCustomUrl,
     );
   }
 
@@ -1200,6 +1377,46 @@ class AppSettings {
       pinnedReaderActions: ReaderTopBarActionIds.parseStoredJson(
         j['pinned_reader_actions'],
       ),
+      listSwipeEnabled: j['list_swipe_enabled'] != false &&
+          j['list_swipe_enabled'] != 'false',
+      listSwipeActions: ArticleListSwipeActionIds.parseStoredJson(
+        j['list_swipe_actions'],
+      ),
+      barkEnabled: j['bark_enabled'] == true || j['bark_enabled'] == 'true' || j['bark_enabled'] == '1',
+      barkServerUrl: j['bark_server_url'] as String?,
+      barkDeviceKey: j['bark_device_key'] as String?,
+      barkGroup: () {
+        final raw = (j['bark_group'] as String?)?.trim() ?? '';
+        return raw.isEmpty ? 'ReaderQ' : raw;
+      }(),
+      barkIsArchive: j['bark_is_archive'] != false &&
+          j['bark_is_archive'] != 'false' &&
+          j['bark_is_archive'] != '0',
+      barkNotifyBlogComplete: j['bark_notify_blog_complete'] != false &&
+          j['bark_notify_blog_complete'] != 'false' &&
+          j['bark_notify_blog_complete'] != '0',
+      barkNotifyBlogError: j['bark_notify_blog_error'] != false &&
+          j['bark_notify_blog_error'] != 'false' &&
+          j['bark_notify_blog_error'] != '0',
+      barkNotifySyncError: j['bark_notify_sync_error'] != false &&
+          j['bark_notify_sync_error'] != 'false' &&
+          j['bark_notify_sync_error'] != '0',
+      barkNotifyInMobileForeground:
+          j['bark_notify_in_mobile_foreground'] == true ||
+              j['bark_notify_in_mobile_foreground'] == 'true' ||
+              j['bark_notify_in_mobile_foreground'] == '1',
+      barkCompleteLevel: () {
+        final raw = (j['bark_complete_level'] as String?)?.trim() ?? '';
+        return raw.isEmpty ? 'active' : raw;
+      }(),
+      barkCompleteSound: (j['bark_complete_sound'] as String?) ?? 'minuet',
+      barkErrorLevel: () {
+        final raw = (j['bark_error_level'] as String?)?.trim() ?? '';
+        return raw.isEmpty ? 'timeSensitive' : raw;
+      }(),
+      barkErrorSound: (j['bark_error_sound'] as String?) ?? 'alarm',
+      barkIcon: j['bark_icon'] as String?,
+      barkCustomUrl: j['bark_custom_url'] as String?,
     );
   }
 }

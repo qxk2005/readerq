@@ -267,15 +267,28 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
         final maxBodyH = mq.size.height * 0.54;
         return StatefulBuilder(
           builder: (ctx, setDialogState) {
+            final enrichedQuote = enrichHighlightMarkdownWithDocumentImages(
+              hl,
+              openDocForContext,
+            );
+            final hasRichQuote =
+                highlightMarkdownNeedsRichRender(enrichedQuote);
+            final selectedAccentColor = colorChoices
+                    .where((c) => c.$1 == selectedColor)
+                    .firstOrNull
+                    ?.$2 ??
+                palette.accent;
             return Padding(
               padding: duoSafe,
               child: ShadDialog(
               title: const Text('编辑划线与批注'),
-              description: Text(
-                hl.text,
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-              ),
+              description: hasRichQuote
+                  ? null
+                  : Text(
+                      hl.text,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                    ),
               actions: [
                 ShadButton.outline(
                   onPressed: () => Navigator.of(ctx).pop(false),
@@ -286,91 +299,129 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
                   child: const Text('保存修改'),
                 ),
               ],
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxHeight: maxBodyH.clamp(220.0, 480.0),
-                ),
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '标记颜色',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          color: palette.textSecondary,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 10,
-                        children: colorChoices.map((c) {
-                          final isSelected = selectedColor == c.$1;
-                          return Tooltip(
-                            message: c.$3,
-                            child: GestureDetector(
-                              onTap: () =>
-                                  setDialogState(() => selectedColor = c.$1),
-                              child: AnimatedContainer(
-                                duration: const Duration(milliseconds: 120),
-                                width: 28,
-                                height: 28,
-                                decoration: BoxDecoration(
-                                  color: c.$2,
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
-                                    color: isSelected
-                                        ? palette.textPrimary
-                                        : Colors.transparent,
-                                    width: 2.4,
-                                  ),
+              child: Material(
+                type: MaterialType.transparency,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: maxBodyH.clamp(220.0, 480.0),
+                  ),
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (hasRichQuote) ...[
+                          Container(
+                            width: double.infinity,
+                            constraints: const BoxConstraints(maxHeight: 200),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 11,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color:
+                                  palette.surfaceElevated.withValues(alpha: 0.65),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border(
+                                left: BorderSide(
+                                  color: selectedAccentColor,
+                                  width: 3.5,
                                 ),
-                                child: isSelected
-                                    ? const Icon(
-                                        LucideIcons.check,
-                                        size: 14,
-                                        color: Colors.white,
-                                      )
-                                    : null,
                               ),
                             ),
-                          );
-                        }).toList(),
-                      ),
-                      const SizedBox(height: 14),
-                      Text(
-                        '读书批注',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          color: palette.textSecondary,
+                            child: SingleChildScrollView(
+                              child: NativeMarkdownView(
+                                markdown: enrichedQuote,
+                                palette: palette,
+                                baseFontSize: 12.6,
+                                lineHeight: 1.48,
+                                selectable: false,
+                                sourceUrl: openDocForContext?.meta.sourceUrl ??
+                                    openDocForContext?.meta.url ??
+                                    hl.sourceUrl,
+                                maxImageHeight: 140,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                        ],
+                        Text(
+                          '标记颜色',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: palette.textSecondary,
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 6),
-                      ShadInput(
-                        controller: noteCtrl,
-                        minLines: 2,
-                        maxLines: 4,
-                        placeholder: const Text('写下你的思考、联想或启发...'),
-                      ),
-                      const SizedBox(height: 12),
-                      Text(
-                        '标签胶囊（点选推荐、输入自动补全或回车新建）',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          color: palette.textSecondary,
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 10,
+                          children: colorChoices.map((c) {
+                            final isSelected = selectedColor == c.$1;
+                            return Tooltip(
+                              message: c.$3,
+                              child: GestureDetector(
+                                onTap: () =>
+                                    setDialogState(() => selectedColor = c.$1),
+                                child: AnimatedContainer(
+                                  duration: const Duration(milliseconds: 120),
+                                  width: 28,
+                                  height: 28,
+                                  decoration: BoxDecoration(
+                                    color: c.$2,
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: isSelected
+                                          ? palette.textPrimary
+                                          : Colors.transparent,
+                                      width: 2.4,
+                                    ),
+                                  ),
+                                  child: isSelected
+                                      ? const Icon(
+                                          LucideIcons.check,
+                                          size: 14,
+                                          color: Colors.white,
+                                        )
+                                      : null,
+                                ),
+                              ),
+                            );
+                          }).toList(),
                         ),
-                      ),
-                      const SizedBox(height: 6),
-                      TagCapsuleEditor(
-                        controller: tagCapsuleCtrl,
-                        contextTags: contextTags,
-                      ),
-                    ],
+                        const SizedBox(height: 14),
+                        Text(
+                          '读书批注',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: palette.textSecondary,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        ShadInput(
+                          controller: noteCtrl,
+                          minLines: 2,
+                          maxLines: 4,
+                          placeholder: const Text('写下你的思考、联想或启发...'),
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          '标签胶囊（点选推荐、输入自动补全或回车新建）',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: palette.textSecondary,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        TagCapsuleEditor(
+                          controller: tagCapsuleCtrl,
+                          contextTags: contextTags,
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -1526,7 +1577,7 @@ class _InspectorHighlightCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final barCol = _barColor(hl.color);
     final renderedMarkdown = enrichHighlightMarkdownWithDocumentImages(hl, doc);
-    final hasImage = renderedMarkdown.contains('![');
+    final hasRichMarkdown = highlightMarkdownNeedsRichRender(renderedMarkdown);
     final displayTags = hl.displayTags;
 
     return AnimatedContainer(
@@ -1623,7 +1674,7 @@ class _InspectorHighlightCard extends StatelessWidget {
                       ),
                       const SizedBox(height: 5),
                     ],
-                    if (hasImage)
+                    if (hasRichMarkdown)
                       NativeMarkdownView(
                         markdown: renderedMarkdown,
                         palette: palette,

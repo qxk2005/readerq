@@ -1561,6 +1561,13 @@ pub fn query_documents(conn: &Connection, q: &DocumentQuery) -> Result<Vec<Docum
     Ok(out)
 }
 
+const WORK_TOPIC_DOCUMENT_COLUMNS: &str =
+    "d.id, d.url, d.source_url, d.title, d.author, d.source, d.category, d.location,
+     d.site_name, d.word_count, d.reading_time, d.created_at, d.updated_at,
+     d.published_date, d.summary, d.notes, d.image_url, d.parent_id,
+     d.reading_progress, d.last_activity_at, d.highlights_count,
+     d.has_body, d.has_blog, d.has_subtitles, d.tags_csv, d.last_highlighted_at";
+
 /// Cross-device deterministic candidate lookup for Work/Research Topic recommendations:
 /// matches ONLY pure cloud metadata (`title`, `summary`, `tags_csv`) — NEVER locally downloaded
 /// body FTS or device-local `last_activity_at` — and orders strictly by canonical cloud
@@ -1571,12 +1578,6 @@ pub fn query_work_topic_candidates(
     location_filter: Option<&str>,
     limit: usize,
 ) -> Result<Vec<DocumentMeta>> {
-    let base_cols = "d.id, d.url, d.source_url, d.title, d.author, d.source, d.category, d.location,
-                     d.site_name, d.word_count, d.reading_time, d.created_at, d.updated_at,
-                     d.published_date, d.summary, d.notes, d.image_url, d.parent_id,
-                     d.reading_progress, d.last_activity_at, d.highlights_count,
-                     d.has_body, d.has_blog, d.has_subtitles, d.tags_csv, d.last_highlighted_at";
-
     let mut where_clauses = vec!["d.parent_id IS NULL".to_string(), "d.title != ''".to_string()];
     let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -1603,7 +1604,7 @@ pub fn query_work_topic_candidates(
     let lim_idx = bind_values.len();
 
     let sql = format!(
-        "SELECT {base_cols}
+        "SELECT {WORK_TOPIC_DOCUMENT_COLUMNS}
          FROM documents_meta d
          WHERE {}
          ORDER BY COALESCE(NULLIF(d.published_date, ''), NULLIF(d.saved_at, ''), NULLIF(d.created_at, ''), '') DESC, d.id DESC
@@ -1618,6 +1619,28 @@ pub fn query_work_topic_candidates(
         out.push(r?);
     }
     Ok(out)
+}
+
+pub fn query_work_topic_resonances(
+    conn: &Connection,
+    profile_hash: &str,
+) -> Result<Vec<(DocumentMeta, i64, Vec<String>)>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {WORK_TOPIC_DOCUMENT_COLUMNS}, i.relevance_score, i.matched_topics_json
+         FROM doc_work_insights i JOIN documents_meta d ON d.id = i.document_id
+         WHERE i.profile_hash = ?1 AND i.relevance_score >= 20
+           AND d.parent_id IS NULL AND d.title != ''
+           AND d.location NOT IN ('trash', 'archive')"
+    ))?;
+    let rows = stmt.query_map([profile_hash], |row| {
+        let topics: String = row.get(27)?;
+        Ok((
+            row_to_doc_meta(row)?,
+            row.get(26)?,
+            serde_json::from_str(&topics).unwrap_or_default(),
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn row_to_doc_meta(row: &rusqlite::Row) -> rusqlite::Result<DocumentMeta> {
@@ -2951,6 +2974,77 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
             .unwrap_or(true),
         pinned_reader_actions: map
             .get("pinned_reader_actions")
+            .cloned()
+            .filter(|s| !s.trim().is_empty()),
+        list_swipe_enabled: map
+            .get("list_swipe_enabled")
+            .map(|s| s != "false")
+            .unwrap_or(true),
+        list_swipe_actions: map
+            .get("list_swipe_actions")
+            .cloned()
+            .filter(|s| !s.trim().is_empty()),
+        bark_enabled: map
+            .get("bark_enabled")
+            .map(|s| s == "true" || s == "1")
+            .unwrap_or(false),
+        bark_server_url: map
+            .get("bark_server_url")
+            .cloned()
+            .filter(|s| !s.trim().is_empty()),
+        bark_device_key: map
+            .get("bark_device_key")
+            .cloned()
+            .filter(|s| !s.trim().is_empty()),
+        bark_group: map
+            .get("bark_group")
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "ReaderQ".to_string()),
+        bark_is_archive: map
+            .get("bark_is_archive")
+            .map(|s| s != "false" && s != "0")
+            .unwrap_or(true),
+        bark_notify_blog_complete: map
+            .get("bark_notify_blog_complete")
+            .map(|s| s != "false" && s != "0")
+            .unwrap_or(true),
+        bark_notify_blog_error: map
+            .get("bark_notify_blog_error")
+            .map(|s| s != "false" && s != "0")
+            .unwrap_or(true),
+        bark_notify_sync_error: map
+            .get("bark_notify_sync_error")
+            .map(|s| s != "false" && s != "0")
+            .unwrap_or(true),
+        bark_notify_in_mobile_foreground: map
+            .get("bark_notify_in_mobile_foreground")
+            .map(|s| s == "true" || s == "1")
+            .unwrap_or(false),
+        bark_complete_level: map
+            .get("bark_complete_level")
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "active".to_string()),
+        bark_complete_sound: map
+            .get("bark_complete_sound")
+            .cloned()
+            .unwrap_or_else(|| "minuet".to_string()),
+        bark_error_level: map
+            .get("bark_error_level")
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "timeSensitive".to_string()),
+        bark_error_sound: map
+            .get("bark_error_sound")
+            .cloned()
+            .unwrap_or_else(|| "alarm".to_string()),
+        bark_icon: map
+            .get("bark_icon")
+            .cloned()
+            .filter(|s| !s.trim().is_empty()),
+        bark_custom_url: map
+            .get("bark_custom_url")
             .cloned()
             .filter(|s| !s.trim().is_empty()),
     })

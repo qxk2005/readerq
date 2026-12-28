@@ -17,6 +17,137 @@ import 'agent_visual_card.dart' show showSafeReaderToast;
 /// Notifies Home Feed & Reading Pane whenever WorkTopics are updated.
 final workTopicsVersionProvider = StateProvider<int>((ref) => 0);
 
+typedef WorkRadarTopicArticles = ({
+  WorkTopicModel topic,
+  List<WorkRecommendationModel> articles,
+});
+
+final workRadarTopicIdProvider = StateProvider<String?>((ref) => null);
+
+final workRadarRecommendationsProvider =
+    FutureProvider<List<WorkRadarTopicArticles>>((ref) async {
+  ref.watch(workTopicsVersionProvider);
+  ref.watch(libraryRefreshTickProvider);
+  await ref.watch(coreBootstrapProvider.future);
+  if (!ReaderQCoreBridge.instance.isInitialized) return const [];
+  final raw = await ReaderQCoreBridge.instance.call(
+    'browse_work_topic_articles',
+    {'limit_per_topic': 24},
+  ) as List<dynamic>;
+  return raw.cast<Map<String, dynamic>>().map((entry) {
+    final articles = (entry['articles'] as List<dynamic>)
+        .cast<Map<String, dynamic>>()
+        .map(WorkRecommendationModel.fromJson)
+        .toList();
+    return (
+      topic: WorkTopicModel.fromJson(entry['topic'] as Map<String, dynamic>),
+      articles: articles,
+    );
+  }).toList();
+});
+
+String? activeWorkRadarTopicId(
+  List<WorkRadarTopicArticles> groups,
+  String? topicId,
+) =>
+    groups.any((group) => group.topic.id == topicId) ? topicId : null;
+
+Iterable<WorkRecommendationModel> workRadarArticles(
+  List<WorkRadarTopicArticles> groups,
+  String? topicId,
+) sync* {
+  if (topicId != null) {
+    final group = groups.where((group) => group.topic.id == topicId).firstOrNull;
+    if (group != null) yield* group.articles;
+    return;
+  }
+
+  // Give each topic a turn in the overview. An article may appear in multiple
+  // topic lists, but only takes up one slot in the overview.
+  final queues = groups.map((group) => group.articles.iterator).toList();
+  final seen = <String>{};
+  while (queues.isNotEmpty) {
+    final remaining = <Iterator<WorkRecommendationModel>>[];
+    for (final queue in queues) {
+      while (queue.moveNext()) {
+        if (!seen.add(queue.current.document.id)) continue;
+        remaining.add(queue);
+        yield queue.current;
+        break;
+      }
+    }
+    queues
+      ..clear()
+      ..addAll(remaining);
+  }
+}
+
+class WorkRadarTopicPicker extends ConsumerWidget {
+  final List<WorkRadarTopicArticles> groups;
+
+  const WorkRadarTopicPicker({super.key, required this.groups});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final palette = ref.watch(paletteProvider);
+    final current = activeWorkRadarTopicId(
+      groups,
+      ref.watch(workRadarTopicIdProvider),
+    );
+    final currentGroup =
+        groups.where((group) => group.topic.id == current).firstOrNull;
+    return PopupMenuButton<String>(
+      key: const ValueKey('work_radar_topic_picker'),
+      tooltip: '切换课题',
+      position: PopupMenuPosition.under,
+      initialValue: current ?? '',
+      onSelected: (id) =>
+          ref.read(workRadarTopicIdProvider.notifier).state =
+              id.isEmpty ? null : id,
+      itemBuilder: (context) => [
+        CheckedPopupMenuItem(
+          value: '',
+          checked: current == null,
+          child: const Text('全部课题'),
+        ),
+        for (final group in groups)
+          CheckedPopupMenuItem(
+            value: group.topic.id,
+            checked: current == group.topic.id,
+            child: Text(group.topic.title),
+          ),
+      ],
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: palette.surfaceElevated,
+          border: Border.all(color: palette.border),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: Text(
+                currentGroup?.topic.title ?? '全部课题',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: palette.textPrimary,
+                ),
+              ),
+            ),
+            const SizedBox(width: 5),
+            Icon(LucideIcons.chevronDown, size: 14, color: palette.accent),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 /// Lightweight count of active WorkTopics for the circular museum header indicator dot.
 final activeWorkTopicCountProvider = FutureProvider<int>((ref) async {
   ref.watch(workTopicsVersionProvider);
@@ -714,49 +845,7 @@ class WorkRadarHomeStrip extends ConsumerStatefulWidget {
 }
 
 class _WorkRadarHomeStripState extends ConsumerState<WorkRadarHomeStrip> {
-  List<WorkTopicModel> _topics = const [];
-  List<WorkRecommendationModel> _recs = const [];
   bool _didIdleAutoCheck = false;
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _reloadRadar();
-    });
-  }
-
-  Future<void> _reloadRadar() async {
-    if (!ReaderQCoreBridge.instance.isInitialized) return;
-    try {
-      final tRaw = await ReaderQCoreBridge.instance.call(
-        'list_work_topics',
-        {'active_only': true},
-      ) as List<dynamic>;
-      final rRaw = await ReaderQCoreBridge.instance.call(
-        'recommend_work_articles',
-        {'limit': 6},
-      ) as List<dynamic>;
-      if (!mounted) return;
-      final topics = tRaw
-          .map((e) => WorkTopicModel.fromJson(e as Map<String, dynamic>))
-          .toList();
-      final recs = rRaw
-          .map((e) =>
-              WorkRecommendationModel.fromJson(e as Map<String, dynamic>))
-          .toList();
-      setState(() {
-        _topics = topics;
-        _recs = recs;
-      });
-
-      // Trigger polite idle incremental check once per app session (respects cooldown in Rust!)
-      if (!_didIdleAutoCheck && topics.isEmpty) {
-        _didIdleAutoCheck = true;
-        unawaited(_silentIdleRefresh());
-      }
-    } catch (_) {}
-  }
 
   Future<void> _silentIdleRefresh() async {
     try {
@@ -765,22 +854,29 @@ class _WorkRadarHomeStripState extends ConsumerState<WorkRadarHomeStrip> {
         {'force': false},
       );
       await task.result;
-      if (mounted) {
-        await _reloadRadar();
-      }
+      if (mounted) ref.invalidate(workRadarRecommendationsProvider);
     } catch (_) {}
   }
 
   @override
   Widget build(BuildContext context) {
     final palette = ref.watch(paletteProvider);
-    ref.listen<int>(workTopicsVersionProvider, (_, __) => _reloadRadar());
-    ref.listen<int>(libraryRefreshTickProvider, (_, __) => _reloadRadar());
-
-    // Ultra-pure gallery mode: zero visual obstruction when no active matches exist!
-    if (_recs.isEmpty) {
-      return const SizedBox.shrink();
+    final radar = ref.watch(workRadarRecommendationsProvider);
+    final groups = radar.valueOrNull ?? const <WorkRadarTopicArticles>[];
+    if (!_didIdleAutoCheck &&
+        radar.hasValue &&
+        groups.isEmpty &&
+        ReaderQCoreBridge.instance.isInitialized) {
+      _didIdleAutoCheck = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_silentIdleRefresh());
+      });
     }
+    if (groups.isEmpty) return const SizedBox.shrink();
+
+    final topicId =
+        activeWorkRadarTopicId(groups, ref.watch(workRadarTopicIdProvider));
+    final recommendations = workRadarArticles(groups, topicId).take(6).toList();
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 10),
@@ -795,7 +891,7 @@ class _WorkRadarHomeStripState extends ConsumerState<WorkRadarHomeStrip> {
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    '课题严选 · ${_recs.length} 篇高共鸣待读',
+                    '课题严选 · ${recommendations.length} 篇高共鸣待读',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
@@ -812,7 +908,7 @@ class _WorkRadarHomeStripState extends ConsumerState<WorkRadarHomeStrip> {
                     padding:
                         const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                     child: Text(
-                      '管理课题 (${_topics.length}) ›',
+                      '管理课题 (${groups.length}) ›',
                       style: TextStyle(
                         fontSize: 11.8,
                         fontWeight: FontWeight.w700,
@@ -825,94 +921,112 @@ class _WorkRadarHomeStripState extends ConsumerState<WorkRadarHomeStrip> {
             ),
           ),
           const SizedBox(height: 8),
-          SizedBox(
-            height: 106,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              itemCount: _recs.length,
-              separatorBuilder: (_, __) => const SizedBox(width: 10),
-              itemBuilder: (context, idx) {
-                final r = _recs[idx];
-                return SizedBox(
-                  width: 248,
-                  child: FrostedGlassSurface(
-                    palette: palette,
-                    blurSigma: 20,
-                    opacityBoost: 0.04,
-                    borderRadius: BorderRadius.circular(14),
-                    child: InkWell(
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: WorkRadarTopicPicker(groups: groups),
+          ),
+          const SizedBox(height: 8),
+          if (recommendations.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+              child: Text(
+                '此课题暂无严选待读文章',
+                style: TextStyle(fontSize: 12, color: palette.textSecondary),
+              ),
+            )
+          else
+            SizedBox(
+              height: 106,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: recommendations.length,
+                separatorBuilder: (_, __) => const SizedBox(width: 10),
+                itemBuilder: (context, idx) {
+                  final r = recommendations[idx];
+                  return SizedBox(
+                    width: 248,
+                    child: FrostedGlassSurface(
+                      palette: palette,
+                      blurSigma: 20,
+                      opacityBoost: 0.04,
                       borderRadius: BorderRadius.circular(14),
-                      onTap: () => widget.onOpenDocument(r.document),
-                      child: Padding(
-                        padding: const EdgeInsets.all(11),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 6, vertical: 1.5),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFF10B981)
-                                        .withValues(alpha: 0.16),
-                                    borderRadius: BorderRadius.circular(6),
-                                  ),
-                                  child: Text(
-                                    '${r.score}%',
-                                    style: const TextStyle(
-                                      fontSize: 10.5,
-                                      fontWeight: FontWeight.w800,
-                                      color: Color(0xFF059669),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(14),
+                        onTap: () {
+                          ref.read(workRadarTopicIdProvider.notifier).state =
+                              r.matchedTopicId;
+                          widget.onOpenDocument(r.document);
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.all(11),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 6, vertical: 1.5),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF10B981)
+                                          .withValues(alpha: 0.16),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      '${r.score}%',
+                                      style: const TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w800,
+                                        color: Color(0xFF059669),
+                                      ),
                                     ),
                                   ),
-                                ),
-                                const SizedBox(width: 6),
-                                Expanded(
-                                  child: Text(
-                                    r.matchedTopicTitle,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w600,
-                                      color: palette.accent,
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      r.matchedTopicTitle,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                        color: palette.accent,
+                                      ),
                                     ),
                                   ),
+                                ],
+                              ),
+                              const SizedBox(height: 5),
+                              Text(
+                                r.document.title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12.8,
+                                  fontWeight: FontWeight.w700,
+                                  height: 1.28,
+                                  color: palette.textPrimary,
                                 ),
-                              ],
-                            ),
-                            const SizedBox(height: 5),
-                            Text(
-                              r.document.title,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12.8,
-                                fontWeight: FontWeight.w700,
-                                height: 1.28,
-                                color: palette.textPrimary,
                               ),
-                            ),
-                            const Spacer(),
-                            Text(
-                              r.reason,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 10.8,
-                                color: palette.textSecondary,
+                              const Spacer(),
+                              Text(
+                                r.reason,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 10.8,
+                                  color: palette.textSecondary,
+                                ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                );
-              },
+                  );
+                },
+              ),
             ),
-          ),
         ],
       ),
     );

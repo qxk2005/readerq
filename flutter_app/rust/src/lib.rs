@@ -3,6 +3,7 @@ pub mod agent_image;
 pub mod agent_quest;
 pub mod agent_rag;
 pub mod agent_store;
+pub mod bark_notifier;
 pub mod compression;
 pub mod db;
 pub mod fsrs_zen;
@@ -326,6 +327,12 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
             let limit = payload.get("limit").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
             return with_read_conn(db_path, |conn| {
                 Ok(ok_json(work_context::recommend_work_articles(conn, loc, limit)?))
+            });
+        }
+        "browse_work_topic_articles" => {
+            let limit = payload.get("limit_per_topic").and_then(|v| v.as_u64()).unwrap_or(24);
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(work_context::browse_work_topic_articles(conn, limit.clamp(1, 80) as usize)?))
             });
         }
         _ => {}
@@ -784,6 +791,13 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
             });
             Ok(ok_json(get_settings(&conn)?))
         }
+        "set_client_runtime_state" => {
+            let is_fg = payload.get("is_foreground").and_then(|v| v.as_bool());
+            let platform = payload.get("platform").and_then(|v| v.as_str());
+            let device_name = payload.get("device_name").and_then(|v| v.as_str());
+            bark_notifier::set_client_runtime_state(is_fg, platform, device_name);
+            Ok(ok_json(true))
+        }
         "upsert_work_topic" => {
             let now = chrono::Utc::now().to_rfc3339();
             let id = payload
@@ -980,11 +994,28 @@ async fn dispatch_async(
                 .get("is_desktop")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            sync_ai::run_readwise_sync(&db_path, full, is_desktop, cancel, |prog| {
+            let started = std::time::Instant::now();
+            match sync_ai::run_readwise_sync(&db_path, full, is_desktop, cancel, |prog| {
                 let evt = json!({ "event": "progress", "data": prog }).to_string();
                 callback(request_id, 0, to_c_char(evt));
             })
             .await
+            {
+                Ok(v) => {
+                    bark_notifier::record_sync_recovery("sync_readwise");
+                    Ok(v)
+                }
+                Err(e) => {
+                    bark_notifier::spawn_sync_error(
+                        db_path.clone(),
+                        "Readwise 同步".to_string(),
+                        "sync_readwise".to_string(),
+                        e.to_string(),
+                        started.elapsed().as_secs_f64(),
+                    );
+                    Err(e)
+                }
+            }
         }
         "probe_cloud_sync_diff" => sync_ai::probe_cloud_sync_diff(&db_path).await,
         "fetch_feed_page" => {
@@ -1019,29 +1050,80 @@ async fn dispatch_async(
                 .get("download_bodies")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            sync_ai::sync_bucket_offline(&db_path, &bucket, download_bodies, cancel, |prog| {
+            let started = std::time::Instant::now();
+            match sync_ai::sync_bucket_offline(&db_path, &bucket, download_bodies, cancel, |prog| {
                 let evt = json!({ "event": "progress", "data": prog }).to_string();
                 callback(request_id, 0, to_c_char(evt));
             })
             .await
+            {
+                Ok(v) => {
+                    bark_notifier::record_sync_recovery("sync_bucket_offline");
+                    Ok(v)
+                }
+                Err(e) => {
+                    bark_notifier::spawn_sync_error(
+                        db_path.clone(),
+                        format!("离线分桶({bucket})同步"),
+                        "sync_bucket_offline".to_string(),
+                        e.to_string(),
+                        started.elapsed().as_secs_f64(),
+                    );
+                    Err(e)
+                }
+            }
         }
         "ensure_enabled_offline_buckets" => {
             let is_desktop = payload
                 .get("is_desktop")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            sync_ai::ensure_enabled_offline_buckets(&db_path, is_desktop, cancel, |prog| {
+            let started = std::time::Instant::now();
+            match sync_ai::ensure_enabled_offline_buckets(&db_path, is_desktop, cancel, |prog| {
                 let evt = json!({ "event": "progress", "data": prog }).to_string();
                 callback(request_id, 0, to_c_char(evt));
             })
             .await
+            {
+                Ok(v) => {
+                    bark_notifier::record_sync_recovery("ensure_offline_buckets");
+                    Ok(v)
+                }
+                Err(e) => {
+                    bark_notifier::spawn_sync_error(
+                        db_path.clone(),
+                        "离线全文后台同步".to_string(),
+                        "ensure_offline_buckets".to_string(),
+                        e.to_string(),
+                        started.elapsed().as_secs_f64(),
+                    );
+                    Err(e)
+                }
+            }
         }
         "sync_highlights_backfill" => {
-            sync_ai::sync_highlights_backfill(&db_path, cancel, |prog| {
+            let started = std::time::Instant::now();
+            match sync_ai::sync_highlights_backfill(&db_path, cancel, |prog| {
                 let evt = json!({ "event": "progress", "data": prog }).to_string();
                 callback(request_id, 0, to_c_char(evt));
             })
             .await
+            {
+                Ok(v) => {
+                    bark_notifier::record_sync_recovery("sync_highlights");
+                    Ok(v)
+                }
+                Err(e) => {
+                    bark_notifier::spawn_sync_error(
+                        db_path.clone(),
+                        "高亮回填同步".to_string(),
+                        "sync_highlights".to_string(),
+                        e.to_string(),
+                        started.elapsed().as_secs_f64(),
+                    );
+                    Err(e)
+                }
+            }
         }
         "fetch_document_body" => {
             let doc_id = payload
@@ -1143,6 +1225,7 @@ async fn dispatch_async(
             Ok(data)
         }
         "stream_ai_blog" => {
+            let started = std::time::Instant::now();
             let doc_id = payload
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -1157,10 +1240,21 @@ async fn dispatch_async(
                     load_subtitles(&conn, &doc_id)?,
                 )
             };
-            let api_key = settings
-                .openai_api_key
-                .as_deref()
-                .ok_or_else(|| anyhow!("请先在设置中配置 AI API Key"))?;
+            let doc_title = full_doc.meta.title.clone();
+            let api_key = match settings.openai_api_key.as_deref() {
+                Some(k) => k,
+                None => {
+                    let err = anyhow!("请先在设置中配置 AI API Key");
+                    bark_notifier::spawn_ai_blog_error(
+                        db_path.clone(),
+                        doc_id.clone(),
+                        doc_title,
+                        err.to_string(),
+                        started.elapsed().as_secs_f64(),
+                    );
+                    return Err(err);
+                }
+            };
             let base_url = settings
                 .openai_base_url
                 .as_deref()
@@ -1189,8 +1283,21 @@ async fn dispatch_async(
                 full_doc.meta.title, source_material
             );
 
-            let ai_client = oss_vault::build_ai_http_client()?;
-            let md = sync_ai::stream_openai_completion(
+            let ai_client = match oss_vault::build_ai_http_client() {
+                Ok(c) => c,
+                Err(e) => {
+                    bark_notifier::spawn_ai_blog_error(
+                        db_path.clone(),
+                        doc_id.clone(),
+                        doc_title,
+                        e.to_string(),
+                        started.elapsed().as_secs_f64(),
+                    );
+                    return Err(e);
+                }
+            };
+            let cancel_check = cancel.clone();
+            let md = match sync_ai::stream_openai_completion(
                 &ai_client,
                 base_url,
                 api_key,
@@ -1204,18 +1311,49 @@ async fn dispatch_async(
                     callback(request_id, 0, to_c_char(evt));
                 },
             )
-            .await?;
+            .await
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    if !cancel_check.load(Ordering::Relaxed)
+                        && !bark_notifier::is_cancelled_error(&e.to_string())
+                    {
+                        bark_notifier::spawn_ai_blog_error(
+                            db_path.clone(),
+                            doc_id.clone(),
+                            doc_title,
+                            e.to_string(),
+                            started.elapsed().as_secs_f64(),
+                        );
+                    }
+                    return Err(e);
+                }
+            };
 
             // Save to cold store AND sync to OSS if configured!
             {
                 let conn = open_db(&db_path)?;
                 save_cold_asset(&conn, &doc_id, None, Some(&md), None)?;
             }
+            let mut oss_synced = false;
             if let Ok(cfg) = oss_config_from_settings(&settings) {
                 if let Ok(oss_client) = build_http_client() {
-                    let _ = push_doc_assets_to_oss(&oss_client, &cfg, &doc_id, Some(&md), None).await;
+                    if push_doc_assets_to_oss(&oss_client, &cfg, &doc_id, Some(&md), None)
+                        .await
+                        .is_ok()
+                    {
+                        oss_synced = true;
+                    }
                 }
             }
+            bark_notifier::spawn_ai_blog_complete(
+                db_path.clone(),
+                doc_id.clone(),
+                doc_title,
+                md.chars().count(),
+                started.elapsed().as_secs_f64(),
+                oss_synced,
+            );
             let conn = open_db(&db_path)?;
             Ok(serde_json::to_value(get_document_full(&conn, &doc_id)?)?)
         }
@@ -1457,13 +1595,41 @@ async fn dispatch_async(
             oss_vault::test_oss_connection(&client, &cfg).await
         }
         "sync_oss_cloud" => {
+            let started = std::time::Instant::now();
             let (settings, local_prof) = {
                 let conn = open_db(&db_path)?;
                 (get_settings(&conn)?, export_local_cloud_profile(&conn)?)
             };
-            let cfg = oss_config_from_settings(&settings)?;
+            let cfg = match oss_config_from_settings(&settings) {
+                Ok(c) => c,
+                Err(e) => {
+                    bark_notifier::spawn_sync_error(
+                        db_path.clone(),
+                        "阿里云 OSS 云端同步".to_string(),
+                        "sync_oss_cloud".to_string(),
+                        e.to_string(),
+                        started.elapsed().as_secs_f64(),
+                    );
+                    return Err(e);
+                }
+            };
             let client = build_http_client()?;
-            let merged = sync_profile_with_oss(&client, &cfg, &local_prof).await?;
+            let merged = match sync_profile_with_oss(&client, &cfg, &local_prof).await {
+                Ok(m) => {
+                    bark_notifier::record_sync_recovery("sync_oss_cloud");
+                    m
+                }
+                Err(e) => {
+                    bark_notifier::spawn_sync_error(
+                        db_path.clone(),
+                        "阿里云 OSS 云端同步".to_string(),
+                        "sync_oss_cloud".to_string(),
+                        e.to_string(),
+                        started.elapsed().as_secs_f64(),
+                    );
+                    return Err(e);
+                }
+            };
             let updated_settings = {
                 let mut conn = open_db(&db_path)?;
                 apply_merged_profile_to_db(&mut conn, &merged)?;
@@ -1475,6 +1641,9 @@ async fn dispatch_async(
                 "updated_at": merged.updated_at,
                 "settings": updated_settings
             }))
+        }
+        "test_bark_notification" => {
+            bark_notifier::test_bark_notification(&db_path, &payload).await
         }
         "push_encrypted_vault" => {
             let password = payload
@@ -1540,6 +1709,7 @@ async fn dispatch_async(
             Ok(json!({ "oss_url": oss_url }))
         }
         "flush_outbox" => {
+            let started = std::time::Instant::now();
             let settings = {
                 let conn = open_db(&db_path)?;
                 get_settings(&conn)?
@@ -1547,22 +1717,49 @@ async fn dispatch_async(
             let client = build_http_client()?;
             let mut flushed = 0usize;
             if let Some(token) = settings.readwise_token.as_deref().filter(|t| !t.trim().is_empty()) {
-                flushed = sync_ai::flush_outbox_mutations(&db_path, &client, token).await.unwrap_or(0);
+                match sync_ai::flush_outbox_mutations(&db_path, &client, token).await {
+                    Ok(n) => {
+                        bark_notifier::record_sync_recovery("flush_outbox");
+                        flushed = n;
+                    }
+                    Err(e) => {
+                        bark_notifier::spawn_sync_error(
+                            db_path.clone(),
+                            "离线变更队列同步".to_string(),
+                            "flush_outbox".to_string(),
+                            e.to_string(),
+                            started.elapsed().as_secs_f64(),
+                        );
+                    }
+                }
             }
             if let Ok(oss_cfg) = oss_config_from_settings(&settings) {
                 let local_prof = {
                     let conn = open_db(&db_path)?;
                     export_local_cloud_profile(&conn)?
                 };
-                if let Ok(merged) = sync_profile_with_oss(&client, &oss_cfg, &local_prof).await {
-                    if let Ok(mut conn) = open_db(&db_path) {
-                        let _ = apply_merged_profile_to_db(&mut conn, &merged);
+                match sync_profile_with_oss(&client, &oss_cfg, &local_prof).await {
+                    Ok(merged) => {
+                        bark_notifier::record_sync_recovery("sync_oss_cloud");
+                        if let Ok(mut conn) = open_db(&db_path) {
+                            let _ = apply_merged_profile_to_db(&mut conn, &merged);
+                        }
+                    }
+                    Err(e) => {
+                        bark_notifier::spawn_sync_error(
+                            db_path.clone(),
+                            "阿里云 OSS 云端同步".to_string(),
+                            "sync_oss_cloud".to_string(),
+                            e.to_string(),
+                            started.elapsed().as_secs_f64(),
+                        );
                     }
                 }
             }
             Ok(json!({ "flushed": flushed }))
         }
         "sync_realtime_state" => {
+            let started = std::time::Instant::now();
             let settings = {
                 let conn = open_db(&db_path)?;
                 get_settings(&conn)?
@@ -1570,8 +1767,20 @@ async fn dispatch_async(
             let client = build_http_client()?;
             let mut rw_res = json!({ "flushed": 0, "updated_docs": 0 });
             if let Some(token) = settings.readwise_token.as_deref().filter(|t| !t.trim().is_empty()) {
-                if let Ok(val) = sync_ai::sync_realtime_readwise_delta(&db_path, &client, token).await {
-                    rw_res = val;
+                match sync_ai::sync_realtime_readwise_delta(&db_path, &client, token).await {
+                    Ok(val) => {
+                        bark_notifier::record_sync_recovery("sync_realtime_state");
+                        rw_res = val;
+                    }
+                    Err(e) => {
+                        bark_notifier::spawn_sync_error(
+                            db_path.clone(),
+                            "Readwise 后台增量同步".to_string(),
+                            "sync_realtime_state".to_string(),
+                            e.to_string(),
+                            started.elapsed().as_secs_f64(),
+                        );
+                    }
                 }
             }
             if let Ok(oss_cfg) = oss_config_from_settings(&settings) {
@@ -1579,9 +1788,21 @@ async fn dispatch_async(
                     let conn = open_db(&db_path)?;
                     export_local_cloud_profile(&conn)?
                 };
-                if let Ok(merged) = sync_profile_with_oss(&client, &oss_cfg, &local_prof).await {
-                    if let Ok(mut conn) = open_db(&db_path) {
-                        let _ = apply_merged_profile_to_db(&mut conn, &merged);
+                match sync_profile_with_oss(&client, &oss_cfg, &local_prof).await {
+                    Ok(merged) => {
+                        bark_notifier::record_sync_recovery("sync_oss_cloud");
+                        if let Ok(mut conn) = open_db(&db_path) {
+                            let _ = apply_merged_profile_to_db(&mut conn, &merged);
+                        }
+                    }
+                    Err(e) => {
+                        bark_notifier::spawn_sync_error(
+                            db_path.clone(),
+                            "阿里云 OSS 云端同步".to_string(),
+                            "sync_oss_cloud".to_string(),
+                            e.to_string(),
+                            started.elapsed().as_secs_f64(),
+                        );
                     }
                 }
             }
@@ -2159,6 +2380,104 @@ mod tests {
             .unwrap();
         assert_eq!(mismatch, 0);
         assert_eq!(fts_cnt, 3);
+
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn test_bark_settings_roundtrip_and_vault_security() {
+        let tmp_db = std::env::temp_dir().join(format!(
+            "readerq_bark_settings_test_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_db);
+
+        let conn = db::open_db(&tmp_db).unwrap();
+        let mut updates = HashMap::new();
+        updates.insert("bark_enabled".to_string(), "true".to_string());
+        updates.insert(
+            "bark_server_url".to_string(),
+            "https://bark.example.workers.dev/privatepathxyz99".to_string(),
+        );
+        updates.insert("bark_device_key".to_string(), "secret_dev_key_42".to_string());
+        updates.insert("bark_group".to_string(), "ReaderQ-Test".to_string());
+        updates.insert("bark_is_archive".to_string(), "false".to_string());
+        updates.insert("bark_notify_blog_complete".to_string(), "true".to_string());
+        updates.insert("bark_notify_blog_error".to_string(), "false".to_string());
+        updates.insert("bark_notify_sync_error".to_string(), "true".to_string());
+        updates.insert(
+            "bark_notify_in_mobile_foreground".to_string(),
+            "true".to_string(),
+        );
+        updates.insert("bark_complete_level".to_string(), "passive".to_string());
+        updates.insert("bark_complete_sound".to_string(), "chime".to_string());
+        updates.insert("bark_error_level".to_string(), "critical".to_string());
+        updates.insert("bark_error_sound".to_string(), "horn".to_string());
+        updates.insert(
+            "bark_icon".to_string(),
+            "https://example.com/icon.png".to_string(),
+        );
+        updates.insert(
+            "bark_custom_url".to_string(),
+            "readerq://home".to_string(),
+        );
+        db::save_settings_map(&conn, &updates).unwrap();
+
+        let loaded = db::get_settings(&conn).unwrap();
+        assert!(loaded.bark_enabled);
+        assert_eq!(
+            loaded.bark_server_url.as_deref(),
+            Some("https://bark.example.workers.dev/privatepathxyz99")
+        );
+        assert_eq!(loaded.bark_device_key.as_deref(), Some("secret_dev_key_42"));
+        assert_eq!(loaded.bark_group, "ReaderQ-Test");
+        assert!(!loaded.bark_is_archive);
+        assert!(loaded.bark_notify_blog_complete);
+        assert!(!loaded.bark_notify_blog_error);
+        assert!(loaded.bark_notify_sync_error);
+        assert!(loaded.bark_notify_in_mobile_foreground);
+        assert_eq!(loaded.bark_complete_level, "passive");
+        assert_eq!(loaded.bark_complete_sound, "chime");
+        assert_eq!(loaded.bark_error_level, "critical");
+        assert_eq!(loaded.bark_error_sound, "horn");
+        assert_eq!(
+            loaded.bark_icon.as_deref(),
+            Some("https://example.com/icon.png")
+        );
+        assert_eq!(loaded.bark_custom_url.as_deref(), Some("readerq://home"));
+
+        // Verify plaintext cloud profile NEVER leaks bark secrets
+        let prof = oss_vault::export_local_cloud_profile(&conn).unwrap();
+        assert!(!prof.ui_preferences.contains_key("bark_server_url"));
+        assert!(!prof.ui_preferences.contains_key("bark_device_key"));
+
+        // Verify AES-256-GCM vault preserves all Bark settings losslessly
+        let raw_json = serde_json::to_string(&loaded).unwrap();
+        let enc = oss_vault::encrypt_vault_payload("VaultPass#2026", &raw_json).unwrap();
+        assert!(!enc.contains("privatepathxyz99"));
+        assert!(!enc.contains("secret_dev_key_42"));
+        let dec = oss_vault::decrypt_vault_payload("VaultPass#2026", &enc).unwrap();
+        let restored: models::AppSettings = serde_json::from_str(&dec).unwrap();
+        assert_eq!(restored.bark_server_url, loaded.bark_server_url);
+        assert_eq!(restored.bark_device_key, loaded.bark_device_key);
+        assert_eq!(restored.bark_group, "ReaderQ-Test");
+        assert_eq!(restored.bark_error_level, "critical");
+
+        // Verify runtime state FFI handler
+        dispatch_sync(
+            &tmp_db,
+            "set_client_runtime_state",
+            json!({
+                "is_foreground": false,
+                "platform": "ios",
+                "device_name": "iPhone 17"
+            }),
+        )
+        .unwrap();
+        let (plat, label, fg) = bark_notifier::current_runtime_snapshot();
+        assert_eq!(plat, "ios");
+        assert_eq!(label, "📱 iPhone 17");
+        assert!(!fg);
 
         let _ = std::fs::remove_file(&tmp_db);
     }

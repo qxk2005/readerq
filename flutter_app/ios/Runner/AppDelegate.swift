@@ -225,6 +225,11 @@ final class DuoShellBridge {
       let docId = rawId.removingPercentEncoding ?? rawId
       if !docId.isEmpty {
         var p: [String: Any] = ["action": "open_doc", "id": docId]
+        if let requestedView = comps?.queryItems?.first(where: { $0.name == "view" })?.value?
+          .trimmingCharacters(in: .whitespacesAndNewlines),
+          !requestedView.isEmpty {
+          p["view"] = requestedView
+        }
         if let seed = NewspaperWidgetBridge.readSnapshotArticle(id: docId) {
           p["seed_meta"] = seed
         } else if let qItems = comps?.queryItems, !qItems.isEmpty {

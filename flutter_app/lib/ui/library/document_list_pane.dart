@@ -11,6 +11,7 @@ import '../../services/reader_haptics.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
+import '../common/swipeable_article_row.dart';
 import '../reader/reading_companion_list.dart';
 import '../reader/unified_reading_paper.dart';
 
@@ -659,8 +660,12 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
     final isReadingCompanionMode = selectedDocId != null;
     final dockedToReader = widget.isDockedSidebar && isReadingCompanionMode;
     final useSlimRows = isSlim && !isReadingCompanionMode;
+    final swipeCfg = ref.watch(
+      settingsProvider.select((s) => (s.listSwipeEnabled, s.listSwipeActions)),
+    );
 
-    return CustomScrollView(
+    return ArticleSwipeGroupScope(
+      child: CustomScrollView(
       controller: _scrollController,
       slivers: [
         SliverPadding(
@@ -686,9 +691,9 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
               final nextSelected = index + 1 < listState.items.length &&
                   listState.items[index + 1].id == selectedDocId;
               final isLast = index == listState.items.length - 1;
-              void handleQuickMove(String loc) {
+              Future<void> handleQuickMove(String loc) async {
                 if (isSelected && (loc == 'archive' || loc == 'trash')) {
-                  triageOpenDocument(
+                  await triageOpenDocument(
                     ref,
                     doc: doc,
                     targetLocation: loc,
@@ -701,38 +706,94 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
                         .read(activeDocumentProvider.notifier)
                         .setLocalMetaLocation(loc);
                   }
-                  ref
+                  await ref
                       .read(documentListProvider.notifier)
                       .moveDocumentsOptimistic([doc.id], loc);
                 }
               }
 
-              if (useSlimRows) {
-                return _SlimDocumentRow(
-                  key: ValueKey('slim_${doc.id}'),
+              final resolvedSwipeActions =
+                  ArticleListSwipeActionIds.resolveForLocation(
+                swipeCfg.$2,
+                doc.location,
+              )
+                      .map(
+                        (id) => describeArticleSwipeAction(
+                          id,
+                          currentLocation: doc.location,
+                        ),
+                      )
+                      .toList(growable: false);
+
+              void handleSwipeAction(String actionId) {
+                executeArticleSwipeAction(
+                  context: context,
+                  ref: ref,
                   doc: doc,
-                  isSelected: isSelected,
-                  palette: palette,
-                  onTap: () => _handleSelectDocument(doc),
-                  onMove: handleQuickMove,
+                  actionId: actionId,
+                  onMoveLocation: handleQuickMove,
+                  onUndoMoveLocation: (prevLoc) async {
+                    await ref
+                        .read(documentListProvider.notifier)
+                        .moveDocumentsOptimistic([doc.id], prevLoc);
+                    if (ref.read(activeDocumentProvider).selectedId == doc.id) {
+                      ref
+                          .read(activeDocumentProvider.notifier)
+                          .setLocalMetaLocation(prevLoc);
+                    }
+                    await ref.read(documentListProvider.notifier).refresh();
+                  },
                 );
               }
 
-              return ReadingCompanionArticleTile(
-                key: ValueKey('full_${doc.id}'),
-                doc: doc,
-                isSelected: isSelected,
-                isDockedToReader: dockedToReader,
-                showBottomDivider: !nextSelected && !isLast,
-                showTrashAction: true,
-                palette: palette,
-                onTap: () => _handleSelectDocument(doc),
-                onTagTap: (tag) {
-                  ref.read(workspaceFilterProvider.notifier).update(
-                        (s) => s.copyWith(tag: tag),
-                      );
-                },
-                onMove: handleQuickMove,
+              if (useSlimRows) {
+                return SwipeableArticleRow(
+                  key: ValueKey('swipe_slim_${doc.id}'),
+                  rowId: doc.id,
+                  enabled: swipeCfg.$1,
+                  actions: resolvedSwipeActions,
+                  compact: true,
+                  borderRadius: 7.5,
+                  trayPadding: const EdgeInsets.symmetric(vertical: 1.5),
+                  onActionTap: handleSwipeAction,
+                  child: _SlimDocumentRow(
+                    key: ValueKey('slim_${doc.id}'),
+                    doc: doc,
+                    isSelected: isSelected,
+                    palette: palette,
+                    onTap: () => _handleSelectDocument(doc),
+                    onMove: handleQuickMove,
+                  ),
+                );
+              }
+
+              return SwipeableArticleRow(
+                key: ValueKey('swipe_full_${doc.id}'),
+                rowId: doc.id,
+                enabled: swipeCfg.$1,
+                actions: resolvedSwipeActions,
+                borderRadius: 11.0,
+                trayPadding: const EdgeInsets.symmetric(
+                  horizontal: 8,
+                  vertical: 2,
+                ),
+                onActionTap: handleSwipeAction,
+                child: ReadingCompanionArticleTile(
+                  key: ValueKey('full_${doc.id}'),
+                  doc: doc,
+                  isSelected: isSelected,
+                  isDockedToReader: dockedToReader,
+                  showBottomDivider: !nextSelected && !isLast,
+                  showTrashAction: true,
+                  palette: palette,
+                  onTap: () => _handleSelectDocument(doc),
+                  onTagTap: (tag) {
+                    ref.read(workspaceFilterProvider.notifier).update(
+                          (s) => s.copyWith(tag: tag),
+                        );
+                  },
+                  onMove: handleQuickMove,
+                ),
               );
             },
           ),
@@ -755,6 +816,7 @@ class _DocumentListPaneState extends ConsumerState<DocumentListPane> {
           ),
         const SliverToBoxAdapter(child: SizedBox(height: 20)),
       ],
+      ),
     );
   }
 

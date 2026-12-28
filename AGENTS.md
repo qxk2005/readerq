@@ -60,3 +60,28 @@ This version has breaking changes — APIs, conventions, and file structure may 
 3. **数据库操作谨慎 (Database Caution)**：
    - 如需修改数据库中的特定条目用于调试，使用 `adb shell run-as readerq.qiuyang.ai` 进入应用沙盒后精确操作。
    - 不要批量删除或重置数据库。
+
+# ✈️ iOS TestFlight 内部测试更新协同规则
+
+1. **主动询问原则（先确认、再上传）**：
+   - 凡是改动影响了 iOS 端会运行的代码（包括 `flutter_app/lib/`、`flutter_app/rust/`、`flutter_app/ios/` 或 `flutter_app/packages/readerq_ffi/`），在完成修改与测试验证后，**必须主动询问用户是否需要同步更新 iOS TestFlight**；纯文档改动或纯 Android / Windows / macOS 专属改动无需打扰。
+   - **禁止未经用户确认擅自上传 TestFlight**；仅在用户明确回复同意后执行发布命令。
+
+2. **标准发布命令与参数**：
+   - 常规同步更新（自动递增 `flutter_app/pubspec.yaml` Build 号 → 编译 Rust Core / Flutter AOT / Widget 扩展 → 8 项合规巡检 → Cloud Signing 上传）：
+     ```bash
+     ./flutter_app/scripts/ios_testflight.sh
+     ```
+   - 若上一次因网络等原因上传失败需复用同一 Build 号重试：
+     ```bash
+     ./flutter_app/scripts/ios_testflight.sh --no-bump
+     ```
+   - 仅本地归档验收（不递增 Build 号、不上传）：
+     ```bash
+     ./flutter_app/scripts/ios_testflight.sh --archive-only --no-bump
+     ```
+
+3. **边界与安全约束**：
+   - iOS TestFlight 更新**完全独立于全平台正式发版 SOP**，执行该脚本时**绝不**触发 `git tag`、`git push` 或 GitHub Actions 正式打包。
+   - 本机自动上传凭据保存在 `flutter_app/.env.testflight.local` 与 `~/.appstoreconnect/private_keys/AuthKey_*.p8`（均不入库），严禁将其内容写入仓库或日志。
+   - 注意 App Store Connect 单日高频上传约 20～25 次可能触发 24 小时限流（`ITMS-90382`），密集微调建议本地真机调试，阶段性稳定后再推 TestFlight。

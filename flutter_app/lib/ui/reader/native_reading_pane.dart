@@ -9,6 +9,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart'
     show
+        ClearSelectionEvent,
         DirectionallyExtendSelectionEvent,
         GranularlyExtendSelectionEvent,
         LeaderLayer,
@@ -29,6 +30,7 @@ import 'package:flutter/rendering.dart'
         SelectionResult,
         SelectionStatus,
         SelectionUtils;
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import '../common/native_latex_math.dart';
 import '../common/native_markdown_view.dart';
@@ -670,6 +672,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       }
 
       final parsed = await analysisFuture;
+      if (mounted && (force || parsed?.matchedTopics.isNotEmpty == true)) {
+        ref.invalidate(workRadarRecommendationsProvider);
+      }
       _stopWorkInsightProgressTracking();
       if (!mounted || _currentDocId != docId) return;
 
@@ -892,6 +897,16 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
           }
         }
         if (targetIdx < 0) {
+          for (final entry in anchor.tableBlockHighlights.entries) {
+            if (entry.value.id == req.highlightId &&
+                entry.key >= 0 &&
+                entry.key < blocks.length) {
+              targetIdx = entry.key;
+              break;
+            }
+          }
+        }
+        if (targetIdx < 0) {
           final probe = cleanQ.length > 18 ? cleanQ.substring(0, 18) : cleanQ;
           targetIdx = blocks.indexWhere(
             (b) => b.readableSentence.contains(probe),
@@ -935,6 +950,14 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       }
     }
     for (final entry in anchor.imageBlockHighlights.entries) {
+      if (entry.value.id == req.highlightId &&
+          entry.key >= 0 &&
+          entry.key < doc.blocks.length) {
+        _handlePendingJumpOffset(doc, doc.blocks[entry.key].charStart);
+        return;
+      }
+    }
+    for (final entry in anchor.tableBlockHighlights.entries) {
       if (entry.value.id == req.highlightId &&
           entry.key >= 0 &&
           entry.key < doc.blocks.length) {
@@ -1016,6 +1039,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     int? firstBlockIdx,
     int? lastBlockIdx,
     List<ArticleBlockModel> interleavedImages,
+    List<ArticleBlockModel> interleavedTables,
   }) _resolveSelectionAcrossBlocks(
     DocumentFull doc,
     String snippet, {
@@ -1080,6 +1104,11 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         parts.add(DocumentHighlightAnchorMap._imageMarkdown(b));
         continue;
       }
+      if (b.kind == 'table') {
+        final tblMd = DocumentHighlightAnchorMap.tableMarkdown(b);
+        if (tblMd.isNotEmpty) parts.add(tblMd);
+        continue;
+      }
 
       if (textStart == null || textEnd == null) continue;
       final rawTxt = b.readableSentence;
@@ -1123,7 +1152,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       isAiBlog: isAiBlog,
     );
     var quote = clean;
-    if (resolved.interleavedImages.isNotEmpty &&
+    if ((resolved.interleavedImages.isNotEmpty ||
+            resolved.interleavedTables.isNotEmpty) &&
         resolved.firstBlockIdx != null &&
         resolved.lastBlockIdx != null) {
       final mixed = _assembleImmediateMixedMarkdown(
@@ -1238,6 +1268,11 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       if (idx < 0 || idx >= blocks.length) continue;
       final b = blocks[idx];
       if (b.kind == 'divider' || b.kind == 'image') continue;
+      if (b.kind == 'table') {
+        final tblMd = DocumentHighlightAnchorMap.tableMarkdown(b);
+        if (tblMd.isNotEmpty) parts.add(tblMd);
+        continue;
+      }
       final rawTxt = b.readableSentence;
       if (rawTxt.trim().isEmpty) continue;
       String slice;
@@ -1367,7 +1402,11 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
           content: Text(
             isAiBlog
                 ? '已保存 AI 博客划线笔记'
-                : (clean.contains('![') ? '已保存图文摘录与划线笔记' : '已保存划线笔记'),
+                : (containsMarkdownTable(clean)
+                    ? '已保存表格摘录与划线笔记'
+                    : (clean.contains('![')
+                        ? '已保存图文摘录与划线笔记'
+                        : '已保存划线笔记')),
           ),
           duration: const Duration(milliseconds: 1200),
           behavior: SnackBarBehavior.floating,
@@ -1413,6 +1452,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     ];
     String chosenColor = initialColor;
     final hasEmbeddedImage = cleanQuote.contains('![');
+    final hasMarkdownTable = containsMarkdownTable(cleanQuote);
+    final hasRichPreview = hasEmbeddedImage || hasMarkdownTable;
     bool didTriggerSave = false;
     Future<void>? pendingSaveFuture;
 
@@ -1460,7 +1501,13 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                     .clamp(240.0, mq.size.height * 0.72);
             final titleText = isAiBlog
                 ? '创建 AI 博客划线与批注'
-                : (hasEmbeddedImage ? '创建图文摘录与批注' : '创建精读划线与批注');
+                : (hasMarkdownTable && hasEmbeddedImage
+                    ? '创建图文与表格摘录'
+                    : hasMarkdownTable
+                        ? '创建表格摘录与批注'
+                        : hasEmbeddedImage
+                            ? '创建图文摘录与批注'
+                            : '创建精读划线与批注');
 
             return Padding(
               padding: EdgeInsets.only(
@@ -1601,7 +1648,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                                 children: [
                                   Container(
                                     constraints: BoxConstraints(
-                                      maxHeight: hasEmbeddedImage ? 190 : 112,
+                                      maxHeight: hasRichPreview ? 220 : 112,
                                     ),
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 11,
@@ -1625,7 +1672,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                                       ),
                                     ),
                                     child: SingleChildScrollView(
-                                      child: hasEmbeddedImage
+                                      child: hasRichPreview
                                           ? NativeMarkdownView(
                                               markdown: cleanQuote,
                                               palette: palette,
@@ -1924,7 +1971,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                     .clamp(240.0, mq.size.height * 0.68);
             final enrichedMd =
                 enrichHighlightMarkdownWithDocumentImages(currentHl, liveDoc);
-            final hasMdImage = enrichedMd.contains('![');
+            final hasRichMd = highlightMarkdownNeedsRichRender(enrichedMd);
 
             return Padding(
               padding: EdgeInsets.only(
@@ -2163,7 +2210,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                                 children: [
                                   Container(
                                     constraints: BoxConstraints(
-                                      maxHeight: hasMdImage ? 190 : 108,
+                                      maxHeight: hasRichMd ? 220 : 108,
                                     ),
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 11,
@@ -2187,7 +2234,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                                       ),
                                     ),
                                     child: SingleChildScrollView(
-                                      child: hasMdImage
+                                      child: hasRichMd
                                           ? NativeMarkdownView(
                                               markdown: enrichedMd,
                                               palette: palette,
@@ -3824,9 +3871,11 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
                 content: Text(
-                  formatted.contains('![')
-                      ? '已复制图文 Markdown 内容'
-                      : '已复制选中文本',
+                  containsMarkdownTable(formatted)
+                      ? '已复制表格 Markdown 内容'
+                      : (formatted.contains('![')
+                          ? '已复制图文 Markdown 内容'
+                          : '已复制选中文本'),
                 ),
                 duration: const Duration(milliseconds: 1000),
                 behavior: SnackBarBehavior.floating,
@@ -4163,9 +4212,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       },
       child: CustomScrollView(
         controller: _readerScrollController,
-        // Keep ~12–15 paragraphs alive above & below viewport so dragging a 5+ paragraph
-        // highlight never unmounts the start sliver (preventing text truncation & null handles).
-        cacheExtent: 1600.0,
+        // Keep ~18–24 paragraphs alive above & below viewport so dragging a long
+        // cross-paragraph highlight never unmounts the start sliver (preventing truncation & null handles).
+        cacheExtent: 2400.0,
         slivers: [
         SuperSliverList.builder(
           listController: _readerListController,
@@ -4329,6 +4378,23 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                                       imageBlock: imgBlock,
                                     );
                                   },
+                                  onAnnotateTable: (tblBlock) {
+                                    final tableMd =
+                                        DocumentHighlightAnchorMap.tableMarkdown(
+                                      tblBlock,
+                                    );
+                                    if (tableMd.isEmpty) return;
+                                    _showCreateHighlightDialog(
+                                      doc: doc,
+                                      quoteText: tableMd,
+                                      startOffset: tblBlock.charStart,
+                                      endOffset: math.max(
+                                        tblBlock.charEnd,
+                                        tblBlock.charStart + 1,
+                                      ),
+                                      isAiBlog: false,
+                                    );
+                                  },
                                   onSeekVideoTimestamp: doc.meta.isVideo
                                       ? (secs) =>
                                           _seekVideoForDoc(doc.meta.id, secs)
@@ -4456,7 +4522,10 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                   },
                 );
               },
-              child: scrollView,
+              child: _ReaderSelectionEdgeAutoScroll(
+                scrollController: _readerScrollController,
+                child: scrollView,
+              ),
             ),
           );
 
@@ -4697,7 +4766,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
       },
       child: CustomScrollView(
         controller: _blogScrollController,
-        cacheExtent: 1600.0,
+        cacheExtent: 2400.0,
         slivers: [
         SuperSliverList.builder(
           listController: _blogListController,
@@ -4896,6 +4965,18 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                                   isAiBlog: true,
                                 );
                               },
+                              onAnnotateTable: (tblBlock) {
+                                final tableMd =
+                                    DocumentHighlightAnchorMap.tableMarkdown(
+                                  tblBlock,
+                                );
+                                if (tableMd.isEmpty) return;
+                                _showCreateHighlightDialog(
+                                  doc: doc,
+                                  quoteText: tableMd,
+                                  isAiBlog: true,
+                                );
+                              },
                               onSeekVideoTimestamp: doc.meta.isVideo
                                   ? (secs) => _seekVideoForDoc(doc.meta.id, secs)
                                   : null,
@@ -5013,9 +5094,11 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
                 content: Text(
-                  formatted.contains('![')
-                      ? '已复制图文 Markdown 内容'
-                      : '已复制选中文本',
+                  containsMarkdownTable(formatted)
+                      ? '已复制表格 Markdown 内容'
+                      : (formatted.contains('![')
+                          ? '已复制图文 Markdown 内容'
+                          : '已复制选中文本'),
                 ),
                 duration: const Duration(milliseconds: 1000),
                 behavior: SnackBarBehavior.floating,
@@ -5024,7 +5107,10 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
           },
         );
       },
-        child: blogScrollView,
+        child: _ReaderSelectionEdgeAutoScroll(
+          scrollController: _blogScrollController,
+          child: blogScrollView,
+        ),
       ),
     );
   }
@@ -5049,21 +5135,107 @@ TextStyle _resolveBodyTextStyle(ReaderPalette palette, AppSettings settings) {
 // =============================================================================
 class DocumentHighlightAnchorMap {
   static final RegExp _mdImageRe = RegExp(r'!\[([^\]]*)\]\(([^)]+)\)');
+  static final RegExp _mdTableSepLineRe = RegExp(
+    r'^\s*(?:\|(?:(?:\s*:?-{2,}:?\s*)\|)+|(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?)\s*$',
+  );
 
   static String _imageMarkdown(ArticleBlockModel block) =>
       '![${block.alt.trim()}](${block.src.trim()})';
 
+  static String escapeTableCell(String raw) {
+    return raw
+        .replaceAll(RegExp(r'[\r\n]+'), ' ')
+        .replaceAll('|', r'\|')
+        .trim();
+  }
+
+  /// Formats a `table` AST block into clean GFM Markdown so it can be selected,
+  /// copied, highlighted, synced, and natively rendered by `NativeMarkdownView`.
+  static String tableMarkdown(ArticleBlockModel block) {
+    final colCount = math.max(
+      block.headers.length,
+      block.rows.fold<int>(0, (prev, r) => math.max(prev, r.length)),
+    );
+    if (colCount == 0) return '';
+    final lines = <String>[];
+    final headerCells = List.generate(
+      colCount,
+      (c) => c < block.headers.length ? escapeTableCell(block.headers[c]) : '',
+    );
+    lines.add('| ${headerCells.join(' | ')} |');
+    lines.add('| ${List.filled(colCount, '---').join(' | ')} |');
+    for (final row in block.rows) {
+      final cells = List.generate(
+        colCount,
+        (c) => c < row.length ? escapeTableCell(row[c]) : '',
+      );
+      lines.add('| ${cells.join(' | ')} |');
+    }
+    return lines.join('\n');
+  }
+
+  static List<String> extractMarkdownTables(String markdown) {
+    if (!containsMarkdownTable(markdown)) return const [];
+    final lines = markdown.replaceAll('\r\n', '\n').split('\n');
+    final tables = <String>[];
+    var i = 0;
+    while (i < lines.length) {
+      if (lines[i].contains('|') &&
+          i + 1 < lines.length &&
+          _mdTableSepLineRe.hasMatch(lines[i + 1])) {
+        final buf = <String>[lines[i], lines[i + 1]];
+        i += 2;
+        while (i < lines.length &&
+            lines[i].trim().isNotEmpty &&
+            lines[i].contains('|')) {
+          buf.add(lines[i]);
+          i++;
+        }
+        tables.add(buf.join('\n'));
+        continue;
+      }
+      i++;
+    }
+    return tables;
+  }
+
+  static String stripMarkdownTables(String markdown) {
+    if (!containsMarkdownTable(markdown)) return markdown;
+    final lines = markdown.replaceAll('\r\n', '\n').split('\n');
+    final kept = <String>[];
+    var i = 0;
+    while (i < lines.length) {
+      if (lines[i].contains('|') &&
+          i + 1 < lines.length &&
+          _mdTableSepLineRe.hasMatch(lines[i + 1])) {
+        i += 2;
+        while (i < lines.length &&
+            lines[i].trim().isNotEmpty &&
+            lines[i].contains('|')) {
+          i++;
+        }
+        continue;
+      }
+      kept.add(lines[i]);
+      i++;
+    }
+    return kept.join('\n');
+  }
+
   final List<({int start, int end, HighlightItem hl})> textRanges;
   final Map<int, HighlightItem> imageBlockHighlights;
+  final Map<int, HighlightItem> tableBlockHighlights;
 
   const DocumentHighlightAnchorMap({
     required this.textRanges,
     required this.imageBlockHighlights,
+    this.tableBlockHighlights = const {},
   });
 
   static const DocumentHighlightAnchorMap empty = DocumentHighlightAnchorMap(
     textRanges: [],
     imageBlockHighlights: {},
+    tableBlockHighlights: {},
   );
 
   List<({int start, int end, HighlightItem hl})> rangesOverlappingBlock(
@@ -5124,6 +5296,49 @@ class DocumentHighlightAnchorMap {
     return matchStandaloneImageBlock(block, rawHighlights);
   }
 
+  static int _tableMatchRank(ArticleBlockModel block, String candidateTableMd) {
+    final blockMd = tableMarkdown(block);
+    if (blockMd.isEmpty || candidateTableMd.trim().isEmpty) return 0;
+    final normBlock = _normalizeQueryForStream(blockMd);
+    final normCand = _normalizeQueryForStream(candidateTableMd);
+    if (normBlock.isEmpty || normCand.isEmpty) return 0;
+    if (normBlock == normCand) return 3;
+    if (normBlock.replaceAll(' ', '') == normCand.replaceAll(' ', '')) return 2;
+    return 0;
+  }
+
+  static bool _highlightMatchesTableBlock(
+    ArticleBlockModel block,
+    HighlightItem hl,
+  ) {
+    final tables = extractMarkdownTables(hl.text);
+    for (final tbl in tables) {
+      if (_tableMatchRank(block, tbl) > 0) return true;
+    }
+    return false;
+  }
+
+  static HighlightItem? matchStandaloneTableBlock(
+    ArticleBlockModel block,
+    List<HighlightItem> rawHighlights,
+  ) {
+    for (final hl in rawHighlights) {
+      if (_highlightMatchesTableBlock(block, hl)) {
+        return hl;
+      }
+    }
+    return null;
+  }
+
+  HighlightItem? highlightForTableBlock(
+    int? blockIndex,
+    ArticleBlockModel block,
+    List<HighlightItem> rawHighlights,
+  ) {
+    if (blockIndex != null) return tableBlockHighlights[blockIndex];
+    return matchStandaloneTableBlock(block, rawHighlights);
+  }
+
   String signatureForBlock(
     int blockIndex,
     ArticleBlockModel block,
@@ -5135,6 +5350,11 @@ class DocumentHighlightAnchorMap {
       final up = uploadingSrcs.contains(block.src) ? '1' : '0';
       if (imgHl == null) return 'img:$up';
       return 'img:$up:${imgHl.id}:${imgHl.color}:${imgHl.note.length}:${imgHl.tags.join(",")}';
+    }
+    if (block.kind == 'table') {
+      final tblHl = highlightForTableBlock(blockIndex, block, rawHighlights);
+      if (tblHl == null) return 'tbl:0';
+      return 'tbl:${tblHl.id}:${tblHl.color}:${tblHl.note.length}:${tblHl.tags.join(",")}';
     }
     final overlaps = rangesOverlappingBlock(block);
     if (overlaps.isEmpty) return 'txt:0';
@@ -5167,6 +5387,11 @@ class DocumentHighlightAnchorMap {
       final up = uploadingSrcs.contains(block.src) ? '1' : '0';
       if (imgHl == null) return 'img:$up';
       return 'img:$up:${imgHl.id}:${imgHl.color}:${imgHl.note.length}:${imgHl.tags.join(",")}';
+    }
+    if (block.kind == 'table') {
+      final tblHl = matchStandaloneTableBlock(block, rawHighlights);
+      if (tblHl == null) return 'tbl:0';
+      return 'tbl:${tblHl.id}:${tblHl.color}:${tblHl.note.length}:${tblHl.tags.join(",")}';
     }
     return 'txt:0';
   }
@@ -5267,6 +5492,7 @@ class DocumentHighlightAnchorMap {
     List<ArticleBlockModel> blocks, {
     bool includeImageAlt = false,
     bool includeImageMarkdown = false,
+    bool includeTableMarkdown = false,
     bool includeListMarkers = false,
   }) {
     final normBuf = StringBuffer();
@@ -5321,16 +5547,22 @@ class DocumentHighlightAnchorMap {
       }
 
       String blockText = b.readableSentence;
-      if (blockText.isEmpty && b.kind == 'table') {
-        final tableBuf = StringBuffer();
-        if (b.headers.isNotEmpty) {
-          tableBuf.write(b.headers.join(' '));
+      bool useFixedOffset = false;
+      if (b.kind == 'table') {
+        if (includeTableMarkdown) {
+          blockText = tableMarkdown(b);
+          useFixedOffset = b.charEnd <= b.charStart;
+        } else if (blockText.isEmpty) {
+          final tableBuf = StringBuffer();
+          if (b.headers.isNotEmpty) {
+            tableBuf.write(b.headers.join(' '));
+          }
+          for (final row in b.rows) {
+            if (tableBuf.isNotEmpty) tableBuf.write(' ');
+            tableBuf.write(row.join(' '));
+          }
+          blockText = tableBuf.toString();
         }
-        for (final row in b.rows) {
-          if (tableBuf.isNotEmpty) tableBuf.write(' ');
-          tableBuf.write(row.join(' '));
-        }
-        blockText = tableBuf.toString();
       }
       if (trimAllUnicodeWhitespace(blockText).isEmpty) continue;
 
@@ -5346,7 +5578,13 @@ class DocumentHighlightAnchorMap {
         appendStreamChars(marker, b.charStart, b.charStart, bIdx, fixedOffset: true);
       }
 
-      appendStreamChars(blockText, b.charStart, b.charEnd, bIdx);
+      appendStreamChars(
+        blockText,
+        b.charStart,
+        b.charEnd,
+        bIdx,
+        fixedOffset: useFixedOffset,
+      );
     }
 
     return (
@@ -5569,6 +5807,7 @@ class DocumentHighlightAnchorMap {
     int? firstBlockIdx,
     int? lastBlockIdx,
     List<ArticleBlockModel> interleavedImages,
+    List<ArticleBlockModel> interleavedTables,
   }) resolveSelectionAcrossAstBlocks({
     required List<ArticleBlockModel> blocks,
     required String plainText,
@@ -5584,6 +5823,7 @@ class DocumentHighlightAnchorMap {
         firstBlockIdx: null,
         lastBlockIdx: null,
         interleavedImages: const [],
+        interleavedTables: const [],
       );
     }
 
@@ -5591,6 +5831,8 @@ class DocumentHighlightAnchorMap {
     // by the cover and every figure, while the image URL and its position in the
     // selected text identify the figure that was actually selected.
     final hasImageMarkdown = _mdImageRe.hasMatch(clean);
+    final hasTableMarkdown = containsMarkdownTable(clean);
+    final hasStructuredMarkdown = hasImageMarkdown || hasTableMarkdown;
     final normQuery = _normalizeQueryForStream(clean);
     for (final cfg in const [
       (includeAlt: true, includeList: true),
@@ -5603,6 +5845,7 @@ class DocumentHighlightAnchorMap {
         blocks,
         includeImageAlt: cfg.includeAlt,
         includeImageMarkdown: hasImageMarkdown,
+        includeTableMarkdown: hasTableMarkdown,
         includeListMarkers: cfg.includeList,
       );
       final hit = _matchQueryAgainstStream(
@@ -5611,27 +5854,34 @@ class DocumentHighlightAnchorMap {
         charToDocOffset: stream.charToDocOffset,
         charToBlockIdx: stream.charToBlockIdx,
         normQuery: normQuery,
-        allowCoreFallback: !hasImageMarkdown,
+        allowCoreFallback: !hasStructuredMarkdown,
       );
       if (hit == null) continue;
 
       final firstBlock = blocks[hit.firstBlockIdx];
       final lastBlock = blocks[hit.lastBlockIdx];
       final imagesBetween = <ArticleBlockModel>[];
+      final tablesBetween = <ArticleBlockModel>[];
       int? textStart;
       int? textEnd;
       for (var idx = hit.firstBlockIdx; idx <= hit.lastBlockIdx; idx++) {
         final block = blocks[idx];
         if (block.kind == 'image') {
           if (block.src.trim().isNotEmpty) imagesBetween.add(block);
+        } else if (block.kind == 'table') {
+          if (tableMarkdown(block).isNotEmpty) tablesBetween.add(block);
         } else if (block.kind != 'divider') {
           textStart ??= math.max(hit.start, block.charStart);
           textEnd = math.min(hit.end, block.charEnd);
         }
       }
 
-      final start = hasImageMarkdown ? hit.start : firstBlock.charStart;
-      final end = hasImageMarkdown && lastBlock.kind != 'image'
+      final start = hasStructuredMarkdown && firstBlock.kind != 'table'
+          ? hit.start
+          : firstBlock.charStart;
+      final end = hasStructuredMarkdown &&
+              lastBlock.kind != 'image' &&
+              lastBlock.kind != 'table'
           ? hit.end
           : math.max(hit.end, lastBlock.charEnd);
       return (
@@ -5642,6 +5892,7 @@ class DocumentHighlightAnchorMap {
         firstBlockIdx: hit.firstBlockIdx,
         lastBlockIdx: hit.lastBlockIdx,
         interleavedImages: imagesBetween,
+        interleavedTables: tablesBetween,
       );
     }
 
@@ -5657,6 +5908,7 @@ class DocumentHighlightAnchorMap {
         firstBlockIdx: null,
         lastBlockIdx: null,
         interleavedImages: const [],
+        interleavedTables: const [],
       );
     }
     return (
@@ -5667,6 +5919,7 @@ class DocumentHighlightAnchorMap {
       firstBlockIdx: null,
       lastBlockIdx: null,
       interleavedImages: const [],
+      interleavedTables: const [],
     );
   }
 
@@ -5716,9 +5969,28 @@ class DocumentHighlightAnchorMap {
       includeImageAlt: true,
       includeListMarkers: true,
     );
+    final anyHighlightHasTable =
+        highlights.any((hl) => containsMarkdownTable(hl.text));
+    final tablePlainStream = anyHighlightHasTable
+        ? _buildNormalizedBlockStream(
+            blocks,
+            includeImageAlt: false,
+            includeTableMarkdown: true,
+            includeListMarkers: false,
+          )
+        : null;
+    final tableListStream = anyHighlightHasTable
+        ? _buildNormalizedBlockStream(
+            blocks,
+            includeImageAlt: false,
+            includeTableMarkdown: true,
+            includeListMarkers: true,
+          )
+        : null;
 
     final resolvedRanges = <({int start, int end, HighlightItem hl})>[];
     final resolvedImages = <int, HighlightItem>{};
+    final resolvedTables = <int, HighlightItem>{};
 
     for (final hl in highlights) {
       final mdMatches = _mdImageRe.allMatches(hl.text).toList();
@@ -5728,6 +6000,7 @@ class DocumentHighlightAnchorMap {
                 url: (m.group(2) ?? '').trim(),
               ))
           .toList();
+      final mdTables = extractMarkdownTables(hl.text);
       final cleanQuote =
           trimAllUnicodeWhitespace(hl.text.replaceAll(_mdImageRe, ''));
       final hintStart = allowLocationOffsetFallback ? hl.locationStart : null;
@@ -5743,7 +6016,8 @@ class DocumentHighlightAnchorMap {
         // 1. O(1) exact verification at stored `[locationStart, locationEnd)`
         final rawS = hl.locationStart;
         final rawE = hl.locationEnd;
-        if (allowLocationOffsetFallback &&
+        if (mdTables.isEmpty &&
+            allowLocationOffsetFallback &&
             rawS != null &&
             rawE != null &&
             rawS >= 0 &&
@@ -5754,10 +6028,30 @@ class DocumentHighlightAnchorMap {
           bestEnd = rawE;
         }
 
-        // 2. Normalized & CJK-tolerant stream search (plain, list-marker, and image-caption streams!)
+        // 2. Normalized & CJK-tolerant stream search (plain, table-markdown, list-marker, and image-caption streams!)
         final normQ = _normalizeQueryForStream(cleanQuote);
         if (bestStart == null && normQ.isNotEmpty) {
-          final hit = _matchQueryAgainstStream(
+          final hit = (mdTables.isNotEmpty && tablePlainStream != null
+                  ? (_matchQueryAgainstStream(
+                        blocks: blocks,
+                        fullNorm: tablePlainStream.fullNorm,
+                        charToDocOffset: tablePlainStream.charToDocOffset,
+                        charToBlockIdx: tablePlainStream.charToBlockIdx,
+                        normQuery: normQ,
+                        hintStart: hintStart,
+                        allowCoreFallback: false,
+                      ) ??
+                      _matchQueryAgainstStream(
+                        blocks: blocks,
+                        fullNorm: tableListStream!.fullNorm,
+                        charToDocOffset: tableListStream.charToDocOffset,
+                        charToBlockIdx: tableListStream.charToBlockIdx,
+                        normQuery: normQ,
+                        hintStart: hintStart,
+                        allowCoreFallback: false,
+                      ))
+                  : null) ??
+              _matchQueryAgainstStream(
                 blocks: blocks,
                 fullNorm: plainStream.fullNorm,
                 charToDocOffset: plainStream.charToDocOffset,
@@ -5894,11 +6188,44 @@ class DocumentHighlightAnchorMap {
           resolvedImages.putIfAbsent(bestIndex, () => hl);
         }
       }
+
+      final matchedTables = <int>{};
+      for (final tblMd in mdTables) {
+        int? bestIndex;
+        var bestRank = 0;
+        int? bestDistance;
+        for (var idx = 0; idx < blocks.length; idx++) {
+          final block = blocks[idx];
+          if (block.kind != 'table' || matchedTables.contains(idx)) continue;
+          final rank = _tableMatchRank(block, tblMd);
+          if (rank == 0) continue;
+          final rangeStart = imageRangeStart;
+          final rangeEnd = imageRangeEnd ?? rangeStart;
+          final distance = rangeStart == null || rangeEnd == null
+              ? idx
+              : math.max(
+                  rangeStart - block.charStart,
+                  math.max(0, block.charStart - rangeEnd),
+                );
+          if (rank > bestRank ||
+              (rank == bestRank &&
+                  (bestDistance == null || distance < bestDistance))) {
+            bestIndex = idx;
+            bestRank = rank;
+            bestDistance = distance;
+          }
+        }
+        if (bestIndex != null) {
+          matchedTables.add(bestIndex);
+          resolvedTables.putIfAbsent(bestIndex, () => hl);
+        }
+      }
     }
 
     return DocumentHighlightAnchorMap(
       textRanges: resolvedRanges,
       imageBlockHighlights: resolvedImages,
+      tableBlockHighlights: resolvedTables,
     );
   }
 }
@@ -5919,6 +6246,7 @@ class _AstBlockRenderer extends StatelessWidget {
   final void Function(ArticleBlockModel block, Map<String, String> headers)
       onZoomImage;
   final void Function(ArticleBlockModel block) onUploadAndHighlightImage;
+  final void Function(ArticleBlockModel block)? onAnnotateTable;
   final void Function(double seconds)? onSeekVideoTimestamp;
 
   const _AstBlockRenderer({
@@ -5934,6 +6262,7 @@ class _AstBlockRenderer extends StatelessWidget {
     required this.onTapExistingHighlight,
     required this.onZoomImage,
     required this.onUploadAndHighlightImage,
+    this.onAnnotateTable,
     this.onSeekVideoTimestamp,
   });
 
@@ -6351,11 +6680,24 @@ class _AstBlockRenderer extends StatelessWidget {
         );
 
       case 'table':
+        final matchedTableHl = anchorMap != null
+            ? anchorMap!.highlightForTableBlock(blockIndex, block, highlights)
+            : DocumentHighlightAnchorMap.matchStandaloneTableBlock(
+                block,
+                highlights,
+              );
         return _AstTableWidget(
+          block: block,
           headers: block.headers,
           rows: block.rows,
           palette: palette,
           fontSize: (settings.fontSize * 0.88).clamp(12.5, 17.0),
+          activeHighlight: matchedTableHl,
+          onAnnotateTable:
+              onAnnotateTable != null ? () => onAnnotateTable!(block) : null,
+          onTapHighlightBadge: matchedTableHl != null
+              ? () => onTapExistingHighlight(matchedTableHl)
+              : null,
         );
 
       case 'divider':
@@ -6523,17 +6865,36 @@ class _CodeBlockCardState extends State<_CodeBlockCard> {
 }
 
 class _AstTableWidget extends StatelessWidget {
+  final ArticleBlockModel? block;
   final List<String> headers;
   final List<List<String>> rows;
   final ReaderPalette palette;
   final double fontSize;
+  final HighlightItem? activeHighlight;
+  final VoidCallback? onAnnotateTable;
+  final VoidCallback? onTapHighlightBadge;
 
   const _AstTableWidget({
+    this.block,
     required this.headers,
     required this.rows,
     required this.palette,
     required this.fontSize,
+    this.activeHighlight,
+    this.onAnnotateTable,
+    this.onTapHighlightBadge,
   });
+
+  Color _resolveHighlightBorderColor(String colorName) {
+    return switch (colorName) {
+      'green' => const Color(0xFF10B981),
+      'blue' => const Color(0xFF3B82F6),
+      'purple' => const Color(0xFFA855F7),
+      'red' || 'pink' => const Color(0xFFF43F5E),
+      'orange' => const Color(0xFFF97316),
+      _ => const Color(0xFFEAB308),
+    };
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -6543,70 +6904,230 @@ class _AstTableWidget extends StatelessWidget {
     );
     if (colCount == 0) return const SizedBox.shrink();
 
-    return Container(
-      decoration: BoxDecoration(
-        color: palette.surface,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: palette.border),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: Table(
-          defaultColumnWidth: const IntrinsicColumnWidth(),
-          border: TableBorder.symmetric(
-            inside: BorderSide(color: palette.border, width: 0.8),
+    final effectiveBlock = block ??
+        ArticleBlockModel(
+          kind: 'table',
+          headers: headers,
+          rows: rows,
+        );
+    final tableMd = DocumentHighlightAnchorMap.tableMarkdown(effectiveBlock);
+    final hl = activeHighlight;
+    final hlBorderCol =
+        hl != null ? _resolveHighlightBorderColor(hl.color) : null;
+    final isMixedHighlight = hl != null &&
+        (DocumentHighlightAnchorMap.trimAllUnicodeWhitespace(
+              DocumentHighlightAnchorMap.stripMarkdownTables(hl.text)
+                  .replaceAll(DocumentHighlightAnchorMap._mdImageRe, ''),
+            ).isNotEmpty ||
+            hl.text.contains('!['));
+    final totalRows = rows.length + (headers.isNotEmpty ? 1 : 0);
+
+    return _SelectableImageSurface(
+      key: ValueKey('selectable_tbl_${effectiveBlock.charStart}_${tableMd.hashCode}'),
+      markdownPayload: '\n$tableMd\n',
+      selectionBadgeLabel: '✓ 已选中表格',
+      selectionBorderRadius: 11.0,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        padding: hlBorderCol != null ? const EdgeInsets.all(2.5) : EdgeInsets.zero,
+        decoration: hlBorderCol != null
+            ? BoxDecoration(
+                color: hlBorderCol.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(13),
+                border: Border.all(color: hlBorderCol, width: 2.2),
+              )
+            : null,
+        child: Container(
+          decoration: BoxDecoration(
+            color: palette.surface,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: hlBorderCol != null
+                  ? hlBorderCol.withValues(alpha: 0.35)
+                  : palette.border,
+            ),
           ),
-          children: [
-            if (headers.isNotEmpty)
-              TableRow(
-                decoration: BoxDecoration(color: palette.surfaceElevated),
-                children: List.generate(colCount, (c) {
-                  final text = c < headers.length ? headers[c] : '';
-                  return Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 9,
-                    ),
-                    child: Text(
-                      text,
-                      style: TextStyle(
-                        fontSize: fontSize,
-                        fontWeight: FontWeight.w700,
-                        color: palette.textPrimary,
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Table(
+                  defaultColumnWidth: const IntrinsicColumnWidth(),
+                  border: TableBorder.symmetric(
+                    inside: BorderSide(color: palette.border, width: 0.8),
+                  ),
+                  children: [
+                    if (headers.isNotEmpty)
+                      TableRow(
+                        decoration:
+                            BoxDecoration(color: palette.surfaceElevated),
+                        children: List.generate(colCount, (c) {
+                          final text = c < headers.length ? headers[c] : '';
+                          return Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 9,
+                            ),
+                            child: Text(
+                              text,
+                              style: TextStyle(
+                                fontSize: fontSize,
+                                fontWeight: FontWeight.w700,
+                                color: palette.textPrimary,
+                              ),
+                            ),
+                          );
+                        }),
                       ),
-                    ),
-                  );
-                }),
-              ),
-            ...rows.asMap().entries.map((entry) {
-              final rIdx = entry.key;
-              final row = entry.value;
-              return TableRow(
-                decoration: BoxDecoration(
-                  color: rIdx.isOdd
-                      ? palette.surfaceElevated.withValues(alpha: 0.32)
-                      : palette.surface,
+                    ...rows.asMap().entries.map((entry) {
+                      final rIdx = entry.key;
+                      final row = entry.value;
+                      return TableRow(
+                        decoration: BoxDecoration(
+                          color: rIdx.isOdd
+                              ? palette.surfaceElevated.withValues(alpha: 0.32)
+                              : palette.surface,
+                        ),
+                        children: List.generate(colCount, (c) {
+                          final text = c < row.length ? row[c] : '';
+                          return Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            child: Text(
+                              text,
+                              style: TextStyle(
+                                fontSize: fontSize,
+                                color: palette.textPrimary,
+                              ),
+                            ),
+                          );
+                        }),
+                      );
+                    }),
+                  ],
                 ),
-                children: List.generate(colCount, (c) {
-                  final text = c < row.length ? row[c] : '';
-                  return Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    child: Text(
-                      text,
-                      style: TextStyle(
-                        fontSize: fontSize,
-                        color: palette.textPrimary,
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: palette.surfaceElevated.withValues(alpha: 0.48),
+                  border: Border(
+                    top: BorderSide(color: palette.border, width: 0.8),
+                  ),
+                ),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (hl != null && hlBorderCol != null)
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: onTapHighlightBadge,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: hlBorderCol,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                isMixedHighlight
+                                    ? LucideIcons.layers
+                                    : LucideIcons.check,
+                                size: 11.5,
+                                color: Colors.white,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                isMixedHighlight
+                                    ? '表格融合已高亮 · 查看批注'
+                                    : '已摘录表格 · 查看批注',
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    else
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            LucideIcons.table2,
+                            size: 12,
+                            color: palette.textMuted,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            '表格 · $totalRows 行 · 长按或拖拽可选整表',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: palette.textMuted,
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                  );
-                }),
-              );
-            }),
-          ],
+                    if (onAnnotateTable != null)
+                      GestureDetector(
+                        key: ValueKey(
+                          'annotate_table_btn_${effectiveBlock.charStart}',
+                        ),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: onAnnotateTable,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: palette.accentSoft,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: palette.accent.withValues(alpha: 0.32),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                LucideIcons.highlighter,
+                                size: 11.5,
+                                color: palette.accent,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                hl != null ? '再次标注整表' : '标注整表',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: palette.accent,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -6830,11 +7351,15 @@ class _AstImageCard extends StatelessWidget {
 /// - Emits clean `\n![alt](src)\n` Markdown into `SelectedContent` so `图+文`, `文+图`, `文+图+文`, and `Cmd+C` work natively!
 class _SelectableImageSurface extends StatelessWidget {
   final String markdownPayload;
+  final String selectionBadgeLabel;
+  final double selectionBorderRadius;
   final Widget child;
 
   const _SelectableImageSurface({
     super.key,
     required this.markdownPayload,
+    this.selectionBadgeLabel = '✓ 已选中图片',
+    this.selectionBorderRadius = 12.0,
     required this.child,
   });
 
@@ -6852,6 +7377,8 @@ class _SelectableImageSurface extends StatelessWidget {
     final outerRegistrar = SelectionContainer.maybeOf(context);
     return _SelectableImageRenderObjectWidget(
       markdownPayload: markdownPayload,
+      selectionBadgeLabel: selectionBadgeLabel,
+      selectionBorderRadius: selectionBorderRadius,
       selectionColor: resolveTextSelectionColor(context),
       registrar: outerRegistrar,
       child: SelectionContainer.disabled(child: child),
@@ -6861,11 +7388,15 @@ class _SelectableImageSurface extends StatelessWidget {
 
 class _SelectableImageRenderObjectWidget extends SingleChildRenderObjectWidget {
   final String markdownPayload;
+  final String selectionBadgeLabel;
+  final double selectionBorderRadius;
   final Color selectionColor;
   final SelectionRegistrar? registrar;
 
   const _SelectableImageRenderObjectWidget({
     required this.markdownPayload,
+    required this.selectionBadgeLabel,
+    required this.selectionBorderRadius,
     required this.selectionColor,
     required this.registrar,
     required Widget super.child,
@@ -6875,6 +7406,8 @@ class _SelectableImageRenderObjectWidget extends SingleChildRenderObjectWidget {
   RenderObject createRenderObject(BuildContext context) {
     return _RenderSelectableImageBlock(
       markdownPayload: markdownPayload,
+      selectionBadgeLabel: selectionBadgeLabel,
+      selectionBorderRadius: selectionBorderRadius,
       selectionColor: selectionColor,
       registrar: registrar,
     );
@@ -6887,6 +7420,8 @@ class _SelectableImageRenderObjectWidget extends SingleChildRenderObjectWidget {
   ) {
     renderObject
       ..markdownPayload = markdownPayload
+      ..selectionBadgeLabel = selectionBadgeLabel
+      ..selectionBorderRadius = selectionBorderRadius
       ..selectionColor = selectionColor
       ..registrar = registrar;
   }
@@ -6896,9 +7431,13 @@ class _RenderSelectableImageBlock extends RenderProxyBox
     with Selectable, SelectionRegistrant {
   _RenderSelectableImageBlock({
     required String markdownPayload,
+    required String selectionBadgeLabel,
+    required double selectionBorderRadius,
     required Color selectionColor,
     required SelectionRegistrar? registrar,
   })  : _markdownPayload = markdownPayload,
+        _selectionBadgeLabel = selectionBadgeLabel,
+        _selectionBorderRadius = selectionBorderRadius,
         _selectionColor = selectionColor,
         _geometry = ValueNotifier<SelectionGeometry>(_noSelection) {
     this.registrar = registrar;
@@ -6917,6 +7456,26 @@ class _RenderSelectableImageBlock extends RenderProxyBox
   set markdownPayload(String value) {
     if (_markdownPayload == value) return;
     _markdownPayload = value;
+  }
+
+  String _selectionBadgeLabel;
+  String get selectionBadgeLabel => _selectionBadgeLabel;
+  set selectionBadgeLabel(String value) {
+    if (_selectionBadgeLabel == value) return;
+    _selectionBadgeLabel = value;
+    if (_geometry.value.hasSelection) {
+      markNeedsPaint();
+    }
+  }
+
+  double _selectionBorderRadius;
+  double get selectionBorderRadius => _selectionBorderRadius;
+  set selectionBorderRadius(double value) {
+    if (_selectionBorderRadius == value) return;
+    _selectionBorderRadius = value;
+    if (_geometry.value.hasSelection) {
+      markNeedsPaint();
+    }
   }
 
   Color _selectionColor;
@@ -7137,7 +7696,8 @@ class _RenderSelectableImageBlock extends RenderProxyBox
 
     final canvas = context.canvas;
     final rect = _highlightRect().shift(offset);
-    final rrect = RRect.fromRectAndRadius(rect, const Radius.circular(12));
+    final rrect =
+        RRect.fromRectAndRadius(rect, Radius.circular(_selectionBorderRadius));
 
     // 1. Same translucent wash as selected text (DefaultSelectionStyle), over the WHOLE image.
     //    Guarantee visibility on busy photos even if the theme color is extremely faint.
@@ -7155,14 +7715,14 @@ class _RenderSelectableImageBlock extends RenderProxyBox
       ..color = solid;
     canvas.drawRRect(rrect.deflate(1.5), framePaint);
 
-    // 3. `✓ 已选中图片` chip at top-left.
+    // 3. Selection chip (`✓ 已选中图片` / `✓ 已选中表格`) at top-left.
     final onChip =
         ThemeData.estimateBrightnessForColor(solid) == Brightness.dark
             ? Colors.white
             : const Color(0xFF1F1A14);
     final labelPainter = TextPainter(
       text: TextSpan(
-        text: '✓ 已选中图片',
+        text: _selectionBadgeLabel,
         style: TextStyle(
           fontSize: 11.5,
           fontWeight: FontWeight.w700,
@@ -7423,6 +7983,334 @@ class _IsolatedOriginalWebViewState extends State<_IsolatedOriginalWebView> {
 // =============================================================================
 // CUSTOM CONTEXT MENU, TYPOGRAPHY POPOVER & HELPER WIDGETS
 // =============================================================================
+/// Pure, testable velocity solver for smooth top/bottom viewport edge auto-scrolling
+/// while dragging selection handles (start/end) or dragging a mouse/touch selection
+/// across paragraphs.
+class ReaderSelectionEdgeAutoScrollSolver {
+  const ReaderSelectionEdgeAutoScrollSolver._();
+
+  static const double minHotZonePx = 68.0;
+  static const double maxHotZonePx = 116.0;
+  static const double hotZoneViewportFraction = 0.16;
+  static const double hardEdgeForcePx = 38.0;
+  static const double intentMoveThresholdPx = 4.0;
+  static const double reversalMoveThresholdPx = 10.0;
+  static const double minSpeedPxPerSec = 105.0;
+  static const double maxSpeedPxPerSec = 640.0;
+  static const double overdragBoostPxPerSec = 240.0;
+
+  /// Computes signed vertical scroll velocity in `px/s`
+  /// (`> 0` scrolls down, `< 0` scrolls up, `0` stops auto-scrolling).
+  static double computeVelocityPxPerSec({
+    required Rect viewportGlobalRect,
+    required double edgeGlobalY,
+    double? pointerGlobalY,
+    required double dragOriginY,
+    required double dragMinY,
+    required double dragMaxY,
+    required double scrollPixels,
+    required double minScrollExtent,
+    required double maxScrollExtent,
+  }) {
+    final vpHeight = viewportGlobalRect.height;
+    if (vpHeight <= 1.0) return 0.0;
+
+    final hotZone = math.min(
+      vpHeight * 0.35,
+      (vpHeight * hotZoneViewportFraction).clamp(minHotZonePx, maxHotZonePx),
+    );
+    final vpTop = viewportGlobalRect.top;
+    final vpBottom = viewportGlobalRect.bottom;
+
+    // Combine Flutter's selection edge Y (shifted upward by handle geometry and half line-height)
+    // with the actual finger/pointer Y so approaching either the top or bottom edge responds immediately.
+    final effectiveTopY = pointerGlobalY != null
+        ? math.min(edgeGlobalY, pointerGlobalY)
+        : edgeGlobalY;
+    final effectiveBottomY = pointerGlobalY != null
+        ? math.max(edgeGlobalY, pointerGlobalY)
+        : edgeGlobalY;
+
+    final bottomZoneStart = vpBottom - hotZone;
+    if (effectiveBottomY > bottomZoneStart &&
+        scrollPixels < maxScrollExtent - 0.5) {
+      final movedDown = (edgeGlobalY - dragOriginY >= intentMoveThresholdPx) ||
+          (edgeGlobalY - dragMinY >= reversalMoveThresholdPx) ||
+          (pointerGlobalY != null &&
+              pointerGlobalY - dragOriginY >= intentMoveThresholdPx);
+      final nearHardBottom = effectiveBottomY >= vpBottom - hardEdgeForcePx;
+      if (movedDown || nearHardBottom) {
+        final depth = (effectiveBottomY - bottomZoneStart) / hotZone;
+        return _speedFromDepth(depth);
+      }
+    }
+
+    final topZoneEnd = vpTop + hotZone;
+    if (effectiveTopY < topZoneEnd && scrollPixels > minScrollExtent + 0.5) {
+      final movedUp = (dragOriginY - edgeGlobalY >= intentMoveThresholdPx) ||
+          (dragMaxY - edgeGlobalY >= reversalMoveThresholdPx) ||
+          (pointerGlobalY != null &&
+              dragOriginY - pointerGlobalY >= intentMoveThresholdPx);
+      final nearHardTop = effectiveTopY <= vpTop + hardEdgeForcePx;
+      if (movedUp || nearHardTop) {
+        final depth = (topZoneEnd - effectiveTopY) / hotZone;
+        return -_speedFromDepth(depth);
+      }
+    }
+
+    return 0.0;
+  }
+
+  static double _speedFromDepth(double rawDepth) {
+    if (rawDepth <= 0.0) return 0.0;
+    final t = rawDepth.clamp(0.0, 1.0);
+    final eased = t * t;
+    var speed =
+        minSpeedPxPerSec + (maxSpeedPxPerSec - minSpeedPxPerSec) * eased;
+    if (rawDepth > 1.0) {
+      final over = ((rawDepth - 1.0).clamp(0.0, 0.75)) / 0.75;
+      speed += over * overdragBoostPxPerSec;
+    }
+    return speed;
+  }
+}
+
+/// Wraps a scrollable subtree inside `SelectionArea` to provide generous, smooth
+/// top & bottom edge auto-scrolling whenever the user drags a selection start/end
+/// handle (or drags a mouse/touch selection) toward the top or bottom of the reader.
+class _ReaderSelectionEdgeAutoScroll extends StatefulWidget {
+  final ScrollController scrollController;
+  final Widget child;
+
+  const _ReaderSelectionEdgeAutoScroll({
+    required this.scrollController,
+    required this.child,
+  });
+
+  @override
+  State<_ReaderSelectionEdgeAutoScroll> createState() =>
+      _ReaderSelectionEdgeAutoScrollState();
+}
+
+class _ReaderSelectionEdgeAutoScrollState
+    extends State<_ReaderSelectionEdgeAutoScroll> {
+  final GlobalKey _viewportKey = GlobalKey();
+  late final _EdgeAutoScrollSelectionDelegate _delegate;
+
+  @override
+  void initState() {
+    super.initState();
+    _delegate = _EdgeAutoScrollSelectionDelegate(
+      scrollController: widget.scrollController,
+      viewportKey: _viewportKey,
+    );
+    GestureBinding.instance.pointerRouter
+        .addGlobalRoute(_handleGlobalPointerEvent);
+  }
+
+  @override
+  void didUpdateWidget(covariant _ReaderSelectionEdgeAutoScroll oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.scrollController != widget.scrollController) {
+      _delegate.scrollController = widget.scrollController;
+    }
+  }
+
+  void _handleGlobalPointerEvent(PointerEvent event) {
+    _delegate.onGlobalPointerEvent(event);
+  }
+
+  @override
+  void dispose() {
+    GestureBinding.instance.pointerRouter
+        .removeGlobalRoute(_handleGlobalPointerEvent);
+    _delegate.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SelectionContainer(
+      delegate: _delegate,
+      child: KeyedSubtree(
+        key: _viewportKey,
+        child: widget.child,
+      ),
+    );
+  }
+}
+
+class _EdgeAutoScrollSelectionDelegate
+    extends MultiSelectableSelectionContainerDelegate {
+  _EdgeAutoScrollSelectionDelegate({
+    required this.scrollController,
+    required this.viewportKey,
+  });
+
+  ScrollController scrollController;
+  final GlobalKey viewportKey;
+
+  final Map<int, Offset> _activePointers = <int, Offset>{};
+  bool _hasSeenPointerEvent = false;
+  SelectionEventType? _activeEdgeType;
+  double? _dragOriginY;
+  double? _dragMinY;
+  double? _dragMaxY;
+  Duration? _lastScrollFrameTs;
+
+  void onGlobalPointerEvent(PointerEvent event) {
+    if (event is PointerDownEvent) {
+      _hasSeenPointerEvent = true;
+      _activePointers[event.pointer] = event.position;
+      _resetDragTracking();
+    } else if (event is PointerMoveEvent) {
+      if (_activePointers.containsKey(event.pointer)) {
+        _activePointers[event.pointer] = event.position;
+      }
+    } else if (event is PointerUpEvent || event is PointerCancelEvent) {
+      _activePointers.remove(event.pointer);
+      if (_activePointers.isEmpty) {
+        _resetDragTracking();
+      }
+    }
+  }
+
+  void _resetDragTracking() {
+    _activeEdgeType = null;
+    _dragOriginY = null;
+    _dragMinY = null;
+    _dragMaxY = null;
+    _lastScrollFrameTs = null;
+  }
+
+  double? _nearestPointerY(double edgeY) {
+    double? bestY;
+    double bestDist = double.infinity;
+    for (final pos in _activePointers.values) {
+      final d = (pos.dy - edgeY).abs();
+      if (d <= 96.0 && d < bestDist) {
+        bestDist = d;
+        bestY = pos.dy;
+      }
+    }
+    return bestY;
+  }
+
+  @override
+  void ensureChildUpdated(Selectable selectable) {}
+
+  @override
+  SelectionResult handleClearSelection(ClearSelectionEvent event) {
+    _resetDragTracking();
+    return super.handleClearSelection(event);
+  }
+
+  @override
+  SelectionResult handleSelectWord(SelectWordSelectionEvent event) {
+    _resetDragTracking();
+    return super.handleSelectWord(event);
+  }
+
+  @override
+  SelectionResult handleSelectParagraph(SelectParagraphSelectionEvent event) {
+    _resetDragTracking();
+    return super.handleSelectParagraph(event);
+  }
+
+  @override
+  SelectionResult handleSelectionEdgeUpdate(SelectionEdgeUpdateEvent event) {
+    // Guard against stale scheduled post-frame edge updates after pointer release
+    // (also shields against Flutter 3.27's `_stopSelectionStartEdgeUpdate` bug).
+    if (_hasSeenPointerEvent && _activePointers.isEmpty) {
+      _resetDragTracking();
+      return super.handleSelectionEdgeUpdate(event);
+    }
+
+    final vpBox =
+        viewportKey.currentContext?.findRenderObject() as RenderBox?;
+    if (vpBox == null || !vpBox.hasSize || !scrollController.hasClients) {
+      return super.handleSelectionEdgeUpdate(event);
+    }
+
+    final vpRect = vpBox.localToGlobal(Offset.zero) & vpBox.size;
+    final edgeY = event.globalPosition.dy;
+    if (_activeEdgeType != event.type || _dragOriginY == null) {
+      _activeEdgeType = event.type;
+      _dragOriginY = edgeY;
+      _dragMinY = edgeY;
+      _dragMaxY = edgeY;
+      _lastScrollFrameTs = null;
+    } else {
+      _dragMinY = math.min(_dragMinY!, edgeY);
+      _dragMaxY = math.max(_dragMaxY!, edgeY);
+    }
+
+    final pos = scrollController.position;
+    final pointerY = _nearestPointerY(edgeY);
+    final velocity = ReaderSelectionEdgeAutoScrollSolver.computeVelocityPxPerSec(
+      viewportGlobalRect: vpRect,
+      edgeGlobalY: edgeY,
+      pointerGlobalY: pointerY,
+      dragOriginY: _dragOriginY!,
+      dragMinY: _dragMinY!,
+      dragMaxY: _dragMaxY!,
+      scrollPixels: pos.pixels,
+      minScrollExtent: pos.minScrollExtent,
+      maxScrollExtent: pos.maxScrollExtent,
+    );
+
+    if (velocity == 0.0) {
+      _lastScrollFrameTs = null;
+      return super.handleSelectionEdgeUpdate(event);
+    }
+
+    // Keep the forwarded edge slightly inside the viewport so Flutter's built-in
+    // EdgeDraggingAutoScroller does not start a competing animateTo while we drive
+    // smooth per-frame scrolling.
+    final clampedY = edgeY
+        .clamp(vpRect.top + 2.0, math.max(vpRect.top + 2.0, vpRect.bottom - 2.0))
+        .toDouble();
+    final forwarded = (clampedY == edgeY)
+        ? event
+        : (event.type == SelectionEventType.endEdgeUpdate
+            ? SelectionEdgeUpdateEvent.forEnd(
+                globalPosition: Offset(event.globalPosition.dx, clampedY),
+                granularity: event.granularity,
+              )
+            : SelectionEdgeUpdateEvent.forStart(
+                globalPosition: Offset(event.globalPosition.dx, clampedY),
+                granularity: event.granularity,
+              ));
+    super.handleSelectionEdgeUpdate(forwarded);
+
+    final nowTs = SchedulerBinding.instance.currentSystemFrameTimeStamp;
+    if (_lastScrollFrameTs != null && nowTs <= _lastScrollFrameTs!) {
+      // Already stepped on this frame; ensure the next frame runs so held edges keep scrolling.
+      SchedulerBinding.instance.scheduleFrame();
+      return SelectionResult.pending;
+    }
+
+    final double dtSeconds;
+    if (_lastScrollFrameTs == null) {
+      dtSeconds = 1.0 / 60.0;
+    } else {
+      dtSeconds = ((nowTs - _lastScrollFrameTs!).inMicroseconds / 1e6)
+          .clamp(1.0 / 240.0, 0.05);
+    }
+    _lastScrollFrameTs = nowTs;
+
+    final nextPixels = (pos.pixels + velocity * dtSeconds)
+        .clamp(pos.minScrollExtent, pos.maxScrollExtent)
+        .toDouble();
+    if ((nextPixels - pos.pixels).abs() >= 0.25) {
+      pos.jumpTo(nextPixels);
+      return SelectionResult.pending;
+    }
+
+    return SelectionResult.end;
+  }
+}
+
 /// Pure, testable geometry solver for `_ReaderSelectionToolbar`:
 /// 1. Prefers placing above `anchorAbove` for short/medium selections.
 /// 2. Falls back to placing below `anchorBelow` (near finger release point) when `anchorAbove` is off-screen.
@@ -8167,10 +9055,20 @@ class _EmptyBlocksBookFallback extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  SelectableText(
-                    hl.text,
-                    style: _resolveBodyTextStyle(palette, settings),
-                  ),
+                  if (highlightMarkdownNeedsRichRender(hl.text))
+                    NativeMarkdownView(
+                      markdown: hl.text,
+                      palette: palette,
+                      baseFontSize: settings.fontSize * 0.92,
+                      lineHeight: settings.lineHeight,
+                      sourceUrl: doc.meta.sourceUrl ?? doc.meta.url,
+                      maxImageHeight: 220,
+                    )
+                  else
+                    SelectableText(
+                      hl.text,
+                      style: _resolveBodyTextStyle(palette, settings),
+                    ),
                   if (hl.note.trim().isNotEmpty) ...[
                     const SizedBox(height: 8),
                     Text(

@@ -49,6 +49,8 @@ class IcloudConfigSyncService {
     'desktop_gateway_token',
     'mobile_gateway_url',
     'tailscale_gateway_url',
+    'bark_server_url',
+    'bark_device_key',
   };
 
   static const Set<String> _preferenceKeys = {
@@ -94,6 +96,19 @@ class IcloudConfigSyncService {
     'image_base_url',
     'image_model',
     'oss_relay_enabled',
+    'bark_enabled',
+    'bark_group',
+    'bark_is_archive',
+    'bark_notify_blog_complete',
+    'bark_notify_blog_error',
+    'bark_notify_sync_error',
+    'bark_notify_in_mobile_foreground',
+    'bark_complete_level',
+    'bark_complete_sound',
+    'bark_error_level',
+    'bark_error_sound',
+    'bark_icon',
+    'bark_custom_url',
   };
 
   bool _initialized = false;
@@ -218,6 +233,20 @@ class IcloudConfigSyncService {
       'image_provider': s.imageProvider,
       'image_reuse_ai_config': s.imageReuseAiConfig.toString(),
       'image_model': s.imageModel,
+      'list_swipe_enabled': s.listSwipeEnabled.toString(),
+      'list_swipe_actions': jsonEncode(s.listSwipeActions),
+      'bark_enabled': s.barkEnabled.toString(),
+      'bark_group': s.barkGroup,
+      'bark_is_archive': s.barkIsArchive.toString(),
+      'bark_notify_blog_complete': s.barkNotifyBlogComplete.toString(),
+      'bark_notify_blog_error': s.barkNotifyBlogError.toString(),
+      'bark_notify_sync_error': s.barkNotifySyncError.toString(),
+      'bark_notify_in_mobile_foreground':
+          s.barkNotifyInMobileForeground.toString(),
+      'bark_complete_level': s.barkCompleteLevel,
+      'bark_complete_sound': s.barkCompleteSound,
+      'bark_error_level': s.barkErrorLevel,
+      'bark_error_sound': s.barkErrorSound,
     };
     void putIfNonEmpty(String k, String? v) {
       if (v != null && v.trim().isNotEmpty && !v.contains('•')) {
@@ -244,13 +273,18 @@ class IcloudConfigSyncService {
     putIfNonEmpty('oss_custom_domain', s.ossCustomDomain);
     putIfNonEmpty('youtube_cookie', s.youtubeCookie);
     putIfNonEmpty('bilibili_cookie', s.bilibiliCookie);
+    putIfNonEmpty('bark_server_url', s.barkServerUrl);
+    putIfNonEmpty('bark_device_key', s.barkDeviceKey);
+    putIfNonEmpty('bark_icon', s.barkIcon);
+    putIfNonEmpty('bark_custom_url', s.barkCustomUrl);
     return map;
   }
 
   bool hasAnyLocalSecrets(AppSettings s) {
     return (s.readwiseToken?.trim().isNotEmpty == true) ||
         (s.openaiApiKey?.trim().isNotEmpty == true) ||
-        (s.ossBucket?.trim().isNotEmpty == true);
+        (s.ossBucket?.trim().isNotEmpty == true) ||
+        (s.barkServerUrl?.trim().isNotEmpty == true);
   }
 
   /// Pushes [local] settings to iCloud, preserving any non-empty secrets

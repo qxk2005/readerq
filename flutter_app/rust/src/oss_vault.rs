@@ -477,6 +477,8 @@ const OSS_SYNCED_PREF_KEYS: &[&str] = &[
     "image_reuse_ai_config",
     "image_base_url",
     "image_model",
+    "list_swipe_enabled",
+    "list_swipe_actions",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

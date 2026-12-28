@@ -5,6 +5,7 @@ use crate::agent_store::{
 };
 use crate::db::{
     get_document_full, get_settings, open_db, query_work_topic_candidates,
+    query_work_topic_resonances,
 };
 use crate::models::{
     AppSettings, BlockWorkAnnotation, DocWorkInsight, DocumentMeta, WorkRecommendationItem,
@@ -364,16 +365,32 @@ pub fn score_document_against_topics_0ms(
     plain_head: &str,
     topics: &[WorkTopic],
 ) -> (i64, Vec<(String, String, Vec<String>)>) {
-    if topics.is_empty() {
-        return (0, vec![]);
-    }
+    let scores = score_work_topic_matches(meta, plain_head, topics);
+    let best = scores.iter().map(|hit| hit.score).max().unwrap_or(0);
+    let matches = scores
+        .into_iter()
+        .map(|hit| (hit.topic.id.clone(), hit.topic.title.clone(), hit.keywords))
+        .collect();
+    (best, matches)
+}
+
+struct ScoredWorkTopic<'a> {
+    topic: &'a WorkTopic,
+    score: i64,
+    keywords: Vec<String>,
+}
+
+fn score_work_topic_matches<'a>(
+    meta: &DocumentMeta,
+    plain_head: &str,
+    topics: &'a [WorkTopic],
+) -> Vec<ScoredWorkTopic<'a>> {
     let title_lower = meta.title.to_lowercase();
     let tags_lower = meta.tags.join(" ").to_lowercase();
     let summary_lower = meta.summary.as_deref().unwrap_or("").to_lowercase();
     let body_lower = plain_head.chars().take(3600).collect::<String>().to_lowercase();
 
-    let mut best_total_score = 0i64;
-    let mut matched: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut matched = Vec::new();
 
     for topic in topics.iter().filter(|t| t.status == "active") {
         let mut topic_score = 0i64;
@@ -414,15 +431,15 @@ pub fn score_document_against_topics_0ms(
         }
 
         if topic_score > 0 {
-            let weighted = (topic_score + topic.priority * 3).clamp(0, 99);
-            if weighted > best_total_score {
-                best_total_score = weighted;
-            }
-            matched.push((topic.id.clone(), topic.title.clone(), hit_kws));
+            matched.push(ScoredWorkTopic {
+                topic,
+                score: (topic_score + topic.priority * 3).clamp(0, 99),
+                keywords: hit_kws,
+            });
         }
     }
 
-    (best_total_score, matched)
+    matched
 }
 
 /// Analyzes an open article to surface the Top Topic Resonance Card + Block-Anchored Margin Capsules
@@ -682,10 +699,47 @@ pub fn recommend_work_articles(
         return Ok(vec![]);
     }
 
+    let candidates = work_article_candidates(conn, &topics, location_filter);
+    let mut scored: Vec<WorkRecommendationItem> = Vec::new();
+    for doc in candidates {
+        let (score, matched) = score_document_against_topics_0ms(&doc, "", &topics);
+        if score < 18 || matched.is_empty() {
+            continue;
+        }
+        // Strictly stable score (NO volatile `unread_boost` so opening/reading never reshuffles the queue!)
+        let final_score = score.clamp(1, 99);
+        let best = &matched[0];
+        let kw_display = if best.2.is_empty() {
+            best.1.clone()
+        } else {
+            best.2.join(" · ")
+        };
+        let reason = metadata_recommendation_reason(&doc, &best.1, &kw_display);
+        scored.push(WorkRecommendationItem {
+            document: doc,
+            matched_topic_id: best.0.clone(),
+            matched_topic_title: best.1.clone(),
+            score: final_score,
+            reason,
+            is_external_candidate: false,
+            external_url: None,
+        });
+    }
+
+    sort_work_recommendations(&mut scored);
+    scored.truncate(limit.max(1));
+    Ok(scored)
+}
+
+fn work_article_candidates(
+    conn: &Connection,
+    topics: &[WorkTopic],
+    location_filter: Option<&str>,
+) -> Vec<DocumentMeta> {
     let mut candidate_map: HashMap<String, DocumentMeta> = HashMap::new();
 
     // 1. Pull candidate documents via pure-metadata queries ordered strictly by cloud published_date/saved_at
-    for t in &topics {
+    for t in topics {
         let mut terms = t.keywords.clone();
         terms.push(t.title.clone());
         let mut seen_terms: HashSet<String> = HashSet::new();
@@ -714,39 +768,21 @@ pub fn recommend_work_articles(
         }
     }
 
-    let mut scored: Vec<WorkRecommendationItem> = Vec::new();
-    for doc in candidate_map.into_values() {
-        let (score, matched) = score_document_against_topics_0ms(&doc, "", &topics);
-        if score < 18 || matched.is_empty() {
-            continue;
-        }
-        // Strictly stable score (NO volatile `unread_boost` so opening/reading never reshuffles the queue!)
-        let final_score = score.clamp(1, 99);
-        let best = &matched[0];
-        let kw_display = if best.2.is_empty() {
-            best.1.clone()
-        } else {
-            best.2.join(" · ")
-        };
-        let loc_tag = match doc.location.as_str() {
-            "feed" => "RSS 订阅流",
-            "archive" => "归档遗珠",
-            "later" => "稍后读",
-            _ => "待读收件箱",
-        };
-        scored.push(WorkRecommendationItem {
-            document: doc,
-            matched_topic_id: best.0.clone(),
-            matched_topic_title: best.1.clone(),
-            score: final_score,
-            reason: format!("来自{loc_tag} · 契合课题《{}》（命中：{kw_display}）", best.1),
-            is_external_candidate: false,
-            external_url: None,
-        });
-    }
+    candidate_map.into_values().collect()
+}
 
-    // Strictly deterministic cross-device total order: score DESC -> published/created date DESC -> id DESC
-    scored.sort_by(|a, b| {
+fn metadata_recommendation_reason(doc: &DocumentMeta, topic: &str, keywords: &str) -> String {
+    let source = match doc.location.as_str() {
+        "feed" => "RSS 订阅流",
+        "archive" => "归档遗珠",
+        "later" => "稍后读",
+        _ => "待读收件箱",
+    };
+    format!("来自{source} · 契合课题《{topic}》（命中：{keywords}）")
+}
+
+fn sort_work_recommendations(items: &mut [WorkRecommendationItem]) {
+    items.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
             .then_with(|| {
@@ -754,8 +790,79 @@ pub fn recommend_work_articles(
             })
             .then_with(|| b.document.id.cmp(&a.document.id))
     });
-    scored.truncate(limit.max(1));
-    Ok(scored)
+}
+
+#[derive(serde::Serialize)]
+pub struct WorkTopicRecommendations {
+    topic: WorkTopic,
+    articles: Vec<WorkRecommendationItem>,
+}
+
+/// Explore and the reading companion retain all active topics, including empty ones.
+pub fn browse_work_topic_articles(
+    conn: &Connection,
+    limit_per_topic: usize,
+) -> Result<Vec<WorkTopicRecommendations>> {
+    let topics = list_work_topics(conn, true)?;
+    if topics.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let mut groups: HashMap<String, HashMap<String, WorkRecommendationItem>> = HashMap::new();
+    for doc in work_article_candidates(conn, &topics, None) {
+        for hit in score_work_topic_matches(&doc, "", &topics) {
+            if hit.score < 18 {
+                continue;
+            }
+            let reason =
+                metadata_recommendation_reason(&doc, &hit.topic.title, &hit.keywords.join(" · "));
+            groups.entry(hit.topic.id.clone()).or_default().insert(
+                doc.id.clone(),
+                WorkRecommendationItem {
+                    document: doc.clone(),
+                    matched_topic_id: hit.topic.id.clone(),
+                    matched_topic_title: hit.topic.title.clone(),
+                    score: hit.score,
+                    reason,
+                    is_external_candidate: false,
+                    external_url: None,
+                },
+            );
+        }
+    }
+
+    let profile_hash = compute_work_profile_hash(&topics);
+    for (doc, score, titles) in query_work_topic_resonances(conn, &profile_hash)? {
+        for topic in topics.iter().filter(|topic| titles.contains(&topic.title)) {
+            groups
+                .entry(topic.id.clone())
+                .or_default()
+                .entry(doc.id.clone())
+                .or_insert_with(|| WorkRecommendationItem {
+                    document: doc.clone(),
+                    matched_topic_id: topic.id.clone(),
+                    matched_topic_title: topic.title.clone(),
+                    score: score.clamp(1, 99),
+                    reason: format!("正文分析 · 共鸣课题《{}》", topic.title),
+                    is_external_candidate: false,
+                    external_url: None,
+                });
+        }
+    }
+
+    Ok(topics
+        .into_iter()
+        .map(|topic| {
+            let mut articles: Vec<_> = groups
+                .remove(&topic.id)
+                .unwrap_or_default()
+                .into_values()
+                .collect();
+            sort_work_recommendations(&mut articles);
+            articles.truncate(limit_per_topic);
+            WorkTopicRecommendations { topic, articles }
+        })
+        .collect())
 }
 
 /// Invokes Codex (with web_search + Readwise MCP) to proactively hunt frontier external articles/papers
@@ -917,4 +1024,97 @@ pub fn extract_json_object(raw: &str) -> Option<Value> {
         return None;
     }
     serde_json::from_str::<Value>(&raw[start..=end]).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browse_topics_includes_secondary_and_current_resonance_matches() {
+        let path = std::env::temp_dir().join(format!(
+            "readerq_topic_browse_{}.db",
+            rand::random::<u64>()
+        ));
+        let mut conn = open_db(&path).unwrap();
+        let topics = [
+            ("routing", "智能路由", vec!["OpenRouter"], "active"),
+            ("pricing", "平台商业模式", vec!["平台定价"], "active"),
+            ("token", "业务token", vec![], "active"),
+            ("empty", "没有候选", vec![], "active"),
+            ("paused", "暂停研究", vec!["OpenRouter"], "paused"),
+        ];
+        for (id, title, keywords, status) in topics {
+            upsert_work_topic(
+                &conn,
+                &WorkTopic {
+                    id: id.into(),
+                    title: title.into(),
+                    description: String::new(),
+                    keywords: keywords.into_iter().map(str::to_owned).collect(),
+                    source_type: "manual".into(),
+                    priority: 5,
+                    status: status.into(),
+                    updated_at: "2026-12-08".into(),
+                },
+            )
+            .unwrap();
+        }
+        crate::db::upsert_documents_batch(
+            &mut conn,
+            &[
+                ("mixed", "OpenRouter 与平台定价", "new"),
+                ("cached", "数据如何交付", "later"),
+                ("stale", "陈旧共鸣", "later"),
+                ("archive", "已读共鸣", "archive"),
+            ]
+            .map(|(id, title, location)| crate::db::DocumentInput {
+                id: id.into(),
+                title: Some(title.into()),
+                location: Some(location.into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let profile = compute_work_profile_hash(&list_work_topics(&conn, true).unwrap());
+        for (id, hash) in [
+            ("cached", profile.as_str()),
+            ("stale", "old"),
+            ("archive", profile.as_str()),
+        ] {
+            upsert_doc_work_insight(
+                &conn,
+                &DocWorkInsight {
+                    document_id: id.into(),
+                    profile_hash: hash.into(),
+                    relevance_score: 89,
+                    matched_topics: vec!["业务token".into()],
+                    top_summary: "根据正文识别的数据交付机会".into(),
+                    actionable_takeaway: String::new(),
+                    block_annotations: vec![],
+                    updated_at: "2026-12-08".into(),
+                },
+            )
+            .unwrap();
+        }
+
+        let groups = browse_work_topic_articles(&conn, 24).unwrap();
+        assert_eq!(groups.len(), 4);
+        let documents = |topic_id: &str| {
+            groups
+                .iter()
+                .find(|group| group.topic.id == topic_id)
+                .unwrap()
+                .articles
+                .iter()
+                .map(|item| item.document.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(documents("routing"), ["mixed"]);
+        assert_eq!(documents("pricing"), ["mixed"]);
+        assert_eq!(documents("token"), ["cached"]);
+        assert!(documents("empty").is_empty());
+        drop(conn);
+        std::fs::remove_file(path).unwrap();
+    }
 }

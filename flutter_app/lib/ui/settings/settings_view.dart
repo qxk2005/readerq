@@ -19,6 +19,7 @@ import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 import '../common/masterpiece_glass.dart';
 import '../common/safe_toast.dart';
+import '../common/swipeable_article_row.dart';
 import '../video/video_studio_pane.dart';
 import 'agent_settings_tab.dart';
 import 'ai_model_combobox.dart';
@@ -175,6 +176,58 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   int _ttsCacheFileCount = 0;
   int _ttsCacheTotalBytes = 0;
 
+  // Bark Push Notification controllers & test state
+  late final TextEditingController _barkServerUrlCtrl;
+  late final TextEditingController _barkDeviceKeyCtrl;
+  late final TextEditingController _barkGroupCtrl;
+  late final TextEditingController _barkIconCtrl;
+  late final TextEditingController _barkCustomUrlCtrl;
+  bool _obscureBarkServerUrl = true;
+  bool _obscureBarkDeviceKey = true;
+  bool _isSavingBark = false;
+  bool _isTestingBark = false;
+  String? _barkTestBanner;
+  bool _barkTestIsError = false;
+
+  static const List<(String, String)> _barkLevelOptions = [
+    ('active', '普通提醒 (active)'),
+    ('timeSensitive', '时效性提醒 (timeSensitive)'),
+    ('passive', '静默归档 (passive)'),
+    ('critical', '重要警报 (critical)'),
+  ];
+
+  static const List<(String, String)> _barkSoundOptions = [
+    ('', '系统默认'),
+    ('minuet', 'minuet（轻盈推荐）'),
+    ('alarm', 'alarm（告警推荐）'),
+    ('anticipate', 'anticipate'),
+    ('bell', 'bell'),
+    ('birdsong', 'birdsong'),
+    ('calypso', 'calypso'),
+    ('chime', 'chime'),
+    ('electronic', 'electronic'),
+    ('glass', 'glass'),
+    ('gotosleep', 'gotosleep'),
+    ('healthnotification', 'healthnotification'),
+    ('horn', 'horn'),
+    ('ladder', 'ladder'),
+    ('mailsent', 'mailsent'),
+    ('multiwayinvitation', 'multiwayinvitation'),
+    ('newmail', 'newmail'),
+    ('newsflash', 'newsflash'),
+    ('noir', 'noir'),
+    ('paymentsuccess', 'paymentsuccess'),
+    ('shake', 'shake'),
+    ('sherwoodforest', 'sherwoodforest'),
+    ('silence', 'silence'),
+    ('spell', 'spell'),
+    ('suspense', 'suspense'),
+    ('telegraph', 'telegraph'),
+    ('tiptoes', 'tiptoes'),
+    ('typewriters', 'typewriters'),
+    ('update', 'update'),
+  ];
+
   bool _controllersHydrated = false;
 
   static const String _workspaceLegacyDbPath =
@@ -208,7 +261,16 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         TextEditingController(text: s.ttsDoubaoAccessToken ?? '');
     _ttsDoubaoResourceCtrl = TextEditingController(text: s.ttsDoubaoResourceId);
 
-    if (s.readwiseToken != null || s.openaiApiKey != null || s.ossBucket != null) {
+    _barkServerUrlCtrl = TextEditingController(text: s.barkServerUrl ?? '');
+    _barkDeviceKeyCtrl = TextEditingController(text: s.barkDeviceKey ?? '');
+    _barkGroupCtrl = TextEditingController(text: s.barkGroup);
+    _barkIconCtrl = TextEditingController(text: s.barkIcon ?? '');
+    _barkCustomUrlCtrl = TextEditingController(text: s.barkCustomUrl ?? '');
+
+    if (s.readwiseToken != null ||
+        s.openaiApiKey != null ||
+        s.ossBucket != null ||
+        s.barkServerUrl != null) {
       _controllersHydrated = true;
     }
     _detailScrollCtrl.addListener(_onDetailScrolled);
@@ -324,6 +386,11 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     _ttsDoubaoAppIdCtrl.text = s.ttsDoubaoAppId ?? '';
     _ttsDoubaoTokenCtrl.text = s.ttsDoubaoAccessToken ?? '';
     _ttsDoubaoResourceCtrl.text = s.ttsDoubaoResourceId;
+    _barkServerUrlCtrl.text = s.barkServerUrl ?? '';
+    _barkDeviceKeyCtrl.text = s.barkDeviceKey ?? '';
+    _barkGroupCtrl.text = s.barkGroup;
+    _barkIconCtrl.text = s.barkIcon ?? '';
+    _barkCustomUrlCtrl.text = s.barkCustomUrl ?? '';
     _controllersHydrated = true;
   }
 
@@ -424,6 +491,11 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     _ttsDoubaoAppIdCtrl.dispose();
     _ttsDoubaoTokenCtrl.dispose();
     _ttsDoubaoResourceCtrl.dispose();
+    _barkServerUrlCtrl.dispose();
+    _barkDeviceKeyCtrl.dispose();
+    _barkGroupCtrl.dispose();
+    _barkIconCtrl.dispose();
+    _barkCustomUrlCtrl.dispose();
     super.dispose();
   }
 
@@ -1057,6 +1129,29 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         ],
       ),
       const _SettingsCategorySpec(
+        id: 'notifications',
+        label: '通知与推送',
+        subtitle: 'Bark iPhone 推送服务器、AI 博客完成与后台同步异常提醒',
+        icon: LucideIcons.bell,
+        subSections: [
+          _SettingsSubSectionSpec(
+            id: 'notif_bark_conn',
+            label: 'Bark 服务器与密钥配置',
+            keywords: 'bark 通知 推送 cloudflare worker device_key iphone 服务器 私密路径 测试',
+          ),
+          _SettingsSubSectionSpec(
+            id: 'notif_bark_events',
+            label: '事件开关与多端防打扰',
+            keywords: 'bark 博客 完成 异常 同步 冷却 去重 后台 前台 防打扰',
+          ),
+          _SettingsSubSectionSpec(
+            id: 'notif_bark_style',
+            label: '提醒级别、提示音与跳转',
+            keywords: 'bark 铃声 声音 级别 active timeSensitive critical 归档 图标 deep link 跳转',
+          ),
+        ],
+      ),
+      const _SettingsCategorySpec(
         id: 'storage',
         label: '存储与旧库迁移',
         subtitle: '十万级 SQLite WAL + Zstd 冷热分离看板、缓存配额与旧库导入',
@@ -1099,6 +1194,11 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             id: 'app_typo',
             label: '字体排版与触觉反馈',
             keywords: '字体 字号 行距 页宽 震动 触觉 语速',
+          ),
+          _SettingsSubSectionSpec(
+            id: 'app_swipe',
+            label: '文章列表滑动操作',
+            keywords: '滑动 左滑 手势 抽屉 归档 删除 稍后读 收件箱 标签 更多 列表 swipe',
           ),
           _SettingsSubSectionSpec(
             id: 'app_tts',
@@ -1245,6 +1345,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           wrapSection: _wrapSectionAnchor,
         ),
       'vault' => _buildOssAndVaultTab(palette),
+      'notifications' => _buildBarkNotificationsTab(palette, settings),
       'storage' =>
         _buildStorageAndMigrationTab(palette, settings, statsAsync),
       'appearance' => _buildAppearanceAndTtsTab(palette, settings),
@@ -3848,6 +3949,504 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   // ===========================================================================
   // Tab 3: 10万级存储与旧库迁移
   // ===========================================================================
+  Future<void> _saveBarkSettings({bool showToast = true}) async {
+    setState(() => _isSavingBark = true);
+    try {
+      await ref.read(settingsProvider.notifier).updateMap({
+        'bark_server_url': _barkServerUrlCtrl.text.trim(),
+        'bark_device_key': _barkDeviceKeyCtrl.text.trim(),
+        'bark_group': _barkGroupCtrl.text.trim().isEmpty
+            ? 'ReaderQ'
+            : _barkGroupCtrl.text.trim(),
+        'bark_icon': _barkIconCtrl.text.trim(),
+        'bark_custom_url': _barkCustomUrlCtrl.text.trim(),
+      });
+      if (showToast) {
+        _showToast('已保存 Bark 推送配置（敏感地址仅通过 iCloud / OSS 加密保险箱同步）');
+      }
+    } catch (e) {
+      _showToast('保存 Bark 配置失败：$e', isError: true);
+    } finally {
+      if (mounted) setState(() => _isSavingBark = false);
+    }
+  }
+
+  Future<void> _sendBarkTestPush(AppSettings settings) async {
+    if (_isTestingBark) return;
+    final serverUrl = _barkServerUrlCtrl.text.trim();
+    if (serverUrl.isEmpty) {
+      setState(() {
+        _barkTestIsError = true;
+        _barkTestBanner = '请先填写 Bark 服务器地址（支持 Cloudflare Worker 私密路径）';
+      });
+      return;
+    }
+    setState(() {
+      _isTestingBark = true;
+      _barkTestBanner = null;
+      _barkTestIsError = false;
+    });
+    try {
+      await _saveBarkSettings(showToast: false);
+      if (!ReaderQCoreBridge.instance.isInitialized) {
+        if (!mounted) return;
+        setState(() {
+          _isTestingBark = false;
+          _barkTestIsError = true;
+          _barkTestBanner = '核心引擎尚未初始化，无法发送测试推送';
+        });
+        return;
+      }
+      final task = ReaderQCoreBridge.instance.invokeStream(
+        'test_bark_notification',
+        {
+          'bark_server_url': serverUrl,
+          'bark_device_key': _barkDeviceKeyCtrl.text.trim(),
+          'bark_group': _barkGroupCtrl.text.trim().isEmpty
+              ? 'ReaderQ'
+              : _barkGroupCtrl.text.trim(),
+          'bark_is_archive': settings.barkIsArchive,
+          'bark_complete_level': settings.barkCompleteLevel,
+          'bark_complete_sound': settings.barkCompleteSound,
+          'bark_icon': _barkIconCtrl.text.trim(),
+          'bark_custom_url': _barkCustomUrlCtrl.text.trim(),
+        },
+      );
+      final res = await task.result as Map<String, dynamic>?;
+      if (!mounted) return;
+      final ok = res?['ok'] == true;
+      final via = (res?['via'] ?? '').toString();
+      final masked = (res?['endpoint_masked'] ?? '').toString();
+      final msg = (res?['message'] ?? '').toString();
+      setState(() {
+        _isTestingBark = false;
+        _barkTestIsError = !ok;
+        _barkTestBanner = ok
+            ? '✅ 测试推送已发送（通道：${via.isEmpty ? 'direct' : via}，端点：$masked）'
+            : '❌ 测试推送失败（端点：$masked）：$msg';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isTestingBark = false;
+        _barkTestIsError = true;
+        _barkTestBanner = '❌ 测试推送异常：$e';
+      });
+    }
+  }
+
+  Widget _buildBarkNotificationsTab(
+    ReaderPalette palette,
+    AppSettings settings,
+  ) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _wrapSectionAnchor(
+          'notif_bark_conn',
+          FrostedShadCard(
+            palette: palette,
+            padding: const EdgeInsets.all(22),
+            title: Row(
+              children: [
+                Icon(LucideIcons.bell, size: 18, color: palette.accent),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Bark 服务器与密钥配置',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            description: Text(
+              '接入自部署 Cloudflare Worker Bark 后端或官方 Bark 服务。服务器地址（含私密路径）与 Device Key 仅通过 Apple iCloud 与阿里云 OSS AES-256-GCM 加密保险箱跨端同步，日志自动脱敏绝不泄露明文。',
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.5,
+                color: palette.textSecondary,
+              ),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.only(top: 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  ShadSwitch(
+                    value: settings.barkEnabled,
+                    onChanged: (val) {
+                      ref.read(settingsProvider.notifier).updateMap({
+                        'bark_enabled': val.toString(),
+                      });
+                    },
+                    label: Text(
+                      '启用 Bark 多端推送通知',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                    sublabel: Text(
+                      '开启后，macOS / Windows 电脑端与 iOS / Android 手机端统一通过 Rust 核心层异步推送，绝不阻塞阅读与同步。',
+                      style: TextStyle(fontSize: 12, color: palette.textMuted),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  _buildLabeledInput(
+                    palette: palette,
+                    label: 'Bark 服务器地址（含私密路径）',
+                    controller: _barkServerUrlCtrl,
+                    placeholder: 'https://your-worker.workers.dev/<私密路径> 或完整推送 URL',
+                    obscureText: _obscureBarkServerUrl,
+                    onToggleObscure: () => setState(
+                      () => _obscureBarkServerUrl = !_obscureBarkServerUrl,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  _buildLabeledInput(
+                    palette: palette,
+                    label: 'Device Key（可选）',
+                    controller: _barkDeviceKeyCtrl,
+                    placeholder: '填写后自动 POST 至 /push 并携带 device_key；若地址已含 Key 可留空',
+                    obscureText: _obscureBarkDeviceKey,
+                    onToggleObscure: () => setState(
+                      () => _obscureBarkDeviceKey = !_obscureBarkDeviceKey,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 10,
+                    children: [
+                      ShadButton(
+                        enabled: !_isSavingBark,
+                        icon: const Icon(LucideIcons.save, size: 15),
+                        onPressed: () => unawaited(_saveBarkSettings()),
+                        child: Text(_isSavingBark ? '保存中…' : '保存推送配置'),
+                      ),
+                      ShadButton.secondary(
+                        enabled: !_isTestingBark,
+                        icon: const Icon(LucideIcons.send, size: 15),
+                        onPressed: () => unawaited(_sendBarkTestPush(settings)),
+                        child: Text(_isTestingBark ? '正在发送…' : '发送测试推送'),
+                      ),
+                    ],
+                  ),
+                  if (_barkTestBanner != null)
+                    _buildDiagnosticBanner(
+                      palette: palette,
+                      text: _barkTestBanner,
+                      isError: _barkTestIsError,
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        _wrapSectionAnchor(
+          'notif_bark_events',
+          FrostedShadCard(
+            palette: palette,
+            padding: const EdgeInsets.all(22),
+            title: Text(
+              '事件开关与多端防打扰',
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+                color: palette.textPrimary,
+              ),
+            ),
+            description: Text(
+              '聚焦核心高价值事件，避免无效弹窗干扰阅读专注力。',
+              style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.only(top: 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  ShadSwitch(
+                    value: settings.barkNotifyBlogComplete,
+                    onChanged: (val) {
+                      ref.read(settingsProvider.notifier).updateMap({
+                        'bark_notify_blog_complete': val.toString(),
+                      });
+                    },
+                    label: Text(
+                      'AI 博客生成完成通知',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                    sublabel: Text(
+                      '含篇幅字数、耗时、OSS 同步状态与触发设备；点击自动跳转至对应文章的 AI 博客视图。',
+                      style: TextStyle(fontSize: 12, color: palette.textMuted),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  ShadSwitch(
+                    value: settings.barkNotifyBlogError,
+                    onChanged: (val) {
+                      ref.read(settingsProvider.notifier).updateMap({
+                        'bark_notify_blog_error': val.toString(),
+                      });
+                    },
+                    label: Text(
+                      'AI 博客生成异常通知',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                    sublabel: Text(
+                      '生成失败时推送告警并附带错误详情一键复制（主动取消不推送）。',
+                      style: TextStyle(fontSize: 12, color: palette.textMuted),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  ShadSwitch(
+                    value: settings.barkNotifySyncError,
+                    onChanged: (val) {
+                      ref.read(settingsProvider.notifier).updateMap({
+                        'bark_notify_sync_error': val.toString(),
+                      });
+                    },
+                    label: Text(
+                      '后台 / 离线 / OSS 同步异常通知',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                    sublabel: Text(
+                      '覆盖 Readwise 同步、离线分桶、高亮回填、变更队列与 OSS 同步；内置 15 分钟同类错误冷却去重，主动取消不推。',
+                      style: TextStyle(fontSize: 12, color: palette.textMuted),
+                    ),
+                  ),
+                  Divider(height: 24, color: palette.border),
+                  ShadSwitch(
+                    value: settings.barkNotifyInMobileForeground,
+                    onChanged: (val) {
+                      ref.read(settingsProvider.notifier).updateMap({
+                        'bark_notify_in_mobile_foreground': val.toString(),
+                      });
+                    },
+                    label: Text(
+                      '手机端前台时也推送',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                    sublabel: Text(
+                      '默认关闭：电脑端始终推送；手机端仅在后台/锁屏时推送，避免在前台盯着页面时重复弹窗。',
+                      style: TextStyle(fontSize: 12, color: palette.textMuted),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        _wrapSectionAnchor(
+          'notif_bark_style',
+          FrostedShadCard(
+            palette: palette,
+            padding: const EdgeInsets.all(22),
+            title: Text(
+              '提醒级别、提示音与跳转',
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+                color: palette.textPrimary,
+              ),
+            ),
+            description: Text(
+              '分别设置完成与异常事件的 Bark 通知级别、提示音及默认跳转行为。',
+              style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.only(top: 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _buildLabeledInput(
+                    palette: palette,
+                    label: '通知分组名称 (Group)',
+                    controller: _barkGroupCtrl,
+                    placeholder: 'ReaderQ',
+                  ),
+                  const SizedBox(height: 14),
+                  ShadSwitch(
+                    value: settings.barkIsArchive,
+                    onChanged: (val) {
+                      ref.read(settingsProvider.notifier).updateMap({
+                        'bark_is_archive': val.toString(),
+                      });
+                    },
+                    label: Text(
+                      '写入 Bark 历史归档 (isArchive)',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                    sublabel: Text(
+                      '关闭后仅临时弹窗提醒，不保存到 Bark App 的历史消息列表。',
+                      style: TextStyle(fontSize: 12, color: palette.textMuted),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Wrap(
+                    spacing: 16,
+                    runSpacing: 14,
+                    children: [
+                      _buildBarkDropdown(
+                        palette: palette,
+                        label: '完成事件提醒级别',
+                        value: settings.barkCompleteLevel,
+                        options: _barkLevelOptions,
+                        onChanged: (v) {
+                          ref.read(settingsProvider.notifier).updateMap({
+                            'bark_complete_level': v,
+                          });
+                        },
+                      ),
+                      _buildBarkDropdown(
+                        palette: palette,
+                        label: '完成事件提示音',
+                        value: settings.barkCompleteSound,
+                        options: _barkSoundOptions,
+                        onChanged: (v) {
+                          ref.read(settingsProvider.notifier).updateMap({
+                            'bark_complete_sound': v,
+                          });
+                        },
+                      ),
+                      _buildBarkDropdown(
+                        palette: palette,
+                        label: '异常事件提醒级别',
+                        value: settings.barkErrorLevel,
+                        options: _barkLevelOptions,
+                        onChanged: (v) {
+                          ref.read(settingsProvider.notifier).updateMap({
+                            'bark_error_level': v,
+                          });
+                        },
+                      ),
+                      _buildBarkDropdown(
+                        palette: palette,
+                        label: '异常事件提示音',
+                        value: settings.barkErrorSound,
+                        options: _barkSoundOptions,
+                        onChanged: (v) {
+                          ref.read(settingsProvider.notifier).updateMap({
+                            'bark_error_sound': v,
+                          });
+                        },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  _buildLabeledInput(
+                    palette: palette,
+                    label: '自定义通知图标 URL（可选）',
+                    controller: _barkIconCtrl,
+                    placeholder: 'https://example.com/readerq-icon.png',
+                  ),
+                  const SizedBox(height: 14),
+                  _buildLabeledInput(
+                    palette: palette,
+                    label: '自定义点击跳转 URL（可选）',
+                    controller: _barkCustomUrlCtrl,
+                    placeholder: '留空默认自动跳转 readerq://read/<id>?view=blog 或设置页',
+                  ),
+                  const SizedBox(height: 16),
+                  ShadButton.outline(
+                    enabled: !_isSavingBark,
+                    icon: const Icon(LucideIcons.save, size: 15),
+                    onPressed: () => unawaited(_saveBarkSettings()),
+                    child: const Text('保存样式与跳转设置'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildBarkDropdown({
+    required ReaderPalette palette,
+    required String label,
+    required String value,
+    required List<(String, String)> options,
+    required ValueChanged<String> onChanged,
+  }) {
+    final effectiveValue =
+        options.any((e) => e.$1 == value) ? value : options.first.$1;
+    return SizedBox(
+      width: 240,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: palette.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            decoration: BoxDecoration(
+              color: palette.surface.withValues(alpha: 0.72),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: palette.border),
+            ),
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<String>(
+                value: effectiveValue,
+                isExpanded: true,
+                dropdownColor: palette.surface,
+                style: TextStyle(fontSize: 13, color: palette.textPrimary),
+                items: [
+                  for (final opt in options)
+                    DropdownMenuItem<String>(
+                      value: opt.$1,
+                      child: Text(
+                        opt.$2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                ],
+                onChanged: (v) {
+                  if (v != null) onChanged(v);
+                },
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildStorageAndMigrationTab(
     ReaderPalette palette,
     AppSettings settings,
@@ -4625,12 +5224,467 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
 
         const SizedBox(height: 18),
 
+        // 2.5 Article List Left-Swipe Action Drawer Config Card (cloud-synced)
+        _wrapSectionAnchor(
+          'app_swipe',
+          _buildArticleListSwipeConfigCard(palette, settings),
+        ),
+
+        const SizedBox(height: 18),
+
         // 3. Human-Like Neural Audiobook TTS Engine Card
         _wrapSectionAnchor(
           'app_tts',
           _buildNeuralTtsEngineCard(palette, settings),
         ),
       ],
+    );
+  }
+
+  Widget _buildArticleListSwipeConfigCard(
+    ReaderPalette palette,
+    AppSettings settings,
+  ) {
+    final enabled = settings.listSwipeEnabled;
+    final activeIds = settings.listSwipeActions;
+    final notifier = ref.read(settingsProvider.notifier);
+
+    void toggleAction(String id) {
+      final current = List<String>.from(activeIds);
+      if (current.contains(id)) {
+        if (current.length <= 1) {
+          showSafeReaderToast(context, '至少保留 1 个左滑按钮（若不需要可关闭上方总开关）');
+          return;
+        }
+        current.remove(id);
+        ReaderHaptics.selectionTick(bypassThrottle: true);
+        notifier.setListSwipeActions(current);
+      } else {
+        if (current.length >= ArticleListSwipeActionIds.maxActionCount) {
+          showSafeReaderToast(
+            context,
+            '最多可配置 ${ArticleListSwipeActionIds.maxActionCount} 个左滑按钮，请先移除一个再添加',
+          );
+          return;
+        }
+        current.add(id);
+        ReaderHaptics.selectionTick(bypassThrottle: true);
+        notifier.setListSwipeActions(current);
+      }
+    }
+
+    void moveSlot(int index, int delta) {
+      final nextIndex = index + delta;
+      if (nextIndex < 0 || nextIndex >= activeIds.length) return;
+      final reordered = List<String>.from(activeIds);
+      final moved = reordered.removeAt(index);
+      reordered.insert(nextIndex, moved);
+      ReaderHaptics.selectionTick(bypassThrottle: true);
+      notifier.setListSwipeActions(reordered);
+    }
+
+    final previewActions = activeIds
+        .map((id) => describeArticleSwipeAction(id))
+        .toList(growable: false);
+
+    return FrostedShadCard(
+      key: const ValueKey('settings_list_swipe_card'),
+      palette: palette,
+      padding: const EdgeInsets.all(22),
+      title: Wrap(
+        spacing: 10,
+        runSpacing: 8,
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(LucideIcons.slidersHorizontal,
+                  size: 17, color: palette.accent),
+              const SizedBox(width: 8),
+              Text(
+                '文章列表左滑快捷操作',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                  color: palette.textPrimary,
+                ),
+              ),
+            ],
+          ),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ShadButton.ghost(
+                key: const ValueKey('settings_list_swipe_reset_btn'),
+                size: ShadButtonSize.sm,
+                onPressed: () {
+                  ReaderHaptics.lightTap();
+                  notifier.resetListSwipeConfig();
+                  showSafeReaderToast(context, '已恢复默认左滑按钮（归档 / 删除 / 更多）');
+                },
+                child: const Text('恢复默认'),
+              ),
+              const SizedBox(width: 4),
+              Switch.adaptive(
+                key: const ValueKey('settings_list_swipe_enabled_switch'),
+                value: enabled,
+                activeTrackColor: palette.accent,
+                onChanged: (v) {
+                  ReaderHaptics.selectionTick(bypassThrottle: true);
+                  notifier.setListSwipeEnabled(v);
+                },
+              ),
+            ],
+          ),
+        ],
+      ),
+      description: Text(
+        '在伴读列表、文库与 RSS 订阅流中向左滑动文章行，露出右侧操作抽屉（支持 1～3 个按钮并自动随云端多端同步；已在目标状态的文章会自动适配为移至收件箱/恢复）。',
+        style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.only(top: 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // 1. Live WYSIWYG Preview Strip
+            Container(
+              key: const ValueKey('settings_list_swipe_preview'),
+              height: 66,
+              decoration: BoxDecoration(
+                color: palette.surfaceElevated.withValues(alpha: 0.6),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: palette.border),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'AI 智能体工程实践指南（左滑预览）',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: enabled
+                                  ? palette.textPrimary
+                                  : palette.textMuted,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            enabled
+                                ? '← 向左滑动文章行，点击右侧按钮即可快速整理'
+                                : '已关闭列表左滑抽屉，可随时打开上方开关启用',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: palette.textMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (enabled)
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (var i = 0; i < previewActions.length; i++)
+                          Container(
+                            width: previewActions.length >= 3 ? 58 : 64,
+                            decoration: BoxDecoration(
+                              color: previewActions[i].color,
+                              border: i > 0
+                                  ? Border(
+                                      left: BorderSide(
+                                        color:
+                                            Colors.white.withValues(alpha: 0.22),
+                                        width: 0.8,
+                                      ),
+                                    )
+                                  : null,
+                            ),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(
+                                  previewActions[i].icon,
+                                  size: 16,
+                                  color: Colors.white,
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  previewActions[i].shortLabel,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                ],
+              ),
+            ),
+
+            if (enabled) ...[
+              const SizedBox(height: 16),
+              // 2. Active Ordered Slots (1..3) with Reorder & Remove Controls
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    '当前左滑抽屉按钮顺序（${activeIds.length}/${ArticleListSwipeActionIds.maxActionCount}，从左到右）',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (var i = 0; i < activeIds.length; i++)
+                    Builder(
+                      builder: (_) {
+                        final id = activeIds[i];
+                        final meta = describeArticleSwipeAction(id);
+                        return Container(
+                          key: ValueKey('settings_swipe_slot_$id'),
+                          padding: const EdgeInsets.fromLTRB(9, 6, 6, 6),
+                          decoration: BoxDecoration(
+                            color: meta.color.withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: meta.color.withValues(alpha: 0.45),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 18,
+                                height: 18,
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: meta.color,
+                                  borderRadius: BorderRadius.circular(5),
+                                ),
+                                child: Text(
+                                  '${i + 1}',
+                                  style: const TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Icon(meta.icon, size: 13.5, color: meta.color),
+                              const SizedBox(width: 5),
+                              Text(
+                                meta.label,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: palette.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              if (i > 0)
+                                GestureDetector(
+                                  key: ValueKey('swipe_slot_left_$id'),
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () => moveSlot(i, -1),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(3),
+                                    child: Icon(
+                                      LucideIcons.chevronLeft,
+                                      size: 14,
+                                      color: palette.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              if (i + 1 < activeIds.length)
+                                GestureDetector(
+                                  key: ValueKey('swipe_slot_right_$id'),
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () => moveSlot(i, 1),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(3),
+                                    child: Icon(
+                                      LucideIcons.chevronRight,
+                                      size: 14,
+                                      color: palette.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              if (activeIds.length > 1)
+                                GestureDetector(
+                                  key: ValueKey('swipe_slot_remove_$id'),
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () => toggleAction(id),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(3),
+                                    child: Icon(
+                                      LucideIcons.x,
+                                      size: 13.5,
+                                      color: palette.textMuted,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                ],
+              ),
+
+              const SizedBox(height: 16),
+              Text(
+                '可选动作池（轻点勾选或取消）',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: palette.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 8),
+              LayoutBuilder(
+                builder: (context, box) {
+                  final cols = box.maxWidth >= 620 ? 2 : 1;
+                  const gap = 8.0;
+                  final tileW = (box.maxWidth - gap * (cols - 1)) / cols;
+                  return Wrap(
+                    spacing: gap,
+                    runSpacing: gap,
+                    children: [
+                      for (final id in ArticleListSwipeActionIds.allOrderedIds)
+                        Builder(
+                          builder: (_) {
+                            final meta = describeArticleSwipeAction(id);
+                            final isSelected = activeIds.contains(id);
+                            return SizedBox(
+                              width: tileW,
+                              child: InkWell(
+                                key: ValueKey('swipe_pool_action_$id'),
+                                borderRadius: BorderRadius.circular(10),
+                                onTap: () => toggleAction(id),
+                                child: AnimatedContainer(
+                                  duration: const Duration(milliseconds: 150),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 11,
+                                    vertical: 9,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: isSelected
+                                        ? meta.color.withValues(alpha: 0.10)
+                                        : palette.surfaceElevated
+                                            .withValues(alpha: 0.45),
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(
+                                      color: isSelected
+                                          ? meta.color
+                                          : palette.border,
+                                      width: isSelected ? 1.5 : 1.0,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Container(
+                                        width: 28,
+                                        height: 28,
+                                        decoration: BoxDecoration(
+                                          color: meta.color
+                                              .withValues(alpha: 0.16),
+                                          borderRadius:
+                                              BorderRadius.circular(8),
+                                        ),
+                                        child: Icon(
+                                          meta.icon,
+                                          size: 14.5,
+                                          color: meta.color,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              meta.label,
+                                              style: TextStyle(
+                                                fontSize: 13,
+                                                fontWeight: FontWeight.w700,
+                                                color: palette.textPrimary,
+                                              ),
+                                            ),
+                                            const SizedBox(height: 1),
+                                            Text(
+                                              meta.description,
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                color: palette.textMuted,
+                                                height: 1.3,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Icon(
+                                        isSelected
+                                            ? LucideIcons.circleCheck
+                                            : LucideIcons.circlePlus,
+                                        size: 16,
+                                        color: isSelected
+                                            ? meta.color
+                                            : palette.textMuted,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                    ],
+                  );
+                },
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 

@@ -9,6 +9,29 @@ import '../../models/reader_models.dart';
 import '../../theme/reader_theme.dart';
 import 'native_latex_math.dart';
 
+final RegExp _markdownTableSepLineRe = RegExp(
+  r'^\s*(?:\|(?:(?:\s*:?-{2,}:?\s*)\|)+|(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?)\s*$',
+);
+
+/// Returns `true` when [markdown] contains at least one GFM Markdown table block
+/// (including single-column `| col |\n| --- |\n| val |` and multi-column tables).
+bool containsMarkdownTable(String markdown) {
+  if (!markdown.contains('|') || !markdown.contains('-')) return false;
+  final lines = markdown.replaceAll('\r\n', '\n').split('\n');
+  for (var i = 0; i + 1 < lines.length; i++) {
+    if (lines[i].contains('|') && _markdownTableSepLineRe.hasMatch(lines[i + 1])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Returns `true` when a highlight quote should be rendered through [NativeMarkdownView]
+/// (e.g. contains embedded images or GFM Markdown tables).
+bool highlightMarkdownNeedsRichRender(String markdown) {
+  return markdown.contains('![') || containsMarkdownTable(markdown);
+}
+
 /// Enriches a highlight's Markdown text with interleaved `![alt](url)` image markers
 /// when the highlight spans one or more `image` blocks in [doc] whose URLs weren't yet embedded
 /// (for instance, historical highlights where `SelectionArea` captured an image's `alt` caption text
@@ -307,10 +330,18 @@ class NativeMarkdownView extends StatelessWidget {
         );
 
       case _TableBlock(:final headers, :final rows):
+        final colCount = [
+          headers.length,
+          for (final r in rows) r.length,
+        ].fold<int>(0, (prev, n) => n > prev ? n : prev);
+        if (colCount == 0) return const SizedBox.shrink();
+        final showHeaderRow =
+            headers.isNotEmpty && headers.any((h) => h.trim().isNotEmpty);
         return SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           child: Container(
             decoration: BoxDecoration(
+              color: palette.surface,
               borderRadius: BorderRadius.circular(8),
               border: Border.all(color: palette.border),
             ),
@@ -321,11 +352,11 @@ class NativeMarkdownView extends StatelessWidget {
                 inside: BorderSide(color: palette.border, width: 0.8),
               ),
               children: [
-                if (headers.isNotEmpty)
+                if (showHeaderRow)
                   TableRow(
                     decoration: BoxDecoration(color: palette.surfaceElevated),
                     children: [
-                      for (final h in headers)
+                      for (var c = 0; c < colCount; c++)
                         Padding(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 10,
@@ -334,7 +365,7 @@ class NativeMarkdownView extends StatelessWidget {
                           child: Text.rich(
                             TextSpan(
                               children: _parseInlineSpans(
-                                h,
+                                c < headers.length ? headers[c] : '',
                                 baseStyle.copyWith(
                                   fontWeight: FontWeight.w700,
                                   fontSize: baseFontSize - 0.5,
@@ -345,12 +376,15 @@ class NativeMarkdownView extends StatelessWidget {
                         ),
                     ],
                   ),
-                for (final r in rows)
+                for (var rIdx = 0; rIdx < rows.length; rIdx++)
                   TableRow(
+                    decoration: BoxDecoration(
+                      color: rIdx.isOdd
+                          ? palette.surfaceElevated.withValues(alpha: 0.32)
+                          : palette.surface,
+                    ),
                     children: [
-                      for (var c = 0;
-                          c < (headers.isNotEmpty ? headers.length : r.length);
-                          c++)
+                      for (var c = 0; c < colCount; c++)
                         Padding(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 10,
@@ -359,7 +393,7 @@ class NativeMarkdownView extends StatelessWidget {
                           child: Text.rich(
                             TextSpan(
                               children: _parseInlineSpans(
-                                c < r.length ? r[c] : '',
+                                c < rows[rIdx].length ? rows[rIdx][c] : '',
                                 baseStyle.copyWith(fontSize: baseFontSize - 0.5),
                               ),
                             ),
@@ -385,8 +419,7 @@ class NativeMarkdownView extends StatelessWidget {
   static final RegExp _fenceRe = RegExp(r'^\s{0,3}(```+|~~~+)\s*([^\s`~]*)\s*$');
   static final RegExp _ulRe = RegExp(r'^(\s*)[-*+•]\s+(.+)$');
   static final RegExp _olRe = RegExp(r'^(\s*)(\d+[.)])\s+(.+)$');
-  static final RegExp _tableSepRe =
-      RegExp(r'^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$');
+  static final RegExp _tableSepRe = _markdownTableSepLineRe;
 
   List<String> _expandInlineImageLines(List<String> rawLines) {
     final out = <String>[];
@@ -648,8 +681,24 @@ class NativeMarkdownView extends StatelessWidget {
   List<String> _splitTableRow(String line) {
     var s = line.trim();
     if (s.startsWith('|')) s = s.substring(1);
-    if (s.endsWith('|')) s = s.substring(0, s.length - 1);
-    return s.split('|').map((cell) => cell.trim()).toList();
+    if (s.endsWith('|') && !s.endsWith(r'\|')) {
+      s = s.substring(0, s.length - 1);
+    }
+    final cells = <String>[];
+    final buf = StringBuffer();
+    for (var i = 0; i < s.length; i++) {
+      if (s[i] == r'\' && i + 1 < s.length && s[i + 1] == '|') {
+        buf.write('|');
+        i++;
+      } else if (s[i] == '|') {
+        cells.add(buf.toString().trim());
+        buf.clear();
+      } else {
+        buf.write(s[i]);
+      }
+    }
+    cells.add(buf.toString().trim());
+    return cells;
   }
 
   // ---------------------------------------------------------------------------

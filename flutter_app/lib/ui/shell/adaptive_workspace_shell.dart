@@ -90,22 +90,57 @@ class _AdaptiveWorkspaceShellState
     IosDuoShellService.instance.initialize();
     _duoCommandSub =
         IosDuoShellService.instance.commands.listen(_handleDuoNativeCommand);
+    _reportClientRuntimeState(isForeground: true);
     _lifecycleListener = AppLifecycleListener(
       onResume: () {
+        _reportClientRuntimeState(isForeground: true);
         if (ReaderQCoreBridge.instance.isInitialized) {
           unawaited(IosDuoShellService.instance.consumePendingDeepLink());
         }
         unawaited(_runSilentRealtimeSync());
       },
       onInactive: () {
+        _reportClientRuntimeState(isForeground: false);
         unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
         unawaited(IosWidgetBridgeService.instance.refreshNow());
       },
       onPause: () {
+        _reportClientRuntimeState(isForeground: false);
         unawaited(RealtimeSyncCoordinator.instance.flushOutboxNow());
         unawaited(IosWidgetBridgeService.instance.refreshNow());
       },
     );
+  }
+
+  void _reportClientRuntimeState({required bool isForeground}) {
+    if (!ReaderQCoreBridge.instance.isInitialized || kIsWeb) return;
+    try {
+      final platform = Platform.isMacOS
+          ? 'macos'
+          : Platform.isWindows
+              ? 'windows'
+              : Platform.isIOS
+                  ? 'ios'
+                  : Platform.isAndroid
+                      ? 'android'
+                      : Platform.operatingSystem;
+      final deviceLabel = Platform.isMacOS
+          ? 'Mac'
+          : Platform.isWindows
+              ? 'Windows'
+              : Platform.isIOS
+                  ? 'iPhone'
+                  : Platform.isAndroid
+                      ? 'Android'
+                      : Platform.operatingSystem;
+      unawaited(
+        ReaderQCoreBridge.instance.call('set_client_runtime_state', {
+          'is_foreground': isForeground,
+          'platform': platform,
+          'device_name': deviceLabel,
+        }).catchError((_) => null),
+      );
+    } catch (_) {}
   }
 
   @override
@@ -347,6 +382,11 @@ class _AdaptiveWorkspaceShellState
           ref.read(duoLeftPageCollapsedProvider.notifier).state = false;
           ref.read(duoCompanionModeProvider.notifier).state = 'cover';
           ref.read(duoVideoFullscreenProvider.notifier).state = false;
+          final requestedView =
+              (cmd.payload['view'] ?? '').toString().trim().toLowerCase();
+          if (requestedView == 'blog' || requestedView == 'reader') {
+            ref.read(duoReaderViewModeProvider.notifier).state = requestedView;
+          }
           final rawSeed = cmd.payload['seed_meta'];
           final Map<String, dynamic>? seedMeta = rawSeed is Map
               ? Map<String, dynamic>.from(rawSeed)

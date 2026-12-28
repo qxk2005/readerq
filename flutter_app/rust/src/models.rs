@@ -441,6 +441,42 @@ pub struct AppSettings {
     /// `Some("[]")` = user explicitly unpinned all top-bar actions. Never cloud-synced.
     #[serde(default)]
     pub pinned_reader_actions: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub list_swipe_enabled: bool,
+    #[serde(default)]
+    pub list_swipe_actions: Option<String>,
+
+    // Bark iPhone Push Notification Settings (server_url & device_key are secrets: E2EE vault & iCloud only!)
+    #[serde(default)]
+    pub bark_enabled: bool,
+    #[serde(default)]
+    pub bark_server_url: Option<String>,
+    #[serde(default)]
+    pub bark_device_key: Option<String>,
+    #[serde(default = "default_bark_group")]
+    pub bark_group: String,
+    #[serde(default = "default_true_bool")]
+    pub bark_is_archive: bool,
+    #[serde(default = "default_true_bool")]
+    pub bark_notify_blog_complete: bool,
+    #[serde(default = "default_true_bool")]
+    pub bark_notify_blog_error: bool,
+    #[serde(default = "default_true_bool")]
+    pub bark_notify_sync_error: bool,
+    #[serde(default)]
+    pub bark_notify_in_mobile_foreground: bool,
+    #[serde(default = "default_bark_complete_level")]
+    pub bark_complete_level: String,
+    #[serde(default = "default_bark_complete_sound")]
+    pub bark_complete_sound: String,
+    #[serde(default = "default_bark_error_level")]
+    pub bark_error_level: String,
+    #[serde(default = "default_bark_error_sound")]
+    pub bark_error_sound: String,
+    #[serde(default)]
+    pub bark_icon: Option<String>,
+    #[serde(default)]
+    pub bark_custom_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -700,4 +736,24 @@ fn default_folded_cols() -> i64 {
 
 fn default_unfolded_cols() -> i64 {
     3
+}
+
+fn default_bark_group() -> String {
+    "ReaderQ".to_string()
+}
+
+fn default_bark_complete_level() -> String {
+    "active".to_string()
+}
+
+fn default_bark_complete_sound() -> String {
+    "minuet".to_string()
+}
+
+fn default_bark_error_level() -> String {
+    "timeSensitive".to_string()
+}
+
+fn default_bark_error_sound() -> String {
+    "alarm".to_string()
 }

@@ -3470,6 +3470,721 @@ void main() {
   }, variant: const TargetPlatformVariant({TargetPlatform.macOS}));
 
   testWidgets(
+      'Whole-table annotation and quick highlight editor render actual Table widgets',
+      (WidgetTester tester) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 1020));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    const intro = '按照 Yuan Tian 等人的研究，区分过程失败与内容失败。';
+    const tableFlat =
+        '执行轨迹中的失败表现 | 典型症状 | 过程失败 | 无限循环、工具调用受阻 | 内容失败 | 运行正常结束但补丁质量差';
+    const outro = '3. 自建、购买还是 Fork（2026 年版）';
+    const plain = '$intro\n\n$tableFlat\n\n$outro';
+
+    final tableStart = plain.indexOf(tableFlat);
+    final tableEnd = tableStart + tableFlat.length;
+    final tableBlock = ArticleBlockModel(
+      kind: 'table',
+      headers: const ['执行轨迹中的失败表现', '典型症状'],
+      rows: const [
+        ['过程失败', '无限循环、工具调用受阻'],
+        ['内容失败', '运行正常结束但补丁质量差'],
+      ],
+      charStart: tableStart,
+      charEnd: tableEnd,
+    );
+
+    final doc = DocumentFull(
+      meta: const DocumentMeta(
+        id: 'table_annotate_doc',
+        title: '表格整表标注验证',
+        category: 'article',
+        location: 'new',
+        wordCount: 80,
+        readingProgress: 0,
+        lastActivityAt: '',
+        highlightsCount: 0,
+        hasBody: true,
+        hasBlog: false,
+        hasSubtitles: false,
+        tags: [],
+      ),
+      plainText: plain,
+      blocks: [
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: intro,
+          charStart: 0,
+          charEnd: intro.length,
+        ),
+        tableBlock,
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: outro,
+          charStart: plain.indexOf(outro),
+          charEnd: plain.length,
+        ),
+      ],
+      blogBlocks: const [],
+      highlights: const [],
+    );
+
+    // 1. Verify 1-column & multi-column GFM detection + serialization
+    const singleColMd = '| 执行轨迹中的失败表现 |\n| --- |\n| 过程失败：无限循环 |';
+    expect(containsMarkdownTable(singleColMd), isTrue);
+    expect(highlightMarkdownNeedsRichRender(singleColMd), isTrue);
+    final expectedTableMd = DocumentHighlightAnchorMap.tableMarkdown(tableBlock);
+    expect(containsMarkdownTable(expectedTableMd), isTrue);
+
+    late _SeededActiveDocumentNotifier notifier;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, [doc.meta]),
+          ),
+          activeDocumentProvider.overrideWith((ref) {
+            notifier = _SeededActiveDocumentNotifier(ref, {doc.meta.id: doc});
+            notifier.selectDocument(doc.meta.id);
+            return notifier;
+          }),
+        ],
+        child: const ReaderQApp(),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    // 2. Tap `标注整表` -> create highlight sheet renders an actual Table inside NativeMarkdownView
+    final annotateBtn = find.byKey(ValueKey('annotate_table_btn_$tableStart'));
+    expect(annotateBtn, findsOneWidget);
+    await tester.tap(annotateBtn);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    final createSheet =
+        find.byKey(const ValueKey('create_highlight_bottom_sheet'));
+    expect(createSheet, findsOneWidget);
+    expect(find.text('创建表格摘录与批注'), findsOneWidget);
+    final createMd = tester.widget<NativeMarkdownView>(find.descendant(
+      of: createSheet,
+      matching: find.byType(NativeMarkdownView),
+    ));
+    expect(createMd.markdown, expectedTableMd);
+    expect(
+      find.descendant(of: createSheet, matching: find.byType(Table)),
+      findsOneWidget,
+    );
+
+    // Save highlight with a note
+    await tester.enterText(
+      find.byKey(const ValueKey('create_sheet_note_input')),
+      '这张表清晰区分了过程与内容失败',
+    );
+    await tester.tap(find.byKey(const ValueKey('create_sheet_save_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+
+    final savedHl = notifier.state.doc!.highlights.single;
+    expect(savedHl.text, expectedTableMd);
+    expect(savedHl.note, '这张表清晰区分了过程与内容失败');
+
+    // 3. Table in reader now shows `已摘录表格 · 查看批注`; tapping opens quick edit sheet with rendered Table
+    final badge = find.text('已摘录表格 · 查看批注');
+    expect(badge, findsOneWidget);
+    await tester.tap(badge);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    final quickSheet =
+        find.byKey(const ValueKey('highlight_quick_bottom_sheet'));
+    expect(quickSheet, findsOneWidget);
+    expect(
+      find.descendant(of: quickSheet, matching: find.byType(Table)),
+      findsOneWidget,
+    );
+
+    // 4. Jump to `全部高亮` -> inspector highlight card & edit dialog BOTH render the Table natively!
+    await tester.tap(find.byKey(const ValueKey('quick_sheet_all_highlights_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+
+    final inspector = find.byType(InspectorPanels);
+    expect(inspector, findsOneWidget);
+    expect(
+      find.descendant(of: inspector, matching: find.byType(Table)),
+      findsOneWidget,
+    );
+
+    await tester.tap(
+      find.descendant(of: inspector, matching: find.text('编辑')),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    final editDialog = find.byType(ShadDialog);
+    expect(editDialog, findsOneWidget);
+    expect(
+      find.descendant(of: editDialog, matching: find.byType(Table)),
+      findsOneWidget,
+    );
+    await tester.tap(find.descendant(of: editDialog, matching: find.text('取消')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+  });
+
+  testWidgets(
+      'Cross-paragraph drag selection across a table preserves text and whole Markdown table',
+      (WidgetTester tester) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 1020));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    const before = 'Skip prefix. Start before table.';
+    const tableFlat = 'Metric | Value | Latency | 12ms | Throughput | 400rps';
+    const after = 'End after table. Skip suffix.';
+    const plain = '$before\n\n$tableFlat\n\n$after';
+    final tableStart = plain.indexOf(tableFlat);
+    final tableBlock = ArticleBlockModel(
+      kind: 'table',
+      headers: const ['Metric', 'Value'],
+      rows: const [
+        ['Latency', '12ms'],
+        ['Throughput', '400rps'],
+      ],
+      charStart: tableStart,
+      charEnd: tableStart + tableFlat.length,
+    );
+
+    final doc = DocumentFull(
+      meta: const DocumentMeta(
+        id: 'mixed_table_selection',
+        title: 'Mixed table selection',
+        category: 'article',
+        location: 'new',
+        wordCount: 50,
+        readingProgress: 0,
+        lastActivityAt: '',
+        highlightsCount: 0,
+        hasBody: true,
+        hasBlog: false,
+        hasSubtitles: false,
+        tags: [],
+      ),
+      plainText: plain,
+      blocks: [
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: before,
+          charStart: 0,
+          charEnd: before.length,
+        ),
+        tableBlock,
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: after,
+          charStart: plain.indexOf(after),
+          charEnd: plain.length,
+        ),
+      ],
+      blogBlocks: const [],
+      highlights: const [],
+    );
+
+    late _SeededActiveDocumentNotifier notifier;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, [doc.meta]),
+          ),
+          activeDocumentProvider.overrideWith((ref) {
+            notifier = _SeededActiveDocumentNotifier(ref, {doc.meta.id: doc});
+            notifier.selectDocument(doc.meta.id);
+            return notifier;
+          }),
+        ],
+        child: const ReaderQApp(),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    Offset beforeCharacter(String text, int index) {
+      final richText = find.byWidgetPredicate(
+        (widget) => widget is RichText && widget.text.toPlainText() == text,
+      );
+      final render = tester.renderObject<RenderParagraph>(richText);
+      final box = render
+          .getBoxesForSelection(
+            TextSelection(baseOffset: index, extentOffset: index + 1),
+          )
+          .single
+          .toRect();
+      return render.localToGlobal(box.centerLeft + const Offset(0.1, 0));
+    }
+
+    final from = beforeCharacter(before, before.indexOf('Start'));
+    final to = beforeCharacter(after, after.indexOf(' Skip'));
+    final gesture =
+        await tester.startGesture(from, kind: PointerDeviceKind.mouse);
+    for (var step = 1; step <= 10; step++) {
+      await gesture.moveTo(Offset.lerp(from, to, step / 10)!);
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await gesture.up();
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pump();
+
+    await tester.tap(find.text('添加批注划线'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    final expected =
+        'Start before table.\n\n${DocumentHighlightAnchorMap.tableMarkdown(tableBlock)}\n\nEnd after table.';
+    final sheet = find.byKey(const ValueKey('create_highlight_bottom_sheet'));
+    final preview = tester.widget<NativeMarkdownView>(find.descendant(
+      of: sheet,
+      matching: find.byType(NativeMarkdownView),
+    ));
+    expect(preview.markdown, expected);
+    expect(
+      find.descendant(of: sheet, matching: find.byType(Table)),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.byKey(const ValueKey('create_sheet_save_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(notifier.state.doc!.highlights.single.text, expected);
+    expect(find.text('表格融合已高亮 · 查看批注'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 400));
+  }, variant: const TargetPlatformVariant({TargetPlatform.macOS}));
+
+  test('ReaderSelectionEdgeAutoScrollSolver triggers smoothly at top and bottom hot zones', () {
+    const vp = Rect.fromLTWH(0, 100, 400, 700); // top=100, bottom=800
+
+    // Middle of viewport -> no scroll
+    expect(
+      ReaderSelectionEdgeAutoScrollSolver.computeVelocityPxPerSec(
+        viewportGlobalRect: vp,
+        edgeGlobalY: 450,
+        pointerGlobalY: 470,
+        dragOriginY: 300,
+        dragMinY: 300,
+        dragMaxY: 450,
+        scrollPixels: 400,
+        minScrollExtent: 0,
+        maxScrollExtent: 2000,
+      ),
+      equals(0.0),
+    );
+
+    // Dragging downward near bottom: finger at 760 (even while selection edge is 720!) -> positive scroll velocity
+    final downSlow = ReaderSelectionEdgeAutoScrollSolver.computeVelocityPxPerSec(
+      viewportGlobalRect: vp,
+      edgeGlobalY: 720,
+      pointerGlobalY: 750,
+      dragOriginY: 400,
+      dragMinY: 400,
+      dragMaxY: 720,
+      scrollPixels: 400,
+      minScrollExtent: 0,
+      maxScrollExtent: 2000,
+    );
+    final downFast = ReaderSelectionEdgeAutoScrollSolver.computeVelocityPxPerSec(
+      viewportGlobalRect: vp,
+      edgeGlobalY: 770,
+      pointerGlobalY: 798,
+      dragOriginY: 400,
+      dragMinY: 400,
+      dragMaxY: 770,
+      scrollPixels: 400,
+      minScrollExtent: 0,
+      maxScrollExtent: 2000,
+    );
+    expect(downSlow, greaterThan(0));
+    expect(downFast, greaterThan(downSlow));
+
+    // Dragging upward near top: selection edge at 150 -> negative scroll velocity (scroll up)
+    final upSlow = ReaderSelectionEdgeAutoScrollSolver.computeVelocityPxPerSec(
+      viewportGlobalRect: vp,
+      edgeGlobalY: 165,
+      pointerGlobalY: 190,
+      dragOriginY: 400,
+      dragMinY: 165,
+      dragMaxY: 400,
+      scrollPixels: 800,
+      minScrollExtent: 0,
+      maxScrollExtent: 2000,
+    );
+    final upFast = ReaderSelectionEdgeAutoScrollSolver.computeVelocityPxPerSec(
+      viewportGlobalRect: vp,
+      edgeGlobalY: 105,
+      pointerGlobalY: 130,
+      dragOriginY: 400,
+      dragMinY: 105,
+      dragMaxY: 400,
+      scrollPixels: 800,
+      minScrollExtent: 0,
+      maxScrollExtent: 2000,
+    );
+    expect(upSlow, lessThan(0));
+    expect(upFast, lessThan(upSlow));
+
+    // Horizontal wiggle on last visible line (not dragged down and outside hard bottom 38px) -> does not accidentally scroll
+    expect(
+      ReaderSelectionEdgeAutoScrollSolver.computeVelocityPxPerSec(
+        viewportGlobalRect: vp,
+        edgeGlobalY: 735,
+        pointerGlobalY: 735,
+        dragOriginY: 735,
+        dragMinY: 735,
+        dragMaxY: 735,
+        scrollPixels: 400,
+        minScrollExtent: 0,
+        maxScrollExtent: 2000,
+      ),
+      equals(0.0),
+    );
+
+    // At scroll limits -> stops cleanly
+    expect(
+      ReaderSelectionEdgeAutoScrollSolver.computeVelocityPxPerSec(
+        viewportGlobalRect: vp,
+        edgeGlobalY: 790,
+        pointerGlobalY: 800,
+        dragOriginY: 400,
+        dragMinY: 400,
+        dragMaxY: 790,
+        scrollPixels: 2000,
+        minScrollExtent: 0,
+        maxScrollExtent: 2000,
+      ),
+      equals(0.0),
+    );
+    expect(
+      ReaderSelectionEdgeAutoScrollSolver.computeVelocityPxPerSec(
+        viewportGlobalRect: vp,
+        edgeGlobalY: 105,
+        pointerGlobalY: 110,
+        dragOriginY: 400,
+        dragMinY: 105,
+        dragMaxY: 400,
+        scrollPixels: 0,
+        minScrollExtent: 0,
+        maxScrollExtent: 2000,
+      ),
+      equals(0.0),
+    );
+  });
+
+  testWidgets(
+      'Dragging selection edge near bottom and top edges auto-scrolls smoothly in both directions (macOS mouse)',
+      (WidgetTester tester) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final paragraphs = List.generate(
+      28,
+      (i) =>
+          '第 ${i + 1} 段正文内容：跨段落划词选择时，拖拽选区边界靠近屏幕底部或顶部边缘应顺滑触发自动滚动以选中更多段落。',
+    );
+    final plainBuf = StringBuffer();
+    final blocks = <ArticleBlockModel>[];
+    for (var i = 0; i < paragraphs.length; i++) {
+      if (i > 0) plainBuf.write('\n\n');
+      final start = plainBuf.length;
+      plainBuf.write(paragraphs[i]);
+      blocks.add(
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: paragraphs[i],
+          charStart: start,
+          charEnd: plainBuf.length,
+        ),
+      );
+    }
+
+    final doc = DocumentFull(
+      meta: const DocumentMeta(
+        id: 'edge_autoscroll_doc',
+        title: '边缘自动滚动测试',
+        category: 'article',
+        location: 'new',
+        wordCount: 900,
+        readingProgress: 0,
+        lastActivityAt: '',
+        highlightsCount: 0,
+        hasBody: true,
+        hasBlog: false,
+        hasSubtitles: false,
+        tags: [],
+      ),
+      plainText: plainBuf.toString(),
+      blocks: blocks,
+      blogBlocks: const [],
+      highlights: const [],
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, [doc.meta]),
+          ),
+          activeDocumentProvider.overrideWith((ref) {
+            final n = _SeededActiveDocumentNotifier(ref, {doc.meta.id: doc});
+            n.selectDocument(doc.meta.id);
+            return n;
+          }),
+        ],
+        child: const ReaderQApp(),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    final readerPane = find.byType(NativeReadingPane);
+    final scrollFinder = find
+        .descendant(of: readerPane, matching: find.byType(CustomScrollView))
+        .first;
+    final scrollable = tester.state<ScrollableState>(
+      find.descendant(of: scrollFinder, matching: find.byType(Scrollable)).first,
+    );
+    final vpRect = tester.getRect(scrollFinder);
+    expect(scrollable.position.pixels, closeTo(0, 1.0));
+
+    // 1. Drag downward into the bottom inner hot zone (still INSIDE viewport, 28px above bottom!)
+    final startPos = Offset(vpRect.center.dx, vpRect.top + 220);
+    final bottomHotPos = Offset(vpRect.center.dx, vpRect.bottom - 28);
+    final downGesture =
+        await tester.startGesture(startPos, kind: PointerDeviceKind.mouse);
+    for (var s = 1; s <= 6; s++) {
+      await downGesture.moveTo(Offset.lerp(startPos, bottomHotPos, s / 6)!);
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    // Hold steady in the bottom hot zone for ~12 frames -> must auto-scroll down smoothly!
+    for (var f = 0; f < 12; f++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    final scrolledDownPixels = scrollable.position.pixels;
+    expect(scrolledDownPixels, greaterThan(60.0));
+
+    // Release -> scrolling must stop immediately (no runaway drift)
+    await downGesture.up();
+    await tester.pump(const Duration(milliseconds: 40));
+    final pixelsAtRelease = scrollable.position.pixels;
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(scrollable.position.pixels, closeTo(pixelsAtRelease, 1.0));
+
+    // 2. Scroll down to middle and drag UPWARD into the top inner hot zone (28px below top!)
+    scrollable.position.jumpTo(700.0);
+    await tester.pump(const Duration(milliseconds: 30));
+    final beforeUpPixels = scrollable.position.pixels;
+    expect(beforeUpPixels, closeTo(700.0, 1.0));
+
+    final upStart = Offset(vpRect.center.dx, vpRect.bottom - 180);
+    final topHotPos = Offset(vpRect.center.dx, vpRect.top + 28);
+    final upGesture =
+        await tester.startGesture(upStart, kind: PointerDeviceKind.mouse);
+    for (var s = 1; s <= 6; s++) {
+      await upGesture.moveTo(Offset.lerp(upStart, topHotPos, s / 6)!);
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    for (var f = 0; f < 12; f++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    final scrolledUpPixels = scrollable.position.pixels;
+    expect(scrolledUpPixels, lessThan(beforeUpPixels - 60.0));
+
+    await upGesture.up();
+    await tester.pump(const Duration(milliseconds: 40));
+    final pixelsAtUpRelease = scrollable.position.pixels;
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(scrollable.position.pixels, closeTo(pixelsAtUpRelease, 1.0));
+  }, variant: const TargetPlatformVariant({TargetPlatform.macOS}));
+
+  testWidgets(
+      'Dragging Android selection start/end handles near top and bottom edges auto-scrolls smoothly',
+      (WidgetTester tester) async {
+    await tester.binding.setSurfaceSize(const Size(420, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final paragraphs = List.generate(
+      30,
+      (i) =>
+          'Paragraph ${i + 1}: Long-press to start selection on mobile and drag either start or end handle toward the viewport edge to smoothly scroll and capture more paragraphs.',
+    );
+    final plainBuf = StringBuffer();
+    final blocks = <ArticleBlockModel>[];
+    for (var i = 0; i < paragraphs.length; i++) {
+      if (i > 0) plainBuf.write('\n\n');
+      final start = plainBuf.length;
+      plainBuf.write(paragraphs[i]);
+      blocks.add(
+        ArticleBlockModel(
+          kind: 'paragraph',
+          text: paragraphs[i],
+          charStart: start,
+          charEnd: plainBuf.length,
+        ),
+      );
+    }
+
+    final doc = DocumentFull(
+      meta: const DocumentMeta(
+        id: 'android_handle_autoscroll_doc',
+        title: '移动端手柄滚动测试',
+        category: 'article',
+        location: 'new',
+        wordCount: 900,
+        readingProgress: 0,
+        lastActivityAt: '',
+        highlightsCount: 0,
+        hasBody: true,
+        hasBlog: false,
+        hasSubtitles: false,
+        tags: [],
+      ),
+      plainText: plainBuf.toString(),
+      blocks: blocks,
+      blogBlocks: const [],
+      highlights: const [],
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          documentListProvider.overrideWith(
+            (ref) => _SeededDocumentListNotifier(ref, [doc.meta]),
+          ),
+          activeDocumentProvider.overrideWith((ref) {
+            final n = _SeededActiveDocumentNotifier(ref, {doc.meta.id: doc});
+            n.selectDocument(doc.meta.id);
+            return n;
+          }),
+        ],
+        child: const ShadApp(
+          home: Scaffold(
+            body: NativeReadingPane(hideTopToolbar: true),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    final readerPane = find.byType(NativeReadingPane);
+    final scrollFinder = find
+        .descendant(of: readerPane, matching: find.byType(CustomScrollView))
+        .first;
+    final scrollable = tester.state<ScrollableState>(
+      find.descendant(of: scrollFinder, matching: find.byType(Scrollable)).first,
+    );
+    final vpRect = tester.getRect(scrollFinder);
+
+    // Scroll to the middle of the article so we can test BOTH downward and upward handle drags!
+    scrollable.position.jumpTo(700.0);
+    await tester.pump(const Duration(milliseconds: 50));
+    final initialPixels = scrollable.position.pixels;
+
+    // Long-press a visible paragraph in the middle of the viewport to summon Android selection handles
+    Offset visibleParagraphCenter() {
+      final matches = find.descendant(
+        of: scrollFinder,
+        matching: find.byWidgetPredicate(
+          (w) => w is RichText && w.text.toPlainText().startsWith('Paragraph '),
+        ),
+      );
+      for (final elem in matches.evaluate()) {
+        final box = elem.renderObject as RenderBox?;
+        if (box == null || !box.hasSize) continue;
+        final c = box.localToGlobal(box.size.center(Offset.zero));
+        if (c.dy >= vpRect.top + 180 && c.dy <= vpRect.bottom - 180) {
+          return c;
+        }
+      }
+      return Offset(vpRect.center.dx, vpRect.center.dy);
+    }
+
+    await tester.longPressAt(visibleParagraphCenter());
+    await tester.pump(const Duration(milliseconds: 100));
+
+    final selectionArea = tester.state<SelectionAreaState>(
+      find.descendant(of: readerPane, matching: find.byType(SelectionArea)).first,
+    );
+    final reg = selectionArea.selectableRegion;
+    final endpoints = reg.selectionEndpoints;
+    expect(endpoints.length, greaterThanOrEqualTo(2));
+
+    // Convert selection endpoints to global coordinates (Android handle teardrop sits ~14px below baseline)
+    final regBox = reg.context.findRenderObject()! as RenderBox;
+    final endHandleGlobal =
+        regBox.localToGlobal(endpoints.last.point) + const Offset(6, 12);
+
+    // 1. Grab the END handle and drag it down to 26px inside the bottom of the viewport
+    final endDrag = await tester.startGesture(endHandleGlobal);
+    final bottomTarget = Offset(vpRect.center.dx, vpRect.bottom - 26);
+    for (var s = 1; s <= 8; s++) {
+      await endDrag.moveTo(Offset.lerp(endHandleGlobal, bottomTarget, s / 8)!);
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    for (var f = 0; f < 14; f++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    final afterDownPixels = scrollable.position.pixels;
+    expect(afterDownPixels, greaterThan(initialPixels + 80.0));
+    await endDrag.up();
+    await tester.pump(const Duration(milliseconds: 60));
+
+    // Verify zero drift after lifting finger
+    final afterDownStop = scrollable.position.pixels;
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(scrollable.position.pixels, closeTo(afterDownStop, 1.0));
+
+    // 2. Start a fresh selection in the middle, grab the START handle and drag UP near top edge!
+    reg.clearSelection();
+    await tester.pump(const Duration(milliseconds: 40));
+    scrollable.position.jumpTo(900.0);
+    await tester.pump(const Duration(milliseconds: 40));
+    final beforeUpPixels = scrollable.position.pixels;
+
+    await tester.longPressAt(visibleParagraphCenter());
+    await tester.pump(const Duration(milliseconds: 100));
+    final startEndpoints = reg.selectionEndpoints;
+    expect(startEndpoints.length, greaterThanOrEqualTo(2));
+    final startHandleGlobal =
+        regBox.localToGlobal(startEndpoints.first.point) + const Offset(-6, 12);
+
+    final startDrag = await tester.startGesture(startHandleGlobal);
+    final topTarget = Offset(vpRect.center.dx, vpRect.top + 26);
+    for (var s = 1; s <= 8; s++) {
+      await startDrag.moveTo(Offset.lerp(startHandleGlobal, topTarget, s / 8)!);
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    for (var f = 0; f < 14; f++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    final afterUpPixels = scrollable.position.pixels;
+    expect(afterUpPixels, lessThan(beforeUpPixels - 80.0));
+    await startDrag.up();
+    await tester.pump(const Duration(milliseconds: 60));
+
+    // Verify zero drift after lifting finger (shields against Flutter 3.27 start-handle stop bug!)
+    final afterUpStop = scrollable.position.pixels;
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(scrollable.position.pixels, closeTo(afterUpStop, 1.0));
+  }, variant: const TargetPlatformVariant({TargetPlatform.android}));
+
+  testWidgets(
       'Live 图文 drag selection: image lights up with text-selection color only after crossing its midline, and stays lit when fully spanned',
       (WidgetTester tester) async {
     const metaLine = '36 分钟 · 这是一段位于图片上方的元信息文字';
@@ -5104,7 +5819,7 @@ void main() {
   });
 
   testWidgets(
-      'HomeReadingCompanionPane in work_radar mode shows ONLY curated 严选 items with end-of-list 返回探索页面查看更多 footer (never appends full library)',
+      '课题严选 switches between active topics, including topics with no articles',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(420, 780);
     tester.view.devicePixelRatio = 1.0;
@@ -5175,6 +5890,59 @@ void main() {
         reason: '模型生态演进',
       ),
     ];
+    final aggregationDoc = DocumentMeta.fromJson({
+      'id': 'rec_3',
+      'title': '模型聚合平台的商业机制',
+      'location': 'later',
+    });
+    final groups = <WorkRadarTopicArticles>[
+      (
+        topic: const WorkTopicModel(
+          id: 't_route',
+          title: '智能路由',
+          description: '',
+          updatedAt: '',
+        ),
+        articles: recs,
+      ),
+      (
+        topic: const WorkTopicModel(
+          id: 't_aggregation',
+          title: '模型聚合平台商业模式',
+          description: '',
+          updatedAt: '',
+        ),
+        articles: [
+          WorkRecommendationModel(
+            document: aggregationDoc,
+            matchedTopicId: 't_aggregation',
+            matchedTopicTitle: '模型聚合平台商业模式',
+            score: 37,
+            reason: '聚合平台定价',
+          ),
+          const WorkRecommendationModel(
+            document: recDoc2,
+            matchedTopicId: 't_aggregation',
+            matchedTopicTitle: '模型聚合平台商业模式',
+            score: 31,
+            reason: '同时命中另一个课题',
+          ),
+        ],
+      ),
+      (
+        topic: const WorkTopicModel(
+          id: 't_empty',
+          title: '业务token',
+          description: '',
+          updatedAt: '',
+        ),
+        articles: const [],
+      ),
+    ];
+    expect(
+      workRadarArticles(groups, null).map((rec) => rec.document.id),
+      ['rec_1', 'rec_3', 'rec_2'],
+    );
 
     final fullRec1 = DocumentFull(
       meta: recDoc1,
@@ -5190,6 +5958,7 @@ void main() {
         key: const ValueKey('test_scope_work_radar_companion_only'),
         overrides: [
           homeCompanionSourceModeProvider.overrideWith((ref) => 'work_radar'),
+          workRadarRecommendationsProvider.overrideWith((ref) async => groups),
           documentListProvider.overrideWith(
             (ref) => _SeededDocumentListNotifier(ref, const [unrelatedLibraryDoc]),
           ),
@@ -5209,7 +5978,6 @@ void main() {
               builder: (ctx, ref, _) {
                 capturedRef = ref;
                 return HomeReadingCompanionPane(
-                  initialWorkRecs: recs,
                   onOpenDocument: (_) {},
                 );
               },
@@ -5223,14 +5991,36 @@ void main() {
 
     // Header clearly indicates `课题严选`
     expect(find.text('课题严选'), findsOneWidget);
-    // Only the 2 curated 严选 items appear; unrelated full-library item is NEVER appended!
+    // The overview interleaves the topics and lists the shared article once.
     expect(find.textContaining('从700亿的OpenRouter'), findsOneWidget);
     expect(find.textContaining('闭源和开源正在撞上'), findsOneWidget);
+    expect(find.text('模型聚合平台的商业机制'), findsOneWidget);
     expect(find.textContaining('杀死一只知更鸟'), findsNothing);
+    expect(find.textContaining('已经到底了 · 共 3 篇课题严选'), findsOneWidget);
+
+    final picker = find.byKey(const ValueKey('work_radar_topic_picker'));
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    expect(find.text('智能路由'), findsOneWidget);
+    await tester.tap(find.widgetWithText(
+      CheckedPopupMenuItem<String>,
+      '模型聚合平台商业模式',
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('模型聚合平台的商业机制'), findsOneWidget);
+    expect(find.textContaining('闭源和开源正在撞上'), findsOneWidget);
+    expect(find.textContaining('从700亿的OpenRouter'), findsNothing);
+    expect(capturedRef.read(activeDocumentProvider).selectedId, 'rec_1');
+
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(CheckedPopupMenuItem<String>, '业务token'));
+    await tester.pumpAndSettle();
+    expect(find.text('此课题暂无严选待读文章'), findsOneWidget);
+    expect(find.text('模型聚合平台的商业机制'), findsNothing);
 
     // End-of-list footer + Return-to-Explore CTA are visible
     expect(find.byKey(const ValueKey('home_companion_end_of_list_footer')), findsOneWidget);
-    expect(find.textContaining('已经到底了 · 共 2 篇课题严选'), findsOneWidget);
     final returnBtn = find.byKey(const ValueKey('home_companion_return_to_explore_btn'));
     expect(returnBtn, findsOneWidget);
 
@@ -5240,6 +6030,296 @@ void main() {
     expect(capturedRef.read(activeDocumentProvider).selectedId, isNull);
     expect(capturedRef.read(homeCompanionRetainedAfterTriageProvider), isFalse);
   });
+
+  test(
+      'ArticleListSwipeActionIds parses JSON, enforces 3-slot cap, and adapts per location',
+      () {
+    expect(
+      ArticleListSwipeActionIds.parseStoredJson(null),
+      equals(['archive', 'trash', 'more']),
+    );
+    expect(
+      ArticleListSwipeActionIds.parseStoredJson(
+        '["later","archive","archive","invalid","trash","copy_link"]',
+      ),
+      equals(['later', 'archive', 'trash']),
+    );
+    expect(
+      ArticleListSwipeActionIds.resolveForLocation(
+        const ['archive', 'trash', 'more'],
+        'archive',
+      ),
+      equals(['inbox', 'trash', 'more']),
+    );
+    expect(
+      ArticleListSwipeActionIds.resolveForLocation(
+        const ['archive', 'trash', 'more'],
+        'trash',
+      ),
+      equals(['inbox', 'more']),
+    );
+    expect(
+      ArticleListSwipeActionIds.resolveForLocation(
+        const ['later', 'inbox', 'more'],
+        'new',
+      ),
+      equals(['later', 'more']),
+    );
+
+    final parsed = AppSettings.fromJson({
+      'list_swipe_enabled': false,
+      'list_swipe_actions': '["inbox","tags"]',
+    });
+    expect(parsed.listSwipeEnabled, isFalse);
+    expect(parsed.listSwipeActions, equals(['inbox', 'tags']));
+  });
+
+  testWidgets(
+      'Article list left-swipe drawer reveals Archive/Delete/More, supports 1-tap Undo, and opens More sheet',
+      (WidgetTester tester) async {
+    await tester.binding.setSurfaceSize(const Size(430, 820));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    const doc1 = DocumentMeta(
+      id: 'swipe_doc_1',
+      title: 'AI 智能体 Harness 终极指南',
+      author: 'Ksenia Se',
+      siteName: 'turingpost.com',
+      sourceUrl: 'https://turingpost.com/p/harness',
+      category: 'article',
+      location: 'new',
+      wordCount: 3100,
+      readingTime: '12 mins',
+      readingProgress: 0.25,
+      lastActivityAt: '2026-12-23T08:00:00Z',
+      highlightsCount: 3,
+      hasBody: true,
+      hasBlog: false,
+      hasSubtitles: false,
+      tags: ['AI'],
+    );
+    const doc2 = DocumentMeta(
+      id: 'swipe_doc_2',
+      title: '什么是循环工程与上下文管理',
+      author: 'Orkes',
+      siteName: 'orkes.io',
+      sourceUrl: 'https://orkes.io/blog/loop',
+      category: 'article',
+      location: 'new',
+      wordCount: 1800,
+      readingTime: '7 mins',
+      readingProgress: 0.4,
+      lastActivityAt: '2026-12-22T08:00:00Z',
+      highlightsCount: 1,
+      hasBody: true,
+      hasBlog: false,
+      hasSubtitles: false,
+      tags: [],
+    );
+
+    final movedCalls = <(List<String>, String)>[];
+    late _SwipeTrackingDocumentListNotifier listNotifier;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          tagStatsProvider.overrideWith((ref) async => const []),
+          documentListProvider.overrideWith((ref) {
+            listNotifier = _SwipeTrackingDocumentListNotifier(
+              ref,
+              const [doc1, doc2],
+              movedCalls,
+            );
+            return listNotifier;
+          }),
+        ],
+        child: const ShadApp(
+          home: ScaffoldMessenger(
+            child: Scaffold(
+              body: DocumentListPane(),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // 1. Left-swipe doc1 -> reveals Archive, Delete, and More buttons
+    final row1 = find.byKey(const ValueKey('swipe_full_swipe_doc_1'));
+    expect(row1, findsOneWidget);
+    await tester.drag(row1, const Offset(-190, 0));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 280));
+
+    final archiveBtn =
+        find.byKey(const ValueKey('swipe_action_swipe_doc_1_archive'));
+    final trashBtn =
+        find.byKey(const ValueKey('swipe_action_swipe_doc_1_trash'));
+    final moreBtn =
+        find.byKey(const ValueKey('swipe_action_swipe_doc_1_more'));
+    expect(archiveBtn, findsOneWidget);
+    expect(trashBtn, findsOneWidget);
+    expect(moreBtn, findsOneWidget);
+
+    // 2. Tap More -> opens frosted More Actions sheet with Later & Copy Link
+    await tester.tap(moreBtn);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(
+      find.byKey(const ValueKey('article_swipe_more_sheet_swipe_doc_1')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('swipe_more_item_later')),
+      findsOneWidget,
+    );
+    // Tap Later inside More sheet -> moves doc1 to later & shows Undo SnackBar
+    await tester.tap(find.byKey(const ValueKey('swipe_more_item_later')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(movedCalls.last.$1, equals(['swipe_doc_1']));
+    expect(movedCalls.last.$2, equals('later'));
+    expect(find.text('撤销'), findsOneWidget);
+
+    // 3. Left-swipe doc2 and tap Archive -> optimistically removes doc2 and shows Undo
+    final row2 = find.byKey(const ValueKey('swipe_full_swipe_doc_2'));
+    await tester.drag(row2, const Offset(-190, 0));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 280));
+    await tester.tap(
+      find.byKey(const ValueKey('swipe_action_swipe_doc_2_archive')),
+    );
+    await tester.pumpAndSettle();
+    expect(movedCalls.last.$1, equals(['swipe_doc_2']));
+    expect(movedCalls.last.$2, equals('archive'));
+    expect(listNotifier.state.items.any((d) => d.id == 'swipe_doc_2'), isFalse);
+    expect(find.text('撤销'), findsOneWidget);
+
+    // Tap Undo -> moves doc2 back to 'new'
+    await tester.tap(find.text('撤销'));
+    await tester.pumpAndSettle();
+    expect(movedCalls.last.$1, equals(['swipe_doc_2']));
+    expect(movedCalls.last.$2, equals('new'));
+  });
+
+  testWidgets(
+      'SettingsView configures article list left-swipe buttons, order, toggle, and reset',
+      (WidgetTester tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 920));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    late WidgetRef capturedRef;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          coreBootstrapProvider.overrideWith((ref) async => {'ok': true}),
+          libraryStatsProvider.overrideWith(
+            (ref) async => const LibraryStats(
+              totalDocuments: 12,
+              totalHighlights: 10,
+              totalTags: 5,
+              coldStorageBytes: 1024,
+              cachedBodiesCount: 12,
+              byLocation: {'new': 4, 'later': 3, 'archive': 5},
+            ),
+          ),
+        ],
+        child: ShadApp(
+          home: Scaffold(
+            body: Consumer(
+              builder: (context, ref, _) {
+                capturedRef = ref;
+                return const SettingsView();
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    // Switch to `外观排版与语音朗读` tab
+    await tester.tap(find.text('外观排版与语音朗读').first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    final swipeCard = find.byKey(const ValueKey('settings_list_swipe_card'));
+    await tester.ensureVisible(swipeCard);
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(swipeCard, findsOneWidget);
+    expect(
+      capturedRef.read(settingsProvider).listSwipeActions,
+      equals(['archive', 'trash', 'more']),
+    );
+
+    // Remove `more` slot, then add `later` from action pool
+    final removeMore = find.byKey(const ValueKey('swipe_slot_remove_more'));
+    await tester.ensureVisible(removeMore);
+    await tester.tap(removeMore);
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(
+      capturedRef.read(settingsProvider).listSwipeActions,
+      equals(['archive', 'trash']),
+    );
+
+    final addLater = find.byKey(const ValueKey('swipe_pool_action_later'));
+    await tester.ensureVisible(addLater);
+    await tester.tap(addLater);
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(
+      capturedRef.read(settingsProvider).listSwipeActions,
+      equals(['archive', 'trash', 'later']),
+    );
+
+    // Reorder `later` one step left
+    final moveLeft = find.byKey(const ValueKey('swipe_slot_left_later'));
+    await tester.ensureVisible(moveLeft);
+    await tester.tap(moveLeft);
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(
+      capturedRef.read(settingsProvider).listSwipeActions,
+      equals(['archive', 'later', 'trash']),
+    );
+
+    // Toggle master switch off -> disables swipe globally
+    final masterSwitch =
+        find.byKey(const ValueKey('settings_list_swipe_enabled_switch'));
+    await tester.ensureVisible(masterSwitch);
+    await tester.tap(masterSwitch);
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(capturedRef.read(settingsProvider).listSwipeEnabled, isFalse);
+
+    // Tap Reset -> restores enabled=true and default ['archive', 'trash', 'more']
+    final resetBtn =
+        find.byKey(const ValueKey('settings_list_swipe_reset_btn'));
+    await tester.ensureVisible(resetBtn);
+    await tester.tap(resetBtn);
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(capturedRef.read(settingsProvider).listSwipeEnabled, isTrue);
+    expect(
+      capturedRef.read(settingsProvider).listSwipeActions,
+      equals(['archive', 'trash', 'more']),
+    );
+  });
+}
+
+class _SwipeTrackingDocumentListNotifier extends _SeededDocumentListNotifier {
+  final List<(List<String>, String)> recordedMoves;
+  _SwipeTrackingDocumentListNotifier(
+    super.ref,
+    super.seeded,
+    this.recordedMoves,
+  );
+
+  @override
+  Future<void> moveDocumentsOptimistic(
+      List<String> ids, String targetLocation) async {
+    recordedMoves.add((List<String>.from(ids), targetLocation));
+    await super.moveDocumentsOptimistic(ids, targetLocation);
+  }
 }
 
 class _FailingBridgeActiveDocumentNotifier extends ActiveDocumentNotifier {

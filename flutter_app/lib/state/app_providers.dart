@@ -459,6 +459,38 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
     state = state.copyWith(clearPinnedReaderActions: true);
     _persistPinnedReaderActionsAsync('', rev);
   }
+
+  /// Toggles the global left-swipe action drawer on article list rows (cloud-synced).
+  Future<void> setListSwipeEnabled(bool enabled) async {
+    state = state.copyWith(listSwipeEnabled: enabled);
+    try {
+      await updateMap({'list_swipe_enabled': enabled.toString()});
+    } catch (_) {}
+  }
+
+  /// Saves the ordered 1..3 left-swipe action IDs for article list rows (cloud-synced).
+  Future<void> setListSwipeActions(List<String> actions) async {
+    final normalized = ArticleListSwipeActionIds.parseStoredJson(actions);
+    state = state.copyWith(listSwipeActions: normalized);
+    try {
+      await updateMap({'list_swipe_actions': jsonEncode(normalized)});
+    } catch (_) {}
+  }
+
+  /// Resets the article list left-swipe drawer back to default (`归档 / 删除 / 更多`).
+  Future<void> resetListSwipeConfig() async {
+    state = state.copyWith(
+      listSwipeEnabled: true,
+      listSwipeActions: ArticleListSwipeActionIds.defaultActions,
+    );
+    try {
+      await updateMap({
+        'list_swipe_enabled': 'true',
+        'list_swipe_actions':
+            jsonEncode(ArticleListSwipeActionIds.defaultActions),
+      });
+    } catch (_) {}
+  }
 }
 
 /// Trigger provider to run `课题透镜` analysis on the active document from `ReadingMoreGridSheet`.
