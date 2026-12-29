@@ -12,7 +12,7 @@ import '../models/reader_models.dart';
 
 class TtsVoicePreset {
   final String id;
-  final String provider; // edge | openai_tts | doubao_tts | system_offline
+  final String provider; // edge | openai_tts | doubao_tts | zonos_local | system_offline
   final String name;
   final String subtitle;
   final String badge;
@@ -155,10 +155,73 @@ class TtsVoiceCatalog {
     ),
   ];
 
+  static bool get isZonosSupportedPlatform =>
+      !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+
+  static const List<TtsVoicePreset> zonosVoices = [
+    TtsVoicePreset(
+      id: 'Meilin_zh-energetic_F_1',
+      provider: 'zonos_local',
+      name: '美琳 · 中文自然女声',
+      subtitle: '明朗自然普通话女声，离线中英混读首选',
+      badge: '中文推荐',
+    ),
+    TtsVoicePreset(
+      id: 'Haoran_zh-energetic_M_1',
+      provider: 'zonos_local',
+      name: '浩然 · 中文清朗男声',
+      subtitle: '清亮叙事男声，适合科技与商业精读',
+      badge: '中文男声',
+    ),
+    TtsVoicePreset(
+      id: 'Savannah_en-American_F_1',
+      provider: 'zonos_local',
+      name: 'Savannah · 美式自然女声',
+      subtitle: '标准美式播客质感，英文原刊首选',
+      badge: '英文推荐',
+    ),
+    TtsVoicePreset(
+      id: 'Wyatt_en-American_M_1',
+      provider: 'zonos_local',
+      name: 'Wyatt · 美式醇厚男声',
+      subtitle: '沉稳松弛美式男声，久听不累',
+      badge: '英文男声',
+    ),
+    TtsVoicePreset(
+      id: 'Imogen_en-British_F_1',
+      provider: 'zonos_local',
+      name: 'Imogen · 英伦知性女声',
+      subtitle: '温雅英式发音，适合随笔与文化评论',
+      badge: '英伦女声',
+    ),
+    TtsVoicePreset(
+      id: 'Rupert_en-British_M_1',
+      provider: 'zonos_local',
+      name: 'Rupert · 英伦绅士男声',
+      subtitle: '醇正英音叙事，富有书评层次感',
+      badge: '英伦男声',
+    ),
+    TtsVoicePreset(
+      id: 'Thaddeus_en-announcervoice_M_1',
+      provider: 'zonos_local',
+      name: 'Thaddeus · 磁性播音男声',
+      subtitle: '浑厚电台旁白声线，适合深度长文',
+      badge: '播音',
+    ),
+    TtsVoicePreset(
+      id: 'Willow_en-asrm_F_1',
+      provider: 'zonos_local',
+      name: 'Willow · 轻柔叙事女声',
+      subtitle: '安静舒缓声线，适合夜间沉浸伴读',
+      badge: '轻柔',
+    ),
+  ];
+
   static List<TtsVoicePreset> presetsForProvider(String provider) {
     return switch (provider) {
       'openai_tts' || 'openai' => openaiVoices,
       'doubao_tts' => doubaoVoices,
+      'zonos_local' => zonosVoices,
       'edge' => edgeVoices,
       _ => const [],
     };
@@ -168,6 +231,7 @@ class TtsVoiceCatalog {
     return switch (provider) {
       'openai_tts' || 'openai' => 'nova',
       'doubao_tts' => 'zh_female_vv_uranus_bigtts',
+      'zonos_local' => 'Meilin_zh-energetic_F_1',
       'system_offline' || 'system' => 'system_enhanced',
       _ => 'zh-CN-XiaoxiaoNeural',
     };
@@ -177,6 +241,7 @@ class TtsVoiceCatalog {
     return switch (provider) {
       'openai_tts' || 'openai' => 'AI 语音',
       'doubao_tts' => '豆包语音',
+      'zonos_local' => '本地真人',
       'system_offline' || 'system' => '离线高阶',
       _ => 'Edge 真人',
     };
@@ -186,7 +251,7 @@ class TtsVoiceCatalog {
     if (provider == 'system_offline' || provider == 'system') {
       return '系统高阶语音';
     }
-    for (final list in [edgeVoices, openaiVoices, doubaoVoices]) {
+    for (final list in [edgeVoices, openaiVoices, doubaoVoices, zonosVoices]) {
       for (final p in list) {
         if (p.id == voiceId) {
           return p.name.split(' · ').first;
@@ -412,7 +477,9 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
 
   String _configuredProvider = 'edge';
   String _configuredVoice = 'zh-CN-XiaoxiaoNeural';
+  String _configuredZonosVoice = 'Meilin_zh-energetic_F_1';
   String _configuredWallpaperId = 'vermeer_pearl';
+  int? _deviceMemoryMb;
 
   String? _activeDocCoverUrl;
   String? _activeDocSourceUrl;
@@ -437,17 +504,30 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
       !kIsWeb && (Platform.isIOS || Platform.isMacOS || Platform.isAndroid);
 
   void syncSettings(AppSettings settings) {
-    final nextProv = settings.ttsProvider.trim().isEmpty
+    final rawProv = settings.ttsProvider.trim().isEmpty
         ? 'edge'
         : settings.ttsProvider.trim();
-    final nextVoice = settings.ttsVoice.trim().isEmpty
-        ? TtsVoiceCatalog.defaultVoiceForProvider(nextProv)
-        : settings.ttsVoice.trim();
+    // Gracefully run Edge on desktop terminals if iCloud synced `zonos_local` from mobile,
+    // without overwriting the user's persisted mobile preference.
+    final nextProv =
+        (rawProv == 'zonos_local' && !TtsVoiceCatalog.isZonosSupportedPlatform)
+            ? 'edge'
+            : rawProv;
+    final zonosVoice = settings.ttsZonosVoice.trim().isEmpty
+        ? 'Meilin_zh-energetic_F_1'
+        : settings.ttsZonosVoice.trim();
+    final nextVoice = nextProv == 'zonos_local'
+        ? zonosVoice
+        : (settings.ttsVoice.trim().isEmpty ||
+                rawProv == 'zonos_local' && nextProv != 'zonos_local'
+            ? TtsVoiceCatalog.defaultVoiceForProvider(nextProv)
+            : settings.ttsVoice.trim());
     final changedVoiceOrProv =
         nextProv != _configuredProvider || nextVoice != _configuredVoice;
 
     _configuredProvider = nextProv;
     _configuredVoice = nextVoice;
+    _configuredZonosVoice = zonosVoice;
     _configuredWallpaperId = settings.wallpaperId.trim().isEmpty
         ? 'vermeer_pearl'
         : settings.wallpaperId.trim();
@@ -483,6 +563,9 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
   }) async {
     _configuredProvider = provider;
     _configuredVoice = voice;
+    if (provider == 'zonos_local') {
+      _configuredZonosVoice = voice;
+    }
     _cancelPrefetchQueue();
 
     value = value.copyWith(
@@ -494,7 +577,7 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
     unawaited(
       onPersistSettings?.call({
         'tts_provider': provider,
-        'tts_voice': voice,
+        if (provider == 'zonos_local') 'tts_zonos_voice': voice else 'tts_voice': voice,
       }),
     );
 
@@ -556,9 +639,30 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
               }
               break;
           }
+          return null;
+        }
+        if (call.method == 'onMemoryWarning') {
+          if (ReaderQCoreBridge.instance.isInitialized) {
+            unawaited(
+              ReaderQCoreBridge.instance
+                  .call('unload_local_tts_model')
+                  .catchError((_) => null),
+            );
+          }
+          return null;
         }
         return null;
       });
+      if (_isApplePlatform) {
+        unawaited(
+          _nowPlayingChannel
+              .invokeMethod<int>('getDeviceMemoryMb')
+              .then((mb) {
+                if (mb != null && mb > 0) _deviceMemoryMb = mb;
+              })
+              .catchError((_) => null),
+        );
+      }
     } else {
       // Windows & Linux audio focus + `audioplayers` playback
       try {
@@ -772,7 +876,8 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
         'text': utterance,
         'provider': provider,
         'voice': voice,
-        'allow_edge_fallback': true,
+        'allow_edge_fallback': provider != 'zonos_local',
+        if (_deviceMemoryMb != null) 'device_memory_mb': _deviceMemoryMb,
       },
     );
     final cancelFn = task.cancel;
@@ -808,7 +913,9 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
         _isFlutterTestEnv) {
       return;
     }
-    for (final nextIdx in [fromIndex + 1, fromIndex + 2]) {
+    final lookaheadOffsets = prov == 'zonos_local' ? const [1] : const [1, 2];
+    for (final delta in lookaheadOffsets) {
+      final nextIdx = fromIndex + delta;
       if (nextIdx >= 0 && nextIdx < _queue.length) {
         unawaited(
           _ensureChunkSynthesized(nextIdx, provider: prov, voice: voice),
@@ -935,13 +1042,15 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
       if (_disposed || myEpoch != _utteranceEpoch) return;
 
       if (synthesized != null && File(synthesized.audioPath).existsSync()) {
+        final isOfflineLocalTakeover =
+            synthesized.provider == 'zonos_local' && synthesized.fallbackUsed;
         value = value.copyWith(
           isPlaying: true,
           isPaused: false,
           isBuffering: false,
           activeProvider: synthesized.provider,
           activeVoice: synthesized.voice,
-          usingOfflineFallback: false,
+          usingOfflineFallback: isOfflineLocalTakeover,
         );
         try {
           final clampedRate = value.speed.clamp(0.75, 2.0);
@@ -1158,8 +1267,11 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
         'test_tts_connection',
         {
           'provider': provider,
-          'voice': voice,
+          'voice': provider == 'zonos_local' && voice.trim().isEmpty
+              ? _configuredZonosVoice
+              : voice,
           'text': sampleText,
+          if (_deviceMemoryMb != null) 'device_memory_mb': _deviceMemoryMb,
           if (extraOverrides != null) ...extraOverrides,
         },
       );

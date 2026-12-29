@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:readerq/services/ios_duo_shell_service.dart';
+import 'package:readerq/services/ios_widget_bridge_service.dart';
 import 'package:readerq/services/tts_audiobook_service.dart';
 
 void main() {
@@ -117,6 +118,50 @@ void main() {
       expect(ok, isTrue);
       expect(captured?['in_progress_count'], 3);
       expect((captured?['reading_items'] as List).first['id'], 'r1');
+    });
+
+    test('widget_sync supports getWidgetStatus parsing and requestPinWidget',
+        () async {
+      final pinnedSizes = <String>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(widgetChannel, (call) async {
+        if (call.method == 'getWidgetStatus') {
+          return {
+            'pinSupported': true,
+            'installedMini': 1,
+            'installedCompact': 2,
+            'installedFull': 1,
+            'installedBroadsheet': 1,
+            'installedTotal': 5,
+          };
+        }
+        if (call.method == 'requestPinWidget') {
+          final args = call.arguments as Map<dynamic, dynamic>;
+          pinnedSizes.add(args['size']?.toString() ?? '');
+          return {'ok': true, 'reason': 'requested'};
+        }
+        return null;
+      });
+
+      final rawStatus = await widgetChannel
+          .invokeMapMethod<String, dynamic>('getWidgetStatus');
+      final status = AndroidWidgetStatus.fromMap(rawStatus!);
+      expect(status.pinSupported, isTrue);
+      expect(status.installedMini, 1);
+      expect(status.installedCompact, 2);
+      expect(status.installedFull, 1);
+      expect(status.installedBroadsheet, 1);
+      expect(status.installedTotal, 5);
+
+      for (final size in ['mini', 'compact', 'full', 'broadsheet']) {
+        final res = await widgetChannel.invokeMapMethod<String, dynamic>(
+          'requestPinWidget',
+          {'size': size},
+        );
+        expect(res?['ok'], isTrue);
+      }
+      expect(pinnedSizes, ['mini', 'compact', 'full', 'broadsheet']);
     });
 
     test('media_saver mock channel returns ok payload with gallery uri',

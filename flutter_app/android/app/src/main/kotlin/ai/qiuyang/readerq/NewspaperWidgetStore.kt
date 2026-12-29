@@ -3,6 +3,11 @@ package ai.qiuyang.readerq
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapShader
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Shader
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -29,20 +34,95 @@ data class NewspaperWidgetItem(
 ) {
     val sourceLabel: String
         get() {
-            if (!siteName.isNullOrBlank()) return siteName.trim()
+            if (!siteName.isNullOrBlank()) {
+                val cleaned = cleanSourceName(siteName)
+                if (cleaned.isNotEmpty()) return cleaned
+            }
             if (!sourceUrl.isNullOrBlank()) {
                 try {
                     val host = URI(sourceUrl).host
-                    if (!host.isNullOrBlank()) return host.removePrefix("www.")
+                    if (!host.isNullOrBlank()) {
+                        val cleanedHost = host.removePrefix("www.").removePrefix("m.")
+                        if (cleanedHost.equals("twitter.com", ignoreCase = true) ||
+                            cleanedHost.equals("x.com", ignoreCase = true)
+                        ) {
+                            return "X"
+                        }
+                        return cleanedHost
+                    }
                 } catch (_: Exception) {
                 }
             }
-            if (!author.isNullOrBlank()) return author.trim()
+            if (!author.isNullOrBlank()) return cleanSourceName(author)
             return "ReaderQ"
         }
 
+    val compactSourceLabel: String
+        get() {
+            val base = sourceLabel
+            return when {
+                base.equals("twitter.com", ignoreCase = true) ||
+                    base.equals("x.com", ignoreCase = true) -> "X"
+                base.equals("Standard Ebooks", ignoreCase = true) -> "Std Ebooks"
+                base.equals("The New Yorker", ignoreCase = true) -> "New Yorker"
+                else -> base
+            }
+        }
+
+    private fun cleanSourceName(raw: String): String {
+        var s = raw.trim()
+        // Strip parenthetical qualifiers such as "X (formerly Twitter)" or "站点（中文）"
+        val enParen = s.indexOf(" (")
+        if (enParen > 0) s = s.substring(0, enParen).trim()
+        val cnParen = s.indexOf("（")
+        if (cnParen > 0) s = s.substring(0, cnParen).trim()
+        if (s.equals("Twitter", ignoreCase = true) ||
+            s.equals("X / Twitter", ignoreCase = true) ||
+            s.equals("X (formerly Twitter)", ignoreCase = true)
+        ) {
+            return "X"
+        }
+        if (s.startsWith("www.", ignoreCase = true)) {
+            s = s.substring(4)
+        }
+        return s
+    }
+
     val progressPercent: Int
         get() = (readingProgress.coerceIn(0.0, 1.0) * 100.0).toInt()
+
+    val isReading: Boolean
+        get() = highlightsCount > 0 || readingProgress >= 0.02
+
+    val cleanSummarySnippet: String?
+        get() {
+            val raw = summary
+                ?.replace("\r\n", " ")
+                ?.replace("\n", " ")
+                ?.replace("\r", " ")
+                ?.replace(Regex("\\s+"), " ")
+                ?.trim()
+                ?: return null
+            return if (raw.length < 6) null else raw
+        }
+
+    val editorialByline: String
+        get() {
+            val parts = mutableListOf<String>()
+            val a = author?.trim().orEmpty()
+            val s = compactSourceLabel
+            if (a.isNotEmpty() && !a.equals(s, ignoreCase = true) && !a.equals("ReaderQ", ignoreCase = true)) {
+                parts.add(a)
+            }
+            if (s.isNotEmpty()) {
+                parts.add(s)
+            }
+            val rt = readingTime?.trim().orEmpty()
+            if (rt.isNotEmpty()) {
+                parts.add(rt)
+            }
+            return if (parts.isEmpty()) "ReaderQ" else parts.joinToString(" · ")
+        }
 }
 
 data class NewspaperSnapshot(
@@ -189,6 +269,31 @@ object NewspaperWidgetStore {
         return decodeSampledBitmap(file, 420, 280)
     }
 
+    fun loadRoundedCachedThumbnail(
+        context: Context,
+        imageUrl: String?,
+        cornerRadiusDp: Float = 10f,
+    ): Bitmap? {
+        val raw = loadCachedThumbnail(context, imageUrl) ?: return null
+        return try {
+            val w = raw.width
+            val h = raw.height
+            if (w <= 0 || h <= 0) return raw
+            val density = context.resources.displayMetrics.density
+            val maxRadius = (minOf(w, h) / 4f).coerceAtLeast(1f)
+            val radiusPx = (cornerRadiusDp * density).coerceIn(1f, maxRadius)
+            val output = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(output)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = BitmapShader(raw, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            }
+            canvas.drawRoundRect(RectF(0f, 0f, w.toFloat(), h.toFloat()), radiusPx, radiusPx, paint)
+            output
+        } catch (_: Throwable) {
+            raw
+        }
+    }
+
     fun downloadThumbnailIfNeeded(context: Context, imageUrl: String?): Boolean {
         if (imageUrl.isNullOrBlank()) return false
         if (!imageUrl.startsWith("http://") && !imageUrl.startsWith("https://")) return false
@@ -199,6 +304,11 @@ object NewspaperWidgetStore {
                 connectTimeout = 8000
                 readTimeout = 10000
                 instanceFollowRedirects = true
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+                )
+                setRequestProperty("Accept", "image/*,*/*;q=0.8")
             }
             conn.connect()
             if (conn.responseCode !in 200..299) {

@@ -339,7 +339,7 @@ pub struct AppSettings {
     pub desktop_mirror_all_bodies: bool,
     pub auto_add_readerq_tag: bool,
     pub daily_review_target: i64,
-    pub tts_provider: String, // "edge" | "openai_tts" | "doubao_tts" | "system_offline"
+    pub tts_provider: String, // "edge" | "openai_tts" | "doubao_tts" | "zonos_local" | "system_offline"
     pub tts_voice: Option<String>,
     pub tts_speed: f64,
     #[serde(default = "default_true_bool")]
@@ -356,6 +356,12 @@ pub struct AppSettings {
     pub tts_doubao_access_token: Option<String>,
     #[serde(default = "default_tts_doubao_resource_id")]
     pub tts_doubao_resource_id: String,
+    #[serde(default = "default_tts_zonos_voice")]
+    pub tts_zonos_voice: String,
+    #[serde(default)]
+    pub tts_zonos_mirror_url: Option<String>,
+    #[serde(default)]
+    pub tts_zonos_low_memory: bool,
     #[serde(default = "default_true_bool")]
     pub icloud_sync_enabled: bool,
     #[serde(default)]
@@ -704,6 +710,10 @@ fn default_tts_openai_model() -> String {
 
 fn default_tts_doubao_resource_id() -> String {
     "seed-tts-2.0".to_string()
+}
+
+fn default_tts_zonos_voice() -> String {
+    "Meilin_zh-energetic_F_1".to_string()
 }
 
 fn default_unfolded_reader_split_ratio() -> f64 {

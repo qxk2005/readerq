@@ -50,6 +50,11 @@ import WidgetKit
     }
     return super.application(app, open: url, options: options)
   }
+
+  override func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
+    super.applicationDidReceiveMemoryWarning(application)
+    NowPlayingAudioBridge.shared.emitMemoryWarning()
+  }
 }
 
 // MARK: - SceneDelegate (iOS 27 UIScene + Permanent Zero-Reparenting Host)
@@ -1361,9 +1366,18 @@ final class NowPlayingAudioBridge {
         self.stopLocalAudio(deactivateSession: true)
         self.clearNowPlayingInfo()
         result(true)
+      case "getDeviceMemoryMb":
+        let mb = Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024))
+        result(mb)
       default:
         result(FlutterMethodNotImplemented)
       }
+    }
+  }
+
+  func emitMemoryWarning() {
+    DispatchQueue.main.async { [weak self] in
+      self?.channel?.invokeMethod("onMemoryWarning", arguments: nil)
     }
   }
 

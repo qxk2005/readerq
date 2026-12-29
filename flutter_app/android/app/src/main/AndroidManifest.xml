@@ -49,11 +49,24 @@
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
 
-        <!-- "读客日报 · ReaderQ" NYT-style Home Screen Widget -->
+        <!-- "读客日报 · ReaderQ" ColorOS 17 / Android Home Screen Widgets (2x2 / 4x2 / 4x4) -->
+        <receiver
+            android:name=".ReaderQNewspaperMiniWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_newspaper_mini_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="ai.qiuyang.readerq.action.REFRESH_WIDGET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/readerq_newspaper_widget_mini_info" />
+        </receiver>
+
         <receiver
             android:name=".ReaderQNewspaperWidgetProvider"
             android:exported="true"
-            android:label="读客日报 · ReaderQ">
+            android:label="@string/widget_newspaper_compact_label">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
                 <action android:name="ai.qiuyang.readerq.action.REFRESH_WIDGET" />
@@ -61,6 +74,32 @@
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/readerq_newspaper_widget_info" />
+        </receiver>
+
+        <receiver
+            android:name=".ReaderQNewspaperFullWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_newspaper_full_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="ai.qiuyang.readerq.action.REFRESH_WIDGET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/readerq_newspaper_widget_full_info" />
+        </receiver>
+
+        <receiver
+            android:name=".ReaderQNewspaperBroadsheetWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_newspaper_broadsheet_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="ai.qiuyang.readerq.action.REFRESH_WIDGET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/readerq_newspaper_widget_broadsheet_info" />
         </receiver>
 
         <!-- Foldable & dual-screen posture awareness -->

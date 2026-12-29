@@ -74,6 +74,7 @@ class IcloudConfigSyncService {
     'tts_openai_base_url',
     'tts_openai_model',
     'tts_doubao_resource_id',
+    'tts_zonos_voice',
     'wallpaper_mode',
     'wallpaper_id',
     'wallpaper_glass_opacity',

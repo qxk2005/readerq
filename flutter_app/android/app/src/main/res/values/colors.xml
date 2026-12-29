@@ -9,5 +9,6 @@
     <color name="widget_ink_muted">#8A8275</color>
     <color name="widget_accent">#C2572C</color>
     <color name="widget_divider">#DDD5C7</color>
+    <color name="widget_rule_soft">#261A1917</color>
     <color name="widget_card_bg">#F2EDE2</color>
 </resources>

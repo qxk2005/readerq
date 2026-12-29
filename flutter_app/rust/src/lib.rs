@@ -13,6 +13,7 @@ pub mod oss_vault;
 pub mod sync_ai;
 pub mod tts_engine;
 pub mod work_context;
+pub mod zonos_tts;
 
 use anyhow::{anyhow, Result};
 use db::{
@@ -262,6 +263,28 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
         "clear_tts_cache" => {
             let stats = tts_engine::clear_tts_cache(db_path)?;
             return Ok(ok_json(tts_engine::serialize_tts_stats_map(&stats)));
+        }
+        "get_zonos_status" => {
+            let status = zonos_tts::get_zonos_status(db_path);
+            return Ok(ok_json(status));
+        }
+        "unload_local_tts_model" => {
+            zonos_tts::unload_zonos_runtime();
+            return Ok(ok_json(zonos_tts::get_zonos_status(db_path)));
+        }
+        "delete_zonos_models" => {
+            let status = zonos_tts::delete_zonos_models(db_path)?;
+            return Ok(ok_json(status));
+        }
+        "import_zonos_model_file" => {
+            let source_path = payload
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("请提供待导入的本地模型文件路径"))?;
+            let status = zonos_tts::import_zonos_model_file(db_path, source_path)?;
+            return Ok(ok_json(status));
         }
         "get_cached_ai_models" => {
             let base_url = payload
@@ -1541,6 +1564,25 @@ async fn dispatch_async(
             }
             let res = tts_engine::synthesize_tts_chunk_with_cache(&db_path, &test_payload, cancel).await?;
             Ok(serde_json::to_value(res)?)
+        }
+        "download_zonos_models" => {
+            let custom_mirror = payload
+                .get("mirror_url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    open_read_db(&db_path)
+                        .ok()
+                        .and_then(|c| get_settings(&c).ok())
+                        .and_then(|s| s.tts_zonos_mirror_url)
+                });
+            let status = zonos_tts::download_zonos_models(&db_path, custom_mirror, cancel, |prog| {
+                let evt = json!({ "event": "progress", "data": prog }).to_string();
+                callback(request_id, 0, to_c_char(evt));
+            })
+            .await?;
+            Ok(serde_json::to_value(status)?)
         }
         "test_oss_connection" => {
             let region = payload

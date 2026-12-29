@@ -859,7 +859,7 @@ pub fn get_tts_cache_stats(db_path: &Path) -> TtsCacheStats {
     let mut total_bytes = 0u64;
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("mp3") {
+        if matches!(p.extension().and_then(|e| e.to_str()), Some("mp3") | Some("wav")) {
             if let Ok(meta) = entry.metadata() {
                 file_count += 1;
                 total_bytes += meta.len();
@@ -892,7 +892,7 @@ fn enforce_lru_cache_budget(dir: &Path, max_bytes: u64) {
     let mut total: u64 = 0;
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("mp3") {
+        if !matches!(p.extension().and_then(|e| e.to_str()), Some("mp3") | Some("wav")) {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
@@ -970,12 +970,26 @@ pub async fn synthesize_tts_chunk_with_cache(
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| settings.tts_voice.clone())
+        .or_else(|| {
+            if requested_provider == "zonos_local" {
+                Some(settings.tts_zonos_voice.clone())
+            } else {
+                settings.tts_voice.clone()
+            }
+        })
         .unwrap_or_else(|| match requested_provider.as_str() {
             "openai_tts" | "openai" => "nova".to_string(),
             "doubao_tts" => "zh_female_vv_uranus_bigtts".to_string(),
+            "zonos_local" => crate::zonos_tts::resolve_voice_id_for_text(
+                Some(settings.tts_zonos_voice.as_str()),
+                text,
+            ),
             _ => DEFAULT_EDGE_VOICE.to_string(),
         });
+
+    let device_memory_mb = payload
+        .get("device_memory_mb")
+        .and_then(|v| v.as_u64());
 
     let bypass_cache = payload
         .get("bypass_cache")
@@ -1002,11 +1016,17 @@ pub async fn synthesize_tts_chunk_with_cache(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(settings.tts_doubao_resource_id.as_str())
             .to_string(),
+        "zonos_local" => crate::zonos_tts::ZONOS_MODEL_TAG.to_string(),
         _ => "edge-24khz-48k".to_string(),
     };
 
+    let primary_ext = if requested_provider == "zonos_local" {
+        "wav"
+    } else {
+        "mp3"
+    };
     let primary_hash = build_cache_key_hex(&requested_provider, &model_tag, &requested_voice, text);
-    let primary_path = cache_dir.join(format!("{}.mp3", primary_hash));
+    let primary_path = cache_dir.join(format!("{}.{}", primary_hash, primary_ext));
 
     if !bypass_cache {
         if let Ok(meta) = std::fs::metadata(&primary_path) {
@@ -1024,6 +1044,36 @@ pub async fn synthesize_tts_chunk_with_cache(
     }
 
     // Perform synthesis using primary provider
+    if requested_provider == "zonos_local" {
+        let (wav_bytes, actual_voice) = crate::zonos_tts::synthesize_zonos_wav(
+            db_path,
+            text,
+            Some(requested_voice.as_str()),
+            device_memory_mb,
+            cancel,
+        )
+        .await?;
+        let final_hash = build_cache_key_hex(
+            "zonos_local",
+            crate::zonos_tts::ZONOS_MODEL_TAG,
+            &actual_voice,
+            text,
+        );
+        let final_path = cache_dir.join(format!("{}.wav", final_hash));
+        let tmp_path = cache_dir.join(format!("{}.tmp_{}", final_hash, random_hex_upper(4)));
+        std::fs::write(&tmp_path, &wav_bytes)?;
+        std::fs::rename(&tmp_path, &final_path)?;
+        enforce_lru_cache_budget(&cache_dir, MAX_TTS_CACHE_BYTES);
+        return Ok(TtsSynthesisResult {
+            audio_path: final_path.to_string_lossy().to_string(),
+            provider: "zonos_local".to_string(),
+            voice: actual_voice,
+            cached: false,
+            byte_len: wav_bytes.len(),
+            fallback_used: false,
+        });
+    }
+
     let primary_attempt: Result<Vec<u8>> = match requested_provider.as_str() {
         "openai_tts" | "openai" => {
             let reuse_ai = payload
@@ -1100,6 +1150,9 @@ pub async fn synthesize_tts_chunk_with_cache(
         match primary_attempt {
             Ok(bytes) => (bytes, requested_provider, requested_voice, primary_path, false),
             Err(primary_err) => {
+                let mut edge_err: Option<anyhow::Error> = None;
+                let mut resolved: Option<(Vec<u8>, String, String, PathBuf, bool)> = None;
+
                 if allow_edge_fallback
                     && requested_provider != "edge"
                     && requested_provider != "system"
@@ -1122,12 +1175,77 @@ pub async fn synthesize_tts_chunk_with_cache(
                             });
                         }
                     }
-                    let fb_bytes = synthesize_edge_neural(text, &fb_voice, &cancel)
-                        .await
-                        .map_err(|_| primary_err)?;
-                    (fb_bytes, "edge".to_string(), fb_voice, fb_path, true)
-                } else {
-                    return Err(primary_err);
+                    match synthesize_edge_neural(text, &fb_voice, &cancel).await {
+                        Ok(fb_bytes) => {
+                            resolved = Some((fb_bytes, "edge".to_string(), fb_voice, fb_path, true));
+                        }
+                        Err(e) => {
+                            edge_err = Some(e);
+                        }
+                    }
+                }
+
+                // Automatic offline ZONOS3-Mini takeover when cloud TTS fails & local model is ready!
+                if resolved.is_none()
+                    && !cancel.load(Ordering::Relaxed)
+                    && crate::zonos_tts::is_runtime_available()
+                    && crate::zonos_tts::is_model_ready(db_path)
+                {
+                    let z_voice = crate::zonos_tts::resolve_voice_id_for_text(
+                        Some(settings.tts_zonos_voice.as_str()),
+                        text,
+                    );
+                    let z_hash = build_cache_key_hex(
+                        "zonos_local",
+                        crate::zonos_tts::ZONOS_MODEL_TAG,
+                        &z_voice,
+                        text,
+                    );
+                    let z_path = cache_dir.join(format!("{}.wav", z_hash));
+                    if let Ok(meta) = std::fs::metadata(&z_path) {
+                        if meta.len() > 128 {
+                            return Ok(TtsSynthesisResult {
+                                audio_path: z_path.to_string_lossy().to_string(),
+                                provider: "zonos_local".to_string(),
+                                voice: z_voice,
+                                cached: true,
+                                byte_len: meta.len() as usize,
+                                fallback_used: true,
+                            });
+                        }
+                    }
+                    if let Ok((wav_bytes, actual_voice)) = crate::zonos_tts::synthesize_zonos_wav(
+                        db_path,
+                        text,
+                        Some(settings.tts_zonos_voice.as_str()),
+                        device_memory_mb,
+                        cancel.clone(),
+                    )
+                    .await
+                    {
+                        let actual_hash = build_cache_key_hex(
+                            "zonos_local",
+                            crate::zonos_tts::ZONOS_MODEL_TAG,
+                            &actual_voice,
+                            text,
+                        );
+                        let actual_path = cache_dir.join(format!("{}.wav", actual_hash));
+                        resolved = Some((
+                            wav_bytes,
+                            "zonos_local".to_string(),
+                            actual_voice,
+                            actual_path,
+                            true,
+                        ));
+                    }
+                }
+
+                match resolved {
+                    Some(tuple) => tuple,
+                    None => {
+                        let _ = edge_err;
+                        return Err(primary_err);
+                    }
                 }
             }
         };

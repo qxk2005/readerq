@@ -2814,6 +2814,19 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings> {
             .cloned()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "seed-tts-2.0".to_string()),
+        tts_zonos_voice: map
+            .get("tts_zonos_voice")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Meilin_zh-energetic_F_1".to_string()),
+        tts_zonos_mirror_url: map
+            .get("tts_zonos_mirror_url")
+            .cloned()
+            .filter(|s| !s.is_empty()),
+        tts_zonos_low_memory: map
+            .get("tts_zonos_low_memory")
+            .map(|s| s == "true")
+            .unwrap_or(false),
         icloud_sync_enabled: map
             .get("icloud_sync_enabled")
             .map(|s| s != "false")

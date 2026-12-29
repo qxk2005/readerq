@@ -1,19 +1,38 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/widget_root"
+    android:id="@android:id/background"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@drawable/widget_paper_background"
+    android:background="@drawable/widget_paper_bg_light"
+    android:clipToOutline="true"
     android:orientation="vertical"
-    android:paddingLeft="14dp"
+    android:paddingLeft="15dp"
     android:paddingTop="12dp"
-    android:paddingRight="14dp"
+    android:paddingRight="15dp"
     android:paddingBottom="12dp">
 
-    <!-- Masthead -->
+    <!-- Top Double Rule -->
+    <ImageView
+        android:id="@+id/widget_rule_top_thick"
+        android:layout_width="match_parent"
+        android:layout_height="1.6dp"
+        android:background="@color/widget_ink_primary"
+        android:contentDescription="@null" />
+
+    <ImageView
+        android:id="@+id/widget_rule_top_thin"
+        android:layout_width="match_parent"
+        android:layout_height="0.6dp"
+        android:layout_marginTop="1.5dp"
+        android:background="@color/widget_ink_primary"
+        android:contentDescription="@null" />
+
+    <!-- Masthead Row -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_marginTop="3dp"
+        android:layout_marginBottom="3dp"
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
@@ -31,54 +50,63 @@
                 android:layout_height="wrap_content"
                 android:fontFamily="serif"
                 android:includeFontPadding="false"
-                android:letterSpacing="0.02"
+                android:letterSpacing="0.06"
                 android:maxLines="1"
-                android:text="读客日报 · ReaderQ"
+                android:text="读客日报"
                 android:textColor="@color/widget_ink_primary"
-                android:textSize="13.5sp"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/widget_masthead_sub"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="4dp"
+                android:fontFamily="serif"
+                android:letterSpacing="0.08"
+                android:maxLines="1"
+                android:text="· READERQ"
+                android:textColor="@color/widget_ink_muted"
+                android:textSize="8.5sp"
                 android:textStyle="bold" />
 
             <TextView
                 android:id="@+id/widget_masthead_meta"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="8dp"
+                android:layout_weight="1"
                 android:ellipsize="end"
+                android:fontFamily="serif"
+                android:gravity="end"
                 android:maxLines="1"
-                android:text="正在精读 · 精选"
-                android:textColor="@color/widget_ink_muted"
-                android:textSize="10.5sp" />
+                android:text="正在精读 · 待读"
+                android:textColor="@color/widget_accent"
+                android:textSize="9.5sp"
+                android:textStyle="bold" />
         </LinearLayout>
 
         <TextView
             android:id="@+id/widget_refresh_btn"
-            android:layout_width="28dp"
-            android:layout_height="22dp"
-            android:background="@drawable/widget_card_background"
+            android:layout_width="24dp"
+            android:layout_height="20dp"
+            android:layout_marginStart="4dp"
             android:gravity="center"
             android:text="↻"
-            android:textColor="@color/widget_ink_secondary"
+            android:textColor="@color/widget_ink_muted"
             android:textSize="13sp"
             android:textStyle="bold" />
     </LinearLayout>
 
-    <!-- Double-line Newspaper Rule -->
     <ImageView
+        android:id="@+id/widget_rule_bottom"
         android:layout_width="match_parent"
-        android:layout_height="1.5dp"
-        android:layout_marginTop="6dp"
+        android:layout_height="0.8dp"
+        android:layout_marginBottom="8dp"
         android:background="@color/widget_ink_primary"
         android:contentDescription="@null" />
 
-    <ImageView
-        android:layout_width="match_parent"
-        android:layout_height="0.5dp"
-        android:layout_marginTop="1.5dp"
-        android:layout_marginBottom="8dp"
-        android:background="@color/widget_divider"
-        android:contentDescription="@null" />
-
-    <!-- Lead Headline Row -->
+    <!-- Lead Story Row with Framed Masterpiece / Cover -->
     <LinearLayout
         android:id="@+id/widget_lead_container"
         android:layout_width="match_parent"
@@ -96,10 +124,11 @@
                 android:id="@+id/widget_lead_kicker"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:fontFamily="serif"
                 android:maxLines="1"
-                android:text="头版精选"
+                android:text="◆ 头版头条 · 馆藏深读"
                 android:textColor="@color/widget_accent"
-                android:textSize="9.5sp"
+                android:textSize="9sp"
                 android:textStyle="bold" />
 
             <TextView
@@ -109,11 +138,11 @@
                 android:layout_marginTop="2dp"
                 android:ellipsize="end"
                 android:fontFamily="serif"
-                android:lineSpacingExtra="1dp"
+                android:lineSpacingExtra="1.4dp"
                 android:maxLines="2"
                 android:text="打开 ReaderQ 同步今日深度精读文章"
                 android:textColor="@color/widget_ink_primary"
-                android:textSize="14.5sp"
+                android:textSize="14sp"
                 android:textStyle="bold" />
 
             <TextView
@@ -122,40 +151,55 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="3dp"
                 android:ellipsize="end"
+                android:fontFamily="serif"
                 android:maxLines="1"
                 android:text="等待快照同步"
                 android:textColor="@color/widget_ink_muted"
-                android:textSize="10sp" />
+                android:textSize="9.5sp" />
 
-            <ProgressBar
-                android:id="@+id/widget_lead_progress"
-                style="?android:attr/progressBarStyleHorizontal"
+            <ImageView
+                android:id="@+id/widget_lead_progress_img"
                 android:layout_width="match_parent"
-                android:layout_height="3dp"
+                android:layout_height="2.4dp"
                 android:layout_marginTop="4dp"
-                android:max="100"
-                android:progress="0"
-                android:progressDrawable="@drawable/widget_progress_bar"
+                android:contentDescription="@null"
+                android:scaleType="fitXY"
                 android:visibility="gone" />
         </LinearLayout>
 
-        <ImageView
-            android:id="@+id/widget_lead_thumb"
-            android:layout_width="72dp"
-            android:layout_height="54dp"
+        <!-- Double-Mat Framed Plate -->
+        <LinearLayout
+            android:id="@+id/widget_lead_frame_outer"
+            android:layout_width="86dp"
+            android:layout_height="64dp"
             android:layout_marginStart="10dp"
-            android:background="@drawable/widget_card_background"
-            android:contentDescription="@null"
-            android:scaleType="centerCrop"
-            android:visibility="gone" />
+            android:background="#A6141413"
+            android:padding="0.8dp">
+
+            <LinearLayout
+                android:id="@+id/widget_lead_frame_mat"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:background="#FAF8F4"
+                android:padding="2dp">
+
+                <ImageView
+                    android:id="@+id/widget_lead_thumb"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:contentDescription="@null"
+                    android:scaleType="centerCrop"
+                    android:src="@drawable/plate_hokusai_wave" />
+            </LinearLayout>
+        </LinearLayout>
     </LinearLayout>
 
     <!-- Thin Rule -->
     <ImageView
         android:id="@+id/widget_sub_divider"
         android:layout_width="match_parent"
-        android:layout_height="0.7dp"
-        android:layout_marginTop="7dp"
+        android:layout_height="0.6dp"
+        android:layout_marginTop="8dp"
         android:layout_marginBottom="6dp"
         android:background="@color/widget_divider"
         android:contentDescription="@null" />
@@ -170,12 +214,13 @@
         android:visibility="gone">
 
         <TextView
+            android:id="@+id/widget_item_1_dot"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginEnd="6dp"
             android:text="▪"
             android:textColor="@color/widget_accent"
-            android:textSize="10sp" />
+            android:textSize="9.5sp" />
 
         <TextView
             android:id="@+id/widget_item_1_title"
@@ -183,18 +228,23 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:ellipsize="end"
+            android:fontFamily="serif"
             android:maxLines="1"
             android:textColor="@color/widget_ink_primary"
-            android:textSize="11.5sp" />
+            android:textSize="11.2sp"
+            android:textStyle="bold" />
 
         <TextView
             android:id="@+id/widget_item_1_source"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
+            android:ellipsize="end"
+            android:fontFamily="serif"
             android:maxLines="1"
+            android:maxWidth="84dp"
             android:textColor="@color/widget_ink_muted"
-            android:textSize="9.5sp" />
+            android:textSize="9sp" />
     </LinearLayout>
 
     <LinearLayout
@@ -207,12 +257,13 @@
         android:visibility="gone">
 
         <TextView
+            android:id="@+id/widget_item_2_dot"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginEnd="6dp"
             android:text="▪"
             android:textColor="@color/widget_accent"
-            android:textSize="10sp" />
+            android:textSize="9.5sp" />
 
         <TextView
             android:id="@+id/widget_item_2_title"
@@ -220,17 +271,22 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:ellipsize="end"
+            android:fontFamily="serif"
             android:maxLines="1"
             android:textColor="@color/widget_ink_primary"
-            android:textSize="11.5sp" />
+            android:textSize="11.2sp"
+            android:textStyle="bold" />
 
         <TextView
             android:id="@+id/widget_item_2_source"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
+            android:ellipsize="end"
+            android:fontFamily="serif"
             android:maxLines="1"
+            android:maxWidth="84dp"
             android:textColor="@color/widget_ink_muted"
-            android:textSize="9.5sp" />
+            android:textSize="9sp" />
     </LinearLayout>
 </LinearLayout>

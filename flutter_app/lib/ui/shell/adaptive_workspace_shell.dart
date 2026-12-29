@@ -2864,10 +2864,12 @@ class _FloatingTtsMiniBar extends ConsumerWidget {
                 final curVoice = liveState.activeVoice;
                 final presets = TtsVoiceCatalog.presetsForProvider(curProv);
 
-                const engines = <(String id, String label, IconData icon)>[
+                final engines = <(String id, String label, IconData icon)>[
                   ('edge', 'Edge 真人', LucideIcons.sparkles),
                   ('openai_tts', 'AI 语音', LucideIcons.cpu),
                   ('doubao_tts', '豆包语音', LucideIcons.audioLines),
+                  if (TtsVoiceCatalog.isZonosSupportedPlatform)
+                    ('zonos_local', '本地真人', LucideIcons.hardDriveDownload),
                   ('system_offline', '离线高阶', LucideIcons.smartphone),
                 ];
 
@@ -2955,8 +2957,17 @@ class _FloatingTtsMiniBar extends ConsumerWidget {
                                         ReaderHaptics.selectionTick(
                                           bypassThrottle: true,
                                         );
-                                        final defVoice = TtsVoiceCatalog
-                                            .defaultVoiceForProvider(eng.$1);
+                                        final defVoice = eng.$1 == 'zonos_local'
+                                            ? (settings.ttsZonosVoice.trim().isEmpty
+                                                ? TtsVoiceCatalog
+                                                    .defaultVoiceForProvider(
+                                                    eng.$1,
+                                                  )
+                                                : settings.ttsZonosVoice.trim())
+                                            : TtsVoiceCatalog
+                                                .defaultVoiceForProvider(
+                                                eng.$1,
+                                              );
                                         controller.switchVoiceAndProvider(
                                           provider: eng.$1,
                                           voice: defVoice,

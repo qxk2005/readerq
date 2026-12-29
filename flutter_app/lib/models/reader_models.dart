@@ -962,7 +962,7 @@ class AppSettings {
   final bool desktopMirrorAllBodies;
   final bool autoAddReaderqTag;
   final int dailyReviewTarget;
-  final String ttsProvider; // edge | openai_tts | doubao_tts | system_offline
+  final String ttsProvider; // edge | openai_tts | doubao_tts | zonos_local | system_offline
   final String ttsVoice;
   final double ttsSpeed;
   final bool ttsOpenaiReuseAiConfig;
@@ -972,6 +972,8 @@ class AppSettings {
   final String? ttsDoubaoAppId;
   final String? ttsDoubaoAccessToken;
   final String ttsDoubaoResourceId;
+  final String ttsZonosVoice;
+  final String? ttsZonosMirrorUrl;
   final bool icloudSyncEnabled;
   final String? icloudLastSyncAt;
   final String? icloudLastDevice;
@@ -1063,6 +1065,8 @@ class AppSettings {
     this.ttsDoubaoAppId,
     this.ttsDoubaoAccessToken,
     this.ttsDoubaoResourceId = 'seed-tts-2.0',
+    this.ttsZonosVoice = 'Meilin_zh-energetic_F_1',
+    this.ttsZonosMirrorUrl,
     this.icloudSyncEnabled = true,
     this.icloudLastSyncAt,
     this.icloudLastDevice,
@@ -1160,6 +1164,8 @@ class AppSettings {
     String? ttsProvider,
     String? ttsVoice,
     double? ttsSpeed,
+    String? ttsZonosVoice,
+    String? ttsZonosMirrorUrl,
     List<String>? pinnedReaderActions,
     bool clearPinnedReaderActions = false,
     bool? listSwipeEnabled,
@@ -1213,6 +1219,8 @@ class AppSettings {
       ttsDoubaoAppId: ttsDoubaoAppId,
       ttsDoubaoAccessToken: ttsDoubaoAccessToken,
       ttsDoubaoResourceId: ttsDoubaoResourceId,
+      ttsZonosVoice: ttsZonosVoice ?? this.ttsZonosVoice,
+      ttsZonosMirrorUrl: ttsZonosMirrorUrl ?? this.ttsZonosMirrorUrl,
       icloudSyncEnabled: icloudSyncEnabled,
       icloudLastSyncAt: icloudLastSyncAt,
       icloudLastDevice: icloudLastDevice,
@@ -1323,6 +1331,11 @@ class AppSettings {
       ttsDoubaoAccessToken: j['tts_doubao_access_token'] as String?,
       ttsDoubaoResourceId:
           (j['tts_doubao_resource_id'] as String?) ?? 'seed-tts-2.0',
+      ttsZonosVoice: () {
+        final raw = (j['tts_zonos_voice'] as String?)?.trim() ?? '';
+        return raw.isEmpty ? 'Meilin_zh-energetic_F_1' : raw;
+      }(),
+      ttsZonosMirrorUrl: j['tts_zonos_mirror_url'] as String?,
       icloudSyncEnabled: j['icloud_sync_enabled'] != false,
       icloudLastSyncAt: j['icloud_last_sync_at'] as String?,
       icloudLastDevice: j['icloud_last_device'] as String?,

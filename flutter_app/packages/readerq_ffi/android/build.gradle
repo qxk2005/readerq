@@ -81,4 +81,15 @@ tasks.register("buildRustAndroid", Exec) {
     commandLine "sh", "-c", "cargo ndk --no-strip -t arm64-v8a -o '${jniOutDir.absolutePath}' build --release"
 }
 
-preBuild.dependsOn("buildRustAndroid")
+tasks.register("buildZonos3Android", Exec) {
+    def scriptFile = file("../../../scripts/build_zonos3_native.sh")
+    def outSo = file("src/main/jniLibs/arm64-v8a/libzonos3_bridge.so")
+    def bridgeDir = file("../../../native/zonos3_bridge")
+    onlyIf { !outSo.exists() }
+    inputs.dir(bridgeDir).withPropertyName("bridgeDir")
+    inputs.file(scriptFile).withPropertyName("buildScript")
+    outputs.file(outSo)
+    commandLine "bash", scriptFile.absolutePath, "android"
+}
+
+preBuild.dependsOn("buildRustAndroid", "buildZonos3Android")

@@ -32,6 +32,12 @@ rand = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 url = "2.5"
 regex = "1.10"
+libc = "0.2"
+zyphra-textnorm = { git = "https://github.com/Zyphra/zyphra-textnorm.git", rev = "e1801f6405b49ba6270dcc7f9ccd8486989fdae7", default-features = false, features = ["lang-zh", "lang-en", "prepass"] }
+
+[features]
+default = []
+zonos_ios_static = []
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 tokio = { version = "1.40", features = ["process"] }

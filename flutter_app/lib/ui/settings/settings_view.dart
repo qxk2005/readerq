@@ -13,6 +13,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../models/reader_models.dart';
 import '../../services/icloud_config_sync_service.dart';
+import '../../services/ios_widget_bridge_service.dart';
 import '../../services/reader_haptics.dart';
 import '../../services/tts_audiobook_service.dart';
 import '../../state/app_providers.dart';
@@ -138,6 +139,11 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   String? _icloudBanner;
   bool _icloudBannerIsError = false;
 
+  // Android Home Screen Widgets (ColorOS 17 / AppWidget) state
+  AndroidWidgetStatus? _androidWidgetStatus;
+  bool _isBusyWidgetAction = false;
+  String? _pinningWidgetSize;
+
   // Tab 2: Aliyun OSS & Encrypted Vault controllers
   late final TextEditingController _ossRegionCtrl;
   late final TextEditingController _ossBucketCtrl;
@@ -168,6 +174,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   late final TextEditingController _ttsDoubaoAppIdCtrl;
   late final TextEditingController _ttsDoubaoTokenCtrl;
   late final TextEditingController _ttsDoubaoResourceCtrl;
+  late final TextEditingController _ttsZonosMirrorCtrl;
   bool _obscureTtsOpenaiKey = true;
   bool _obscureTtsDoubaoToken = true;
   bool _isPreviewingTts = false;
@@ -175,6 +182,15 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   bool _ttsPreviewIsError = false;
   int _ttsCacheFileCount = 0;
   int _ttsCacheTotalBytes = 0;
+  Map<String, dynamic>? _zonosStatus;
+  Map<String, dynamic>? _zonosDownloadProgress;
+  bool _isDownloadingZonos = false;
+  bool _isZonosActionBusy = false;
+  bool _showZonosAdvancedMirror = false;
+  String? _zonosBanner;
+  bool _zonosBannerIsError = false;
+  void Function()? _cancelZonosDownloadFn;
+  StreamSubscription<Map<String, dynamic>>? _zonosDownloadSub;
 
   // Bark Push Notification controllers & test state
   late final TextEditingController _barkServerUrlCtrl;
@@ -251,7 +267,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     _ossPathPrefixCtrl = TextEditingController(text: s.ossPathPrefix);
     _vaultMasterPassCtrl = TextEditingController();
 
-    _ttsVoiceCtrl = TextEditingController(text: s.ttsVoice);
+    _ttsVoiceCtrl = TextEditingController(
+      text: s.ttsProvider == 'zonos_local' ? s.ttsZonosVoice : s.ttsVoice,
+    );
     _ttsOpenaiBaseUrlCtrl =
         TextEditingController(text: s.ttsOpenaiBaseUrl ?? '');
     _ttsOpenaiKeyCtrl = TextEditingController(text: s.ttsOpenaiApiKey ?? '');
@@ -260,6 +278,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     _ttsDoubaoTokenCtrl =
         TextEditingController(text: s.ttsDoubaoAccessToken ?? '');
     _ttsDoubaoResourceCtrl = TextEditingController(text: s.ttsDoubaoResourceId);
+    _ttsZonosMirrorCtrl =
+        TextEditingController(text: s.ttsZonosMirrorUrl ?? '');
 
     _barkServerUrlCtrl = TextEditingController(text: s.barkServerUrl ?? '');
     _barkDeviceKeyCtrl = TextEditingController(text: s.barkDeviceKey ?? '');
@@ -276,10 +296,16 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     _detailScrollCtrl.addListener(_onDetailScrolled);
     _compactScrollCtrl.addListener(_onCompactScrolled);
     _refreshIcloudStatus();
+    if (!kIsWeb && Platform.isAndroid) {
+      unawaited(_loadAndroidWidgetStatus());
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && ReaderQCoreBridge.instance.isInitialized) {
         unawaited(_probeCloudDiffNow());
         unawaited(_refreshTtsCacheStats());
+        if (TtsVoiceCatalog.isZonosSupportedPlatform) {
+          unawaited(_refreshZonosStatus());
+        }
       }
     });
   }
@@ -379,13 +405,15 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     _ossAkSecretCtrl.text = s.ossAccessKeySecret ?? '';
     _ossCustomDomainCtrl.text = s.ossCustomDomain ?? '';
     _ossPathPrefixCtrl.text = s.ossPathPrefix;
-    _ttsVoiceCtrl.text = s.ttsVoice;
+    _ttsVoiceCtrl.text =
+        s.ttsProvider == 'zonos_local' ? s.ttsZonosVoice : s.ttsVoice;
     _ttsOpenaiBaseUrlCtrl.text = s.ttsOpenaiBaseUrl ?? '';
     _ttsOpenaiKeyCtrl.text = s.ttsOpenaiApiKey ?? '';
     _ttsOpenaiModelCtrl.text = s.ttsOpenaiModel;
     _ttsDoubaoAppIdCtrl.text = s.ttsDoubaoAppId ?? '';
     _ttsDoubaoTokenCtrl.text = s.ttsDoubaoAccessToken ?? '';
     _ttsDoubaoResourceCtrl.text = s.ttsDoubaoResourceId;
+    _ttsZonosMirrorCtrl.text = s.ttsZonosMirrorUrl ?? '';
     _barkServerUrlCtrl.text = s.barkServerUrl ?? '';
     _barkDeviceKeyCtrl.text = s.barkDeviceKey ?? '';
     _barkGroupCtrl.text = s.barkGroup;
@@ -424,6 +452,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       'tts_doubao_resource_id': _ttsDoubaoResourceCtrl.text.trim().isEmpty
           ? 'seed-tts-2.0'
           : _ttsDoubaoResourceCtrl.text.trim(),
+      'tts_zonos_mirror_url': _ttsZonosMirrorCtrl.text.trim(),
+      if (s.ttsProvider == 'zonos_local') 'tts_zonos_voice': voice,
     });
     if (showToast) {
       _showToast('已保存超拟人语音朗读配置');
@@ -456,6 +486,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       },
     );
     unawaited(_refreshTtsCacheStats());
+    if (latest.ttsProvider == 'zonos_local') {
+      unawaited(_refreshZonosStatus());
+    }
     if (!mounted) return;
     setState(() {
       _isPreviewingTts = false;
@@ -464,8 +497,235 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     });
   }
 
+  Future<void> _refreshZonosStatus() async {
+    if (!ReaderQCoreBridge.instance.isInitialized) return;
+    try {
+      final raw = await ReaderQCoreBridge.instance.call('get_zonos_status')
+          as Map<String, dynamic>?;
+      if (!mounted || raw == null) return;
+      setState(() {
+        _zonosStatus = raw;
+      });
+    } catch (_) {}
+  }
+
+  String _formatBytesCompact(num bytes) {
+    final b = bytes.toDouble();
+    if (b >= 1024 * 1024 * 1024) {
+      return '${(b / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+    }
+    if (b >= 1024 * 1024) {
+      return '${(b / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(b / 1024).toStringAsFixed(0)} KB';
+  }
+
+  Future<void> _confirmAndStartZonosDownload() async {
+    if (_isDownloadingZonos) return;
+    final status = _zonosStatus;
+    final totalBytes = (status?['total_bytes'] as num?)?.toInt() ?? 1115476064;
+    final doneBytes = (status?['downloaded_bytes'] as num?)?.toInt() ?? 0;
+    final remainBytes = (totalBytes - doneBytes).clamp(0, totalBytes);
+    final isResume = doneBytes > 0 && remainBytes > 0;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(isResume ? '继续下载 ZONOS3-Mini 模型' : '下载 ZONOS3-Mini 离线模型'),
+        content: Text(
+          isResume
+              ? '检测到已有断点进度（${_formatBytesCompact(doneBytes)}），本次还需下载 ${_formatBytesCompact(remainBytes)}。\n建议在 Wi-Fi 下进行，下载完成后可纯离线、零文本上传朗读。'
+              : '将从国内镜像优先（自动回退 Hugging Face）下载约 ${_formatBytesCompact(totalBytes)} 的核心权重文件（支持断点续传与 SHA-256 校验，可随时删除释放空间）。\n建议在 Wi-Fi 环境下下载。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(isResume ? '继续下载' : '开始下载'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await _startZonosDownload();
+    }
+  }
+
+  Future<void> _startZonosDownload() async {
+    if (_isDownloadingZonos || !ReaderQCoreBridge.instance.isInitialized) return;
+    final mirrorUrl = _ttsZonosMirrorCtrl.text.trim();
+    if (mirrorUrl.isNotEmpty) {
+      await ref.read(settingsProvider.notifier).updateMap({
+        'tts_zonos_mirror_url': mirrorUrl,
+      });
+    }
+    setState(() {
+      _isDownloadingZonos = true;
+      _zonosDownloadProgress = null;
+      _zonosBanner = null;
+      _zonosBannerIsError = false;
+    });
+
+    final task = ReaderQCoreBridge.instance.invokeStream(
+      'download_zonos_models',
+      {
+        if (mirrorUrl.isNotEmpty) 'mirror_url': mirrorUrl,
+      },
+    );
+    _cancelZonosDownloadFn = task.cancel;
+    _zonosDownloadSub?.cancel();
+    _zonosDownloadSub = task.events.listen((evt) {
+      if (!mounted) return;
+      final data = evt['data'];
+      if (data is Map) {
+        setState(() {
+          _zonosDownloadProgress = Map<String, dynamic>.from(data);
+        });
+      }
+    });
+
+    try {
+      final raw = await task.result;
+      if (!mounted) return;
+      setState(() {
+        _isDownloadingZonos = false;
+        _zonosDownloadProgress = null;
+        _cancelZonosDownloadFn = null;
+        if (raw is Map<String, dynamic>) {
+          _zonosStatus = raw;
+        }
+        _zonosBanner = '✅ 模型下载并校验完成，现在可纯离线超拟人朗读！';
+        _zonosBannerIsError = false;
+      });
+      await _refreshZonosStatus();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isDownloadingZonos = false;
+        _cancelZonosDownloadFn = null;
+        _zonosBanner = e.toString();
+        _zonosBannerIsError = !e.toString().contains('已暂停');
+      });
+      await _refreshZonosStatus();
+    } finally {
+      _zonosDownloadSub?.cancel();
+      _zonosDownloadSub = null;
+    }
+  }
+
+  void _pauseZonosDownload() {
+    _cancelZonosDownloadFn?.call();
+  }
+
+  Future<void> _importLocalZonosGguf() async {
+    if (_isZonosActionBusy || _isDownloadingZonos) return;
+    final picked = await FilePicker.platform.pickFiles(
+      dialogTitle: '选择 ZONOS3-Mini 官方 GGUF 模型文件',
+      type: FileType.any,
+      withData: false,
+    );
+    final path = picked?.files.single.path;
+    if (path == null || path.isEmpty) return;
+
+    setState(() {
+      _isZonosActionBusy = true;
+      _zonosBanner = '正在校验 SHA-256 并导入本地模型...';
+      _zonosBannerIsError = false;
+    });
+    try {
+      final raw = await ReaderQCoreBridge.instance.call(
+        'import_zonos_model_file',
+        {'path': path},
+      ) as Map<String, dynamic>?;
+      if (!mounted) return;
+      setState(() {
+        _isZonosActionBusy = false;
+        if (raw != null) _zonosStatus = raw;
+        _zonosBanner = '✅ 已成功校验并导入模型文件';
+        _zonosBannerIsError = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isZonosActionBusy = false;
+        _zonosBanner = e.toString();
+        _zonosBannerIsError = true;
+      });
+    }
+  }
+
+  Future<void> _unloadZonosMemory() async {
+    if (_isZonosActionBusy) return;
+    setState(() => _isZonosActionBusy = true);
+    try {
+      final raw = await ReaderQCoreBridge.instance.call('unload_local_tts_model')
+          as Map<String, dynamic>?;
+      if (!mounted) return;
+      setState(() {
+        _isZonosActionBusy = false;
+        if (raw != null) _zonosStatus = raw;
+        _zonosBanner = '已释放模型常驻内存，下次朗读时将自动重新加载';
+        _zonosBannerIsError = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isZonosActionBusy = false;
+        _zonosBanner = e.toString();
+        _zonosBannerIsError = true;
+      });
+    }
+  }
+
+  Future<void> _confirmDeleteZonosModels() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除 ZONOS3-Mini 离线模型？'),
+        content: const Text(
+          '将释放约 1.04 GB 存储空间，并停用离线自动接管兜底；后续需要时可随时重新下载。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('确认删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    setState(() => _isZonosActionBusy = true);
+    try {
+      final raw = await ReaderQCoreBridge.instance.call('delete_zonos_models')
+          as Map<String, dynamic>?;
+      if (!mounted) return;
+      setState(() {
+        _isZonosActionBusy = false;
+        if (raw != null) _zonosStatus = raw;
+        _zonosBanner = '已清理本地 ZONOS3-Mini 模型文件';
+        _zonosBannerIsError = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isZonosActionBusy = false;
+        _zonosBanner = e.toString();
+        _zonosBannerIsError = true;
+      });
+    }
+  }
+
   @override
   void dispose() {
+    _zonosDownloadSub?.cancel();
+    _cancelZonosDownloadFn?.call();
     _highlightClearTimer?.cancel();
     _detailScrollCtrl.removeListener(_onDetailScrolled);
     _detailScrollCtrl.dispose();
@@ -491,6 +751,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     _ttsDoubaoAppIdCtrl.dispose();
     _ttsDoubaoTokenCtrl.dispose();
     _ttsDoubaoResourceCtrl.dispose();
+    _ttsZonosMirrorCtrl.dispose();
     _barkServerUrlCtrl.dispose();
     _barkDeviceKeyCtrl.dispose();
     _barkGroupCtrl.dispose();
@@ -1174,33 +1435,39 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           ),
         ],
       ),
-      const _SettingsCategorySpec(
+      _SettingsCategorySpec(
         id: 'appearance',
         label: '外观排版与语音朗读',
         subtitle: '世界名画毛玻璃、四套护眼阅读主题、字体版式与超拟人听书引擎',
         icon: LucideIcons.palette,
         subSections: [
-          _SettingsSubSectionSpec(
+          const _SettingsSubSectionSpec(
             id: 'app_gallery',
             label: '世界名画与毛玻璃画廊',
             keywords: '壁纸 名画 毛玻璃 透明度 画廊 列数',
           ),
-          _SettingsSubSectionSpec(
+          const _SettingsSubSectionSpec(
             id: 'app_theme',
             label: '四套全场景阅读主题',
             keywords: '主题 暗黑 深色 羊皮纸 翡翠 明亮',
           ),
-          _SettingsSubSectionSpec(
+          const _SettingsSubSectionSpec(
             id: 'app_typo',
             label: '字体排版与触觉反馈',
             keywords: '字体 字号 行距 页宽 震动 触觉 语速',
           ),
-          _SettingsSubSectionSpec(
+          const _SettingsSubSectionSpec(
             id: 'app_swipe',
             label: '文章列表滑动操作',
             keywords: '滑动 左滑 手势 抽屉 归档 删除 稍后读 收件箱 标签 更多 列表 swipe',
           ),
-          _SettingsSubSectionSpec(
+          if (!kIsWeb && Platform.isAndroid)
+            const _SettingsSubSectionSpec(
+              id: 'app_widgets',
+              label: '桌面卡片小组件',
+              keywords: '桌面 卡片 小组件 widget coloros oppo 读客日报 一键加桌',
+            ),
+          const _SettingsSubSectionSpec(
             id: 'app_tts',
             label: '超拟人文章朗读 (TTS)',
             keywords: '朗读 听书 语音 tts edge 晓晓 豆包 cosyvoice',
@@ -5230,6 +5497,14 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           _buildArticleListSwipeConfigCard(palette, settings),
         ),
 
+        if (!kIsWeb && Platform.isAndroid) ...[
+          const SizedBox(height: 18),
+          _wrapSectionAnchor(
+            'app_widgets',
+            _buildAndroidHomeWidgetsCard(palette),
+          ),
+        ],
+
         const SizedBox(height: 18),
 
         // 3. Human-Like Neural Audiobook TTS Engine Card
@@ -5688,15 +5963,287 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     );
   }
 
+  Future<void> _loadAndroidWidgetStatus() async {
+    final status = await IosWidgetBridgeService.instance.getAndroidWidgetStatus();
+    if (!mounted || status == null) return;
+    setState(() => _androidWidgetStatus = status);
+  }
+
+  Future<void> _handleSyncAndroidWidgets() async {
+    if (_isBusyWidgetAction) return;
+    setState(() => _isBusyWidgetAction = true);
+    try {
+      await IosWidgetBridgeService.instance.refreshNow();
+      await _loadAndroidWidgetStatus();
+      if (mounted) {
+        _showToast('已同步最新「读客日报」桌面卡片快照');
+      }
+    } catch (e) {
+      if (mounted) {
+        _showToast('同步桌面卡片失败：$e', isError: true);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isBusyWidgetAction = false);
+      }
+    }
+  }
+
+  Future<void> _handlePinAndroidWidget(String size, String label) async {
+    if (_pinningWidgetSize != null) return;
+    setState(() => _pinningWidgetSize = size);
+    try {
+      final ok =
+          await IosWidgetBridgeService.instance.requestPinAndroidWidget(size);
+      if (!mounted) return;
+      if (ok) {
+        _showToast('已呼起系统加桌弹窗，请在桌面确认添加「$label」');
+        Future<void>.delayed(const Duration(milliseconds: 1500), () {
+          if (mounted) {
+            unawaited(_loadAndroidWidgetStatus());
+          }
+        });
+      } else {
+        _showToast(
+          '当前桌面未弹出加桌窗，请双指捏合桌面 → 卡片中心 → 「全部卡片」底部添加「读客日报」',
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _pinningWidgetSize = null);
+      }
+    }
+  }
+
+  Widget _buildAndroidHomeWidgetsCard(ReaderPalette palette) {
+    final status = _androidWidgetStatus;
+    final total = status?.installedTotal ?? 0;
+    final specs = <({
+      String size,
+      String badge,
+      String title,
+      String desc,
+      int count,
+    })>[
+      (
+        size: 'mini',
+        badge: '2×2',
+        title: '迷你续读卡',
+        desc: '一眼查看当前头条进度，轻触立即续读。',
+        count: status?.installedMini ?? 0,
+      ),
+      (
+        size: 'compact',
+        badge: '4×2',
+        title: '头条横卡',
+        desc: '头版封面、进度条与 2 条简讯，兼顾效率与美观。',
+        count: status?.installedCompact ?? 0,
+      ),
+      (
+        size: 'full',
+        badge: '4×4',
+        title: '全版读客日报',
+        desc: '头版摘要、正在精读与最新入库一屏尽览，拉高可自动切换双栏大报。',
+        count: status?.installedFull ?? 0,
+      ),
+      (
+        size: 'broadsheet',
+        badge: '4×6',
+        title: '满屏头版大报',
+        desc: '纽约时报风双栏排版：头版卡片 + 深度与续读 + 新知专栏 + 底部速览。',
+        count: status?.installedBroadsheet ?? 0,
+      ),
+    ];
+
+    return FrostedShadCard(
+      palette: palette,
+      padding: const EdgeInsets.all(22),
+      title: Row(
+        children: [
+          Expanded(
+            child: Text(
+              '桌面卡片 · 读客日报',
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+                color: palette.textPrimary,
+              ),
+            ),
+          ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: palette.accent.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Text(
+              '已添加 $total 张',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: palette.accent,
+              ),
+            ),
+          ),
+        ],
+      ),
+      description: Text(
+        '适配 ColorOS 17 与 Android 桌面大圆角及浅/深色自动切换，点选规格即可一键呼起系统加桌弹窗。',
+        style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.only(top: 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final cols = constraints.maxWidth >= 600 ? 2 : 1;
+                const gap = 12.0;
+                final itemWidth = cols == 1
+                    ? constraints.maxWidth
+                    : (constraints.maxWidth - gap * (cols - 1)) / cols;
+                return Wrap(
+                  spacing: gap,
+                  runSpacing: gap,
+                  children: [
+                    for (final spec in specs)
+                      SizedBox(
+                        width: itemWidth,
+                        child: Container(
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            color: palette.surfaceElevated.withValues(alpha: 0.72),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: palette.border),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 3,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: palette.textPrimary
+                                          .withValues(alpha: 0.08),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      spec.badge,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: palette.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  const Spacer(),
+                                  if (spec.count > 0)
+                                    Text(
+                                      '桌面 ×${spec.count}',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                        color: palette.accent,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 10),
+                              Text(
+                                spec.title,
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w700,
+                                  color: palette.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                spec.desc,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  height: 1.45,
+                                  color: palette.textSecondary,
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+                              SizedBox(
+                                width: double.infinity,
+                                child: ShadButton.outline(
+                                  size: ShadButtonSize.sm,
+                                  enabled: _pinningWidgetSize == null,
+                                  onPressed: () => unawaited(
+                                    _handlePinAndroidWidget(
+                                      spec.size,
+                                      spec.title,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    _pinningWidgetSize == spec.size
+                                        ? '正在呼起弹窗...'
+                                        : '一键加桌',
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
+            const SizedBox(height: 14),
+            Wrap(
+              spacing: 12,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                ShadButton.secondary(
+                  size: ShadButtonSize.sm,
+                  enabled: !_isBusyWidgetAction,
+                  onPressed: () => unawaited(_handleSyncAndroidWidgets()),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(LucideIcons.refreshCw, size: 13),
+                      const SizedBox(width: 6),
+                      Text(_isBusyWidgetAction ? '同步中...' : '立即同步卡片内容'),
+                    ],
+                  ),
+                ),
+                Text(
+                  'ColorOS 提示：如系统未弹出加桌窗，可在桌面双指捏合 → 卡片中心 → 左上角「全部卡片」底部或搜索「读客日报」添加。',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    height: 1.4,
+                    color: palette.textMuted,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildNeuralTtsEngineCard(ReaderPalette palette, AppSettings settings) {
     final curProv = settings.ttsProvider;
     final presets = TtsVoiceCatalog.presetsForProvider(curProv);
     final cacheMb = (_ttsCacheTotalBytes / (1024 * 1024)).toStringAsFixed(1);
 
-    const engineChoices = <(String id, String title, String desc, IconData icon)>[
+    final engineChoices = <(String id, String title, String desc, IconData icon)>[
       ('edge', 'Edge 免费真人', '免 Key 直连 · 晓晓/云希播音级', LucideIcons.sparkles),
       ('openai_tts', 'AI 兼容语音', 'OpenAI / 硅基流动 CosyVoice2', LucideIcons.cpu),
       ('doubao_tts', '豆包超拟人', '火山引擎 Seed-TTS 2.0 / V1', LucideIcons.audioLines),
+      if (TtsVoiceCatalog.isZonosSupportedPlatform)
+        ('zonos_local', '本地 AI 真人', 'ZONOS3-Mini · 零流量纯离线', LucideIcons.hardDriveDownload),
       ('system_offline', '系统离线高阶', '零流量 · 优选 Siri Enhanced', LucideIcons.smartphone),
     ];
 
@@ -5733,13 +6280,19 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                   behavior: HitTestBehavior.opaque,
                   onTap: () {
                     ReaderHaptics.selectionTick(bypassThrottle: true);
-                    final defVoice =
-                        TtsVoiceCatalog.defaultVoiceForProvider(eng.$1);
+                    final defVoice = eng.$1 == 'zonos_local'
+                        ? (settings.ttsZonosVoice.trim().isEmpty
+                            ? TtsVoiceCatalog.defaultVoiceForProvider(eng.$1)
+                            : settings.ttsZonosVoice.trim())
+                        : TtsVoiceCatalog.defaultVoiceForProvider(eng.$1);
                     _ttsVoiceCtrl.text = defVoice;
                     ref.read(ttsControllerProvider).switchVoiceAndProvider(
                           provider: eng.$1,
                           voice: defVoice,
                         );
+                    if (eng.$1 == 'zonos_local') {
+                      unawaited(_refreshZonosStatus());
+                    }
                   },
                   child: Container(
                     width: 158,
@@ -5834,12 +6387,16 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                         vertical: 7,
                       ),
                       decoration: BoxDecoration(
-                        color: settings.ttsVoice == v.id
+                        color: (curProv == 'zonos_local'
+                                ? settings.ttsZonosVoice == v.id
+                                : settings.ttsVoice == v.id)
                             ? palette.accent
                             : palette.background,
                         borderRadius: BorderRadius.circular(999),
                         border: Border.all(
-                          color: settings.ttsVoice == v.id
+                          color: (curProv == 'zonos_local'
+                                  ? settings.ttsZonosVoice == v.id
+                                  : settings.ttsVoice == v.id)
                               ? palette.accent
                               : palette.border,
                         ),
@@ -5849,7 +6406,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
-                          color: settings.ttsVoice == v.id
+                          color: (curProv == 'zonos_local'
+                                  ? settings.ttsZonosVoice == v.id
+                                  : settings.ttsVoice == v.id)
                               ? Colors.white
                               : palette.textPrimary,
                         ),
@@ -6056,6 +6615,42 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             ),
           ],
 
+          if (curProv == 'zonos_local') ...[
+            const SizedBox(height: 14),
+            _buildZonosModelManagerPanel(palette, settings),
+          ],
+
+          if (curProv != 'zonos_local' &&
+              curProv != 'system_offline' &&
+              TtsVoiceCatalog.isZonosSupportedPlatform &&
+              (_zonosStatus?['ready'] == true)) ...[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+              decoration: BoxDecoration(
+                color: palette.accentSoft,
+                borderRadius: BorderRadius.circular(9),
+                border: Border.all(color: palette.accent.withValues(alpha: 0.35)),
+              ),
+              child: Row(
+                children: [
+                  Icon(LucideIcons.shieldCheck, size: 14, color: palette.accent),
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      '断网自动兜底已就绪：云端不可用时自动切换本地 ZONOS3-Mini',
+                      style: TextStyle(
+                        fontSize: 11.8,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+
           const SizedBox(height: 14),
           Wrap(
             spacing: 10,
@@ -6125,6 +6720,225 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           ],
         ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildZonosModelManagerPanel(ReaderPalette palette, AppSettings settings) {
+    final status = _zonosStatus;
+    final ready = status?['ready'] == true;
+    final loaded = status?['loaded'] == true;
+    final usingGpu = status?['using_gpu'] == true;
+    final lowMem = status?['low_memory_mode'] == true;
+    final runtimeOk = status?['runtime_available'] == true;
+    final totalBytes = (status?['total_bytes'] as num?)?.toInt() ?? 1115476064;
+    final doneBytes = (status?['downloaded_bytes'] as num?)?.toInt() ?? 0;
+
+    final prog = _zonosDownloadProgress;
+    final progOverallDone = (prog?['overall_downloaded'] as num?)?.toInt() ?? doneBytes;
+    final progOverallTotal = (prog?['overall_total'] as num?)?.toInt() ?? totalBytes;
+    final progSpeed = (prog?['speed_bps'] as num?)?.toInt() ?? 0;
+    final progHost = (prog?['source_host'] ?? '').toString();
+    final progStage = (prog?['stage'] ?? '').toString();
+    final progLabel = (prog?['label'] ?? '').toString();
+    final ratio = progOverallTotal > 0
+        ? (progOverallDone / progOverallTotal).clamp(0.0, 1.0)
+        : 0.0;
+
+    final statusText = _isDownloadingZonos
+        ? (progStage == 'verifying'
+            ? '正在校验 $progLabel SHA-256...'
+            : '正在下载 $progLabel · $progHost')
+        : ready
+            ? (loaded
+                ? '已就绪 · 运行内存中 (${usingGpu ? "Metal GPU" : "CPU"}${lowMem ? " · 低内存模式" : ""})'
+                : '已就绪 (${_formatBytesCompact(totalBytes)}) · 休眠待命，断网自动接管')
+            : (doneBytes > 0
+                ? '已下载 ${_formatBytesCompact(doneBytes)} / ${_formatBytesCompact(totalBytes)} · 支持断点续传'
+                : '未下载 · 约 ${_formatBytesCompact(totalBytes)}，纯离线零文本上传');
+
+    return Container(
+      padding: const EdgeInsets.all(13),
+      decoration: BoxDecoration(
+        color: palette.background,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: ready ? palette.accent.withValues(alpha: 0.45) : palette.border,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                ready ? LucideIcons.circleCheck : LucideIcons.hardDriveDownload,
+                size: 16,
+                color: ready ? palette.accent : palette.textSecondary,
+              ),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  'ZONOS3-Mini 离线模型管理',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: palette.textPrimary,
+                  ),
+                ),
+              ),
+              if (!runtimeOk)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: palette.danger.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    '运行时未加载',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                      color: palette.danger,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          Text(
+            statusText,
+            style: TextStyle(fontSize: 11.8, color: palette.textMuted),
+          ),
+          if (_isDownloadingZonos || (!ready && doneBytes > 0)) ...[
+            const SizedBox(height: 9),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: LinearProgressIndicator(
+                value: ratio > 0 ? ratio : null,
+                minHeight: 6,
+                backgroundColor: palette.surfaceElevated,
+                valueColor: AlwaysStoppedAnimation<Color>(palette.accent),
+              ),
+            ),
+            const SizedBox(height: 5),
+            Text(
+              _isDownloadingZonos
+                  ? '${(ratio * 100).toStringAsFixed(1)}% · ${_formatBytesCompact(progOverallDone)} / ${_formatBytesCompact(progOverallTotal)}${progSpeed > 0 ? " · ${_formatBytesCompact(progSpeed)}/s" : ""}'
+                  : '断点进度：${(ratio * 100).toStringAsFixed(1)}%',
+              style: TextStyle(fontSize: 11, color: palette.textMuted),
+            ),
+          ],
+          const SizedBox(height: 11),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              if (_isDownloadingZonos)
+                ShadButton.outline(
+                  size: ShadButtonSize.sm,
+                  onPressed: _pauseZonosDownload,
+                  icon: const Padding(
+                    padding: EdgeInsets.only(right: 5),
+                    child: Icon(LucideIcons.pause, size: 13),
+                  ),
+                  child: const Text('暂停下载'),
+                )
+              else if (!ready)
+                ShadButton(
+                  size: ShadButtonSize.sm,
+                  enabled: !_isZonosActionBusy,
+                  onPressed: _confirmAndStartZonosDownload,
+                  icon: const Padding(
+                    padding: EdgeInsets.only(right: 5),
+                    child: Icon(LucideIcons.download, size: 13),
+                  ),
+                  child: Text(doneBytes > 0 ? '继续下载' : '一键下载离线模型'),
+                ),
+              if (!_isDownloadingZonos)
+                ShadButton.outline(
+                  size: ShadButtonSize.sm,
+                  enabled: !_isZonosActionBusy,
+                  onPressed: _importLocalZonosGguf,
+                  icon: const Padding(
+                    padding: EdgeInsets.only(right: 5),
+                    child: Icon(LucideIcons.folderOpen, size: 13),
+                  ),
+                  child: const Text('导入本地 .gguf'),
+                ),
+              if (loaded)
+                ShadButton.outline(
+                  size: ShadButtonSize.sm,
+                  enabled: !_isZonosActionBusy,
+                  onPressed: _unloadZonosMemory,
+                  child: const Text('释放内存'),
+                ),
+              if (ready || doneBytes > 0)
+                ShadButton.ghost(
+                  size: ShadButtonSize.sm,
+                  enabled: !_isZonosActionBusy && !_isDownloadingZonos,
+                  onPressed: _confirmDeleteZonosModels,
+                  child: Text(
+                    '删除模型',
+                    style: TextStyle(color: palette.danger),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          GestureDetector(
+            onTap: () => setState(
+              () => _showZonosAdvancedMirror = !_showZonosAdvancedMirror,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  _showZonosAdvancedMirror
+                      ? LucideIcons.chevronDown
+                      : LucideIcons.chevronRight,
+                  size: 13,
+                  color: palette.textMuted,
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  '高级镜像源设置（默认 hf-mirror 优先，回退 Hugging Face）',
+                  style: TextStyle(fontSize: 11.2, color: palette.textMuted),
+                ),
+              ],
+            ),
+          ),
+          if (_showZonosAdvancedMirror) ...[
+            const SizedBox(height: 8),
+            _buildLabeledInput(
+              palette: palette,
+              label: '自定义镜像地址前缀（留空使用公共多源）',
+              controller: _ttsZonosMirrorCtrl,
+              placeholder: '如 https://hf-mirror.com 或自建 R2/OSS 目录 URL',
+            ),
+          ],
+          if (_zonosBanner != null) ...[
+            const SizedBox(height: 9),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: (_zonosBannerIsError ? palette.danger : palette.accent)
+                    .withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                _zonosBanner!,
+                style: TextStyle(
+                  fontSize: 11.6,
+                  color: _zonosBannerIsError
+                      ? palette.danger
+                      : palette.textPrimary,
+                ),
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

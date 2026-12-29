@@ -1,4 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="widget_newspaper_description">纽约时报风「读客日报 · ReaderQ」：展示正在精读与最新入库精选，点击直达正文。</string>
+    <string name="widget_newspaper_mini_label">读客日报 · 迷你续读</string>
+    <string name="widget_newspaper_compact_label">读客日报 · 头条横卡</string>
+    <string name="widget_newspaper_full_label">读客日报 · 全版日报</string>
+    <string name="widget_newspaper_broadsheet_label">读客日报 · 满屏大报</string>
+    <string name="widget_newspaper_mini_description">2×2 轻巧精读卡片：一眼查看当前头条进度，轻触立即续读。</string>
+    <string name="widget_newspaper_description">4×2 报纸头条横卡：展示头版精读、阅读进度与最新简讯，点击直达正文。</string>
+    <string name="widget_newspaper_full_description">4×4 全版读客日报：头版摘要、正在精读与最新入库一屏尽览。</string>
+    <string name="widget_newspaper_broadsheet_description">4×6 双栏纽约时报风满屏头版：头版精读、双栏深度与新知速览一屏尽览。</string>
 </resources>

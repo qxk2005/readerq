@@ -236,7 +236,7 @@ cd "$FLUTTER_APP_DIR"
   --build-number="$TARGET_BUILD_NUMBER"
 
 if [[ "$SKIP_POD_CHECK" != "true" ]]; then
-  if [[ ! -d "$IOS_DIR/Pods" || ! -f "$IOS_DIR/Pods/Manifest.lock" ]] || ! cmp -s "$IOS_DIR/Podfile.lock" "$IOS_DIR/Pods/Manifest.lock"; then
+  if [[ ! -d "$IOS_DIR/Pods" || ! -f "$IOS_DIR/Pods/Manifest.lock" ]] || ! cmp -s "$IOS_DIR/Podfile.lock" "$IOS_DIR/Pods/Manifest.lock" || [[ "$FLUTTER_APP_DIR/packages/readerq_ffi/ios/readerq_ffi.podspec" -nt "$IOS_DIR/Pods/Manifest.lock" ]]; then
     log_warn "检测到 CocoaPods 需要同步，正在运行 pod install..."
     (cd "$IOS_DIR" && pod install)
   else
