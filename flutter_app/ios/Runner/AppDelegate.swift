@@ -382,6 +382,11 @@ final class DuoChromeOverlayView: UIView {
         // pass 100% of touches straight down to Flutter!
         return nil
       }
+      if ctrl.effectiveOuterChromeHidden {
+        // Outer-screen immersive reading mode: native 3-button vertical chrome is hidden,
+        // pass 100% of edge touches straight down to Flutter (text selection, send button, reveal tap)!
+        return nil
+      }
       let slotInsets = ctrl.activeSlotViewController?.view.safeAreaInsets ?? .zero
       if edge == .trailing {
         let barZone = max(84.0, slotInsets.right + 6.0)
@@ -439,6 +444,18 @@ final class ReaderQDuoHostViewController: UIViewController {
 
   override var childForPreferredVerticalBarBehavior: UIViewController? {
     return chromeTabController
+  }
+
+  override var childForStatusBarHidden: UIViewController? {
+    return chromeTabController
+  }
+
+  override var prefersStatusBarHidden: Bool {
+    return chromeTabController.effectiveOuterChromeHidden
+  }
+
+  override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
+    return .fade
   }
 
   override func viewDidLoad() {
@@ -529,6 +546,14 @@ final class ReaderQDuoHostViewController: UIViewController {
       }
       return
     }
+    // Outer-screen full-width reading / inspector stage: bottom 5 tabs are hidden and only 3 floating
+    // buttons remain; release the dedicated 76pt vertical-bar column back to Flutter content!
+    if chromeTabController.isOuterFullWidthReadingStage {
+      if flutterVC.additionalSafeAreaInsets != .zero {
+        flutterVC.additionalSafeAreaInsets = .zero
+      }
+      return
+    }
     let slotInsets = chromeTabController.activeSlotViewController?.view.safeAreaInsets ?? .zero
     let baseInsets = view.safeAreaInsets
     // Enforce a 76pt floor on the active vertical-bar edge so mid-unfold transitions NEVER drop
@@ -586,6 +611,7 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
   private var isVideoFullscreen: Bool = false
   private var isMoreSheetOpen: Bool = false
   private var isModalOpen: Bool = false
+  private var isOuterChromeHidden: Bool = false
   private var canStepBack: Bool = false
   private var hapticsEnabled: Bool = true
   private var themeId: String = "light"
@@ -871,10 +897,41 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
       isUnfoldedState = view.bounds.width >= 620.0
     }
 
+    if !isOuterFullWidthReadingStage {
+      isOuterChromeHidden = false
+    }
+
     rebuildVerticalBarItems()
     syncTabBarVisibility(animated: false)
     enforceTabBarVisibilityAfterLayout()
+    applyOuterImmersiveChromeState(animated: false)
     hostOwner?.syncSafeAreaToFlutter()
+  }
+
+  /// True on iPhone duo folded outer screen when bottom 5 tabs are hidden for Article Reader
+  /// or In-Pane Inspector (AI / Notebook / Info), so content expands edge-to-edge instead of
+  /// leaving an empty 84pt vertical column on the trailing edge.
+  var isOuterFullWidthReadingStage: Bool {
+    guard traitCollection.verticalBarEdge != .unspecified else { return false }
+    let physicallyUnfolded = view.bounds.width > 0 ? (view.bounds.width >= 620.0) : isUnfoldedState
+    return !physicallyUnfolded && (isReading || !inspectorTab.isEmpty) && !isModalOpen
+  }
+
+  /// True while outer-screen immersive reading hides the 3 floating vertical buttons + status bar.
+  var effectiveOuterChromeHidden: Bool {
+    return isOuterFullWidthReadingStage
+      && isOuterChromeHidden
+      && !isMoreSheetOpen
+      && !isPickerMode
+      && !isModalOpen
+  }
+
+  override var prefersStatusBarHidden: Bool {
+    return effectiveOuterChromeHidden
+  }
+
+  override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
+    return .fade
   }
 
   private var shouldHideBottomFiveTabs: Bool {
@@ -916,7 +973,32 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
     }
   }
 
+  private func applyOuterImmersiveChromeState(animated: Bool) {
+    let verticalActive = traitCollection.verticalBarEdge != .unspecified
+    let shouldHideNav = !verticalActive || effectiveOuterChromeHidden
+    for (_, nav) in navControllers {
+      if nav.isNavigationBarHidden != shouldHideNav {
+        nav.setNavigationBarHidden(shouldHideNav, animated: animated)
+      }
+    }
+    setNeedsUpdateOfVerticalBarConfiguration()
+    if animated {
+      UIView.animate(withDuration: 0.22) {
+        self.setNeedsStatusBarAppearanceUpdate()
+        self.hostOwner?.setNeedsStatusBarAppearanceUpdate()
+      }
+    } else {
+      setNeedsStatusBarAppearanceUpdate()
+      hostOwner?.setNeedsStatusBarAppearanceUpdate()
+    }
+  }
+
   func applyScrollMinimization(_ minimized: Bool) {
+    let targetHidden = isOuterFullWidthReadingStage ? minimized : false
+    if isOuterChromeHidden != targetHidden {
+      isOuterChromeHidden = targetHidden
+      applyOuterImmersiveChromeState(animated: true)
+    }
     syncTabBarVisibility(animated: false)
   }
 
@@ -952,14 +1034,15 @@ final class ReaderQDuoTabBarController: UITabBarController, UITabBarControllerDe
   private func rebuildVerticalBarItems(force: Bool = false) {
     let verticalActive = traitCollection.verticalBarEdge != .unspecified
     let hideTabs = shouldHideBottomFiveTabs
-    let sig = "\(verticalActive)|\(isReading)|\(isUnfoldedState)|\(hideTabs)|\(leftPageCollapsed)|\(inspectorTab)|\(isTtsPlaying)|\(isSyncing)|\(viewMode)|\(hasBlog)|\(isVideo)|\(isPickerMode)|\(isVideoFullscreen)|\(isMoreSheetOpen)|\(isModalOpen)|\(canStepBack)|\(hapticsEnabled)|\(themeId)"
+    let hideOuterChrome = effectiveOuterChromeHidden
+    let sig = "\(verticalActive)|\(isReading)|\(isUnfoldedState)|\(hideTabs)|\(hideOuterChrome)|\(leftPageCollapsed)|\(inspectorTab)|\(isTtsPlaying)|\(isSyncing)|\(viewMode)|\(hasBlog)|\(isVideo)|\(isPickerMode)|\(isVideoFullscreen)|\(isMoreSheetOpen)|\(isModalOpen)|\(canStepBack)|\(hapticsEnabled)|\(themeId)"
     if !force && sig == lastBarItemsSignature {
       return
     }
     lastBarItemsSignature = sig
 
     for (tabId, nav) in navControllers {
-      nav.setNavigationBarHidden(!verticalActive, animated: false)
+      nav.setNavigationBarHidden(!verticalActive || hideOuterChrome, animated: false)
       guard let slot = slotControllers[tabId] else { continue }
       let navItem = slot.navigationItem
       navItem.title = nil

@@ -1044,7 +1044,10 @@ Future<T?> showReaderQFrostedBottomSheet<T>({
           final duoState = ref.watch(duoShellStateProvider);
           final mq = MediaQuery.of(sheetCtx);
           final kbBottom = mq.viewInsets.bottom;
-          final duoSafe = duoState.modalHorizontalSafePadding(mq);
+          final duoSafe = duoState.outerSheetHorizontalPadding(
+            mq,
+            keyboardVisible: kbBottom > 0,
+          );
           final bottomSafe =
               mq.padding.bottom > 12.0 ? mq.padding.bottom : 12.0;
           final topClearance = mq.viewPadding.top > 12.0

@@ -147,6 +147,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   String _selectionTextAtPointerDown = '';
   String _activeSelectionText = '';
   int _lastSelectionHapticLen = 0;
+  Offset? _outerTapDownPos;
+  DateTime? _outerTapDownAt;
   bool _isPickerMode = false;
   int? _pickerStartBlockIdx;
   final Set<String> _uploadingImageSrcs = <String>{};
@@ -3182,6 +3184,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     required String? rightTab,
   }) {
     final glassActive = MasterpieceGlassScope.isActive(context);
+    final duoState = ref.watch(duoShellStateProvider);
     final pillFill = glassActive
         ? palette.surfaceElevated.withValues(alpha: palette.isDark ? 0.62 : 0.78)
         : palette.surfaceElevated;
@@ -3206,7 +3209,13 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
 
     return Container(
       key: const ValueKey('duo_pinned_quick_capsule_bar'),
-      padding: const EdgeInsets.fromLTRB(14, 8, 14, 7),
+      padding: duoState.outerTopBarClearancePadding(
+        baseLeft: 12,
+        baseRight: 12,
+        top: 8,
+        bottom: 7,
+        barClearance: 78,
+      ),
       color: glassActive
           ? palette.surface.withValues(alpha: palette.isDark ? 0.24 : 0.34)
           : palette.surface,
@@ -4193,6 +4202,31 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   }
 
   // ===========================================================================
+  void _onOuterImmersivePointerDown(PointerDownEvent event) {
+    if (!ref.read(duoShellStateProvider).isOuterFoldedVerticalBar) return;
+    if (_isPickerMode) {
+      _outerTapDownPos = null;
+      _outerTapDownAt = null;
+      return;
+    }
+    _outerTapDownPos = event.position;
+    _outerTapDownAt = DateTime.now();
+  }
+
+  void _onOuterImmersivePointerUp(PointerUpEvent event) {
+    final downPos = _outerTapDownPos;
+    final downAt = _outerTapDownAt;
+    _outerTapDownPos = null;
+    _outerTapDownAt = null;
+    if (downPos == null || downAt == null) return;
+    if (!ref.read(duoShellStateProvider).isOuterFoldedVerticalBar) return;
+    if (_isPickerMode || _activeSelectionText.trim().isNotEmpty) return;
+    if ((event.position - downPos).distance >= 8.0) return;
+    if (DateTime.now().difference(downAt).inMilliseconds >= 280) return;
+    final notifier = ref.read(duoOuterImmersiveChromeHiddenProvider.notifier);
+    notifier.state = !notifier.state;
+  }
+
   // MODE 1: 100% NATIVE 120Hz `原文精读` (`SuperSliverList` + `SelectionArea`)
   // ===========================================================================
   Widget _buildNativeReaderMode({
@@ -4539,7 +4573,14 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         final isCompact = box.maxWidth < 480;
         return Stack(
           children: [
-            Positioned.fill(child: readerSurface),
+            Positioned.fill(
+              child: Listener(
+                behavior: HitTestBehavior.translucent,
+                onPointerDown: _onOuterImmersivePointerDown,
+                onPointerUp: _onOuterImmersivePointerUp,
+                child: readerSurface,
+              ),
+            ),
             if (pendingReadyInsight != null)
               Positioned(
                 top: isCompact ? 10 : 14,
@@ -5107,9 +5148,14 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
           },
         );
       },
-        child: _ReaderSelectionEdgeAutoScroll(
-          scrollController: _blogScrollController,
-          child: blogScrollView,
+        child: Listener(
+          behavior: HitTestBehavior.translucent,
+          onPointerDown: _onOuterImmersivePointerDown,
+          onPointerUp: _onOuterImmersivePointerUp,
+          child: _ReaderSelectionEdgeAutoScroll(
+            scrollController: _blogScrollController,
+            child: blogScrollView,
+          ),
         ),
       ),
     );

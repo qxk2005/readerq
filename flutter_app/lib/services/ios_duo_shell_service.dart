@@ -43,6 +43,44 @@ class DuoShellState {
   bool get isTrailing => verticalBarEdge == 'trailing';
   bool get isLeading => verticalBarEdge == 'leading';
 
+  /// True on iPhone duo folded outer screen where the native vertical bar sits on one edge.
+  bool get isOuterFoldedVerticalBar => isVerticalBarActive && !isUnfolded;
+
+  /// Top capsule / header bar padding on iPhone duo outer full-width reading & inspector views:
+  /// keeps top-bar buttons clear of the hardware Dynamic Island + vertical clock/signal zone (~78pt)
+  /// on the active edge while letting the reading body & chat input span 100% full width below.
+  EdgeInsets outerTopBarClearancePadding({
+    double baseLeft = 12.0,
+    double baseRight = 12.0,
+    double top = 8.0,
+    double bottom = 7.0,
+    double barClearance = 78.0,
+  }) {
+    if (!isOuterFoldedVerticalBar) {
+      return EdgeInsets.fromLTRB(baseLeft, top, baseRight, bottom);
+    }
+    return EdgeInsets.fromLTRB(
+      isLeading ? barClearance : baseLeft,
+      top,
+      isTrailing ? barClearance : baseRight,
+      bottom,
+    );
+  }
+
+  /// Horizontal padding for bottom frosted sheets on iPhone duo:
+  /// on folded outer screen without a soft keyboard, let bottom sheets span edge-to-edge cleanly;
+  /// when the keyboard lifts the sheet into the upper half (or on unfolded inner screen),
+  /// preserve full vertical-bar clearance so action buttons never collide with `<`.
+  EdgeInsets outerSheetHorizontalPadding(
+    MediaQueryData mq, {
+    bool keyboardVisible = false,
+  }) {
+    if (isOuterFoldedVerticalBar && !keyboardVisible) {
+      return const EdgeInsets.symmetric(horizontal: 8.0);
+    }
+    return modalHorizontalSafePadding(mq);
+  }
+
   /// Enforces an `80pt` horizontal clearance on the active iOS 27 Vertical Bar edge
   /// for routes with `useSafeArea: false` (e.g. `showModalBottomSheet` / `showDialog(useSafeArea: false)`).
   EdgeInsets modalHorizontalSafePadding(MediaQueryData mq) {
@@ -277,7 +315,8 @@ class IosDuoShellService {
     if (sig == _lastSyncedSignature) return;
     _lastSyncedSignature = sig;
 
-    if (!isReading || isUnfolded) {
+    if ((!isReading && (inspectorTab == null || inspectorTab.isEmpty)) ||
+        isUnfolded) {
       _lastMinimized = false;
     }
 
@@ -341,3 +380,9 @@ final duoShellStateProvider = Provider<DuoShellState>((ref) {
   ref.onDispose(() => svc.stateNotifier.removeListener(listener));
   return svc.stateNotifier.value;
 });
+
+/// Whether the 3 floating native vertical-bar buttons (+ system clock/signal) on iPhone duo
+/// outer-screen reading / inspector pages are currently hidden in immersive mode.
+/// Scroll down hides (`true`); tapping article body or edge reveal handle toggles visibility.
+final duoOuterImmersiveChromeHiddenProvider =
+    StateProvider<bool>((ref) => false);

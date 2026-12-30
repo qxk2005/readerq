@@ -816,10 +816,14 @@ class _AdaptiveWorkspaceShellState
     final duoViewMode = ref.watch(duoReaderViewModeProvider);
     final duoPickerMode = ref.watch(duoReaderPickerModeProvider);
     final duoLeftCollapsed = ref.watch(duoLeftPageCollapsedProvider);
+    final outerChromeHidden = ref.watch(duoOuterImmersiveChromeHiddenProvider);
 
     ref.listen<String?>(
       activeDocumentProvider.select((s) => s.selectedId),
       (prev, next) {
+        if (prev != next && ref.read(duoOuterImmersiveChromeHiddenProvider)) {
+          ref.read(duoOuterImmersiveChromeHiddenProvider.notifier).state = false;
+        }
         if (prev == null && next != null) {
           final curNav = ref.read(workspaceFilterProvider).navTab;
           ref.read(duoCompanionModeProvider.notifier).state =
@@ -828,6 +832,19 @@ class _AdaptiveWorkspaceShellState
           if (ref.read(rightInspectorTabProvider) != null) {
             ref.read(rightInspectorTabProvider.notifier).state = null;
           }
+        }
+      },
+    );
+    ref.listen<String?>(rightInspectorTabProvider, (prev, next) {
+      if (prev != next && ref.read(duoOuterImmersiveChromeHiddenProvider)) {
+        ref.read(duoOuterImmersiveChromeHiddenProvider.notifier).state = false;
+      }
+    });
+    ref.listen<bool>(
+      duoShellStateProvider.select((s) => s.isUnfolded),
+      (prev, next) {
+        if (next && ref.read(duoOuterImmersiveChromeHiddenProvider)) {
+          ref.read(duoOuterImmersiveChromeHiddenProvider.notifier).state = false;
         }
       },
     );
@@ -904,6 +921,7 @@ class _AdaptiveWorkspaceShellState
               duoViewMode: duoViewMode,
               duoPickerMode: duoPickerMode,
               duoLeftCollapsed: duoLeftCollapsed,
+              outerChromeHidden: outerChromeHidden,
             ),
           ),
         ),
@@ -958,6 +976,7 @@ class _AdaptiveWorkspaceShellState
     required String duoViewMode,
     required bool duoPickerMode,
     required bool duoLeftCollapsed,
+    required bool outerChromeHidden,
   }) {
     if (!_didBootWidgetAndDeepLink) {
       _didBootWidgetAndDeepLink = true;
@@ -1012,6 +1031,11 @@ class _AdaptiveWorkspaceShellState
 
     if (isIosDuoMode) {
       final isInReadingContext = activeDoc.selectedId != null;
+      final canHideOuterChrome = !isDuoUnfolded &&
+          (isInReadingContext || rightTab != null) &&
+          !isMoreSheetOpen &&
+          !duoPickerMode &&
+          modalDepth == 0;
 
       WidgetsBinding.instance.addPostFrameCallback((_) {
         IosDuoShellService.instance.syncWorkspaceState(
@@ -1035,6 +1059,11 @@ class _AdaptiveWorkspaceShellState
           isDark: palette.isDark,
           accentColorValue: _colorToArgb32(palette.accent),
           backgroundColorValue: _colorToArgb32(palette.background),
+        );
+        unawaited(
+          IosDuoShellService.instance.setTabBarMinimized(
+            canHideOuterChrome && outerChromeHidden,
+          ),
         );
       });
     }
@@ -1112,6 +1141,8 @@ class _AdaptiveWorkspaceShellState
                             activeDoc: activeDoc,
                             rightTab: rightTab,
                             duoViewMode: duoViewMode,
+                            duoState: duoState,
+                            outerChromeHidden: outerChromeHidden,
                             isTabletop: isTabletop,
                           ))
                     : isCompactPhone
@@ -1211,18 +1242,28 @@ class _AdaptiveWorkspaceShellState
     required ActiveDocumentState activeDoc,
     required String? rightTab,
     required String duoViewMode,
+    required DuoShellState duoState,
+    required bool outerChromeHidden,
     required bool isTabletop,
   }) {
     final hasArticle = activeDoc.selectedId != null &&
         (activeDoc.doc != null ||
             activeDoc.isLoadingBody ||
             activeDoc.error != null);
+    final isOuterFullWidthStage =
+        activeDoc.selectedId != null || rightTab != null;
+    final stripRight = isOuterFullWidthStage && duoState.isTrailing;
+    final stripLeft = isOuterFullWidthStage && duoState.isLeading;
     return MediaQuery.removePadding(
       context: context,
       removeTop: true,
+      removeRight: stripRight,
+      removeLeft: stripLeft,
       child: SafeArea(
         top: false,
         bottom: false,
+        right: !stripRight,
+        left: !stripLeft,
         child: Padding(
           padding: const EdgeInsets.only(top: 12),
           child: activeDoc.selectedId != null
@@ -1230,8 +1271,19 @@ class _AdaptiveWorkspaceShellState
                   palette: palette,
                   hasOpenArticle: hasArticle,
                   isWebMode: duoViewMode == 'web',
-                  sheetMargin: const EdgeInsets.fromLTRB(8, 2, 8, 12),
+                  sheetMargin: const EdgeInsets.fromLTRB(6, 2, 6, 10),
                   inspectorTab: rightTab,
+                  enableOuterImmersiveChrome: true,
+                  verticalBarEdge: duoState.verticalBarEdge,
+                  isImmersiveChromeHidden: outerChromeHidden,
+                  onSetImmersiveChromeHidden: (hidden) {
+                    if (ref.read(duoOuterImmersiveChromeHiddenProvider) !=
+                        hidden) {
+                      ref
+                          .read(duoOuterImmersiveChromeHiddenProvider.notifier)
+                          .state = hidden;
+                    }
+                  },
                   onCloseInspector: () =>
                       ref.read(rightInspectorTabProvider.notifier).state = null,
                   readerPage: NativeReadingPane(
@@ -2373,7 +2425,7 @@ class _AdaptiveWorkspaceShellState
 /// Right / single reading stage across iPhone duo, phones, foldables & compact tablets:
 /// Hosts `NativeReadingPane` permanently alive underneath (`Offstage`) and switches smoothly to
 /// `AI 导师 / 划线笔记 / 文章信息` inside the same rounded `FrostedReadingScrollSheet`!
-class _DuoBookRightReadingStage extends StatelessWidget {
+class _DuoBookRightReadingStage extends StatefulWidget {
   final ReaderPalette palette;
   final Widget readerPage;
   final String? inspectorTab;
@@ -2383,6 +2435,10 @@ class _DuoBookRightReadingStage extends StatelessWidget {
   final EdgeInsetsGeometry sheetMargin;
   final BorderRadius sheetBorderRadius;
   final bool backdropProvidedByParent;
+  final bool enableOuterImmersiveChrome;
+  final String verticalBarEdge;
+  final bool isImmersiveChromeHidden;
+  final ValueChanged<bool>? onSetImmersiveChromeHidden;
 
   const _DuoBookRightReadingStage({
     required this.palette,
@@ -2394,41 +2450,132 @@ class _DuoBookRightReadingStage extends StatelessWidget {
     this.sheetMargin = EdgeInsets.zero,
     this.sheetBorderRadius = const BorderRadius.all(Radius.circular(22)),
     this.backdropProvidedByParent = false,
+    this.enableOuterImmersiveChrome = false,
+    this.verticalBarEdge = 'trailing',
+    this.isImmersiveChromeHidden = false,
+    this.onSetImmersiveChromeHidden,
   });
 
   @override
+  State<_DuoBookRightReadingStage> createState() =>
+      _DuoBookRightReadingStageState();
+}
+
+class _DuoBookRightReadingStageState extends State<_DuoBookRightReadingStage> {
+  double _downScrollAccum = 0.0;
+
+  bool _handleScrollNotification(ScrollNotification n) {
+    if (!widget.enableOuterImmersiveChrome) return false;
+    if (n.metrics.axis != Axis.vertical) return false;
+    if (n is ScrollStartNotification) {
+      _downScrollAccum = 0.0;
+    } else if (n is ScrollUpdateNotification) {
+      final delta = n.scrollDelta ?? 0.0;
+      if (delta > 0 && n.metrics.pixels > 24.0) {
+        _downScrollAccum += delta;
+        if (_downScrollAccum >= 28.0 && !widget.isImmersiveChromeHidden) {
+          _downScrollAccum = 0.0;
+          widget.onSetImmersiveChromeHidden?.call(true);
+        }
+      } else if (delta < 0) {
+        // Pure scroll-to-hide + tap-to-reveal: never auto-pop buttons on upward scroll.
+        _downScrollAccum = 0.0;
+      }
+    }
+    return false;
+  }
+
+  void _revealChrome() {
+    ReaderHaptics.lightTap();
+    widget.onSetImmersiveChromeHidden?.call(false);
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final showInspector = inspectorTab != null;
+    final showInspector = widget.inspectorTab != null;
     final stackBody = Stack(
       fit: StackFit.expand,
       children: [
         Offstage(
           offstage: showInspector,
-          child: readerPage,
+          child: widget.readerPage,
         ),
         if (showInspector)
           Positioned.fill(
             child: InspectorPanels(
               key: const ValueKey('duo_right_inpane_inspector'),
-              initialTab: inspectorTab!,
-              onClose: onCloseInspector,
+              initialTab: widget.inspectorTab!,
+              onClose: widget.onCloseInspector,
             ),
           ),
       ],
     );
 
-    if (!hasOpenArticle && !showInspector) {
-      return stackBody;
-    }
+    final Widget interactiveBody = widget.enableOuterImmersiveChrome
+        ? NotificationListener<ScrollNotification>(
+            onNotification: _handleScrollNotification,
+            child: stackBody,
+          )
+        : stackBody;
 
-    return FrostedReadingScrollSheet(
-      key: const ValueKey('frosted_reading_scroll_sheet'),
-      palette: palette,
-      margin: sheetMargin,
-      borderRadius: sheetBorderRadius,
-      forceOpaqueInterior: isWebMode && !showInspector,
-      backdropProvidedByParent: backdropProvidedByParent,
-      child: stackBody,
+    final Widget stage = (!widget.hasOpenArticle && !showInspector)
+        ? interactiveBody
+        : FrostedReadingScrollSheet(
+            key: const ValueKey('frosted_reading_scroll_sheet'),
+            palette: widget.palette,
+            margin: widget.sheetMargin,
+            borderRadius: widget.sheetBorderRadius,
+            forceOpaqueInterior: widget.isWebMode && !showInspector,
+            backdropProvidedByParent: widget.backdropProvidedByParent,
+            child: interactiveBody,
+          );
+
+    final showRevealHandle =
+        widget.enableOuterImmersiveChrome && widget.isImmersiveChromeHidden;
+    final isLeading = widget.verticalBarEdge == 'leading';
+    // Always keep the same Stack topology so toggling chrome visibility never unmounts/rebuilds
+    // `FrostedReadingScrollSheet` or resets reading scroll position!
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        stage,
+        if (showRevealHandle)
+          Positioned(
+            top: 196,
+            height: 112,
+            width: 24,
+            right: isLeading ? null : 0,
+            left: isLeading ? 0 : null,
+            child: GestureDetector(
+              key: const ValueKey('duo_outer_edge_reveal_handle'),
+              behavior: HitTestBehavior.opaque,
+              onTap: _revealChrome,
+              onHorizontalDragEnd: (details) {
+                final vx = details.primaryVelocity ?? 0.0;
+                final swipedInward = isLeading ? vx > 80.0 : vx < -80.0;
+                if (swipedInward) {
+                  _revealChrome();
+                }
+              },
+              child: Align(
+                alignment:
+                    isLeading ? Alignment.centerLeft : Alignment.centerRight,
+                child: Container(
+                  margin: EdgeInsets.only(
+                    left: isLeading ? 4 : 0,
+                    right: isLeading ? 0 : 4,
+                  ),
+                  width: 3.5,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: widget.palette.textSecondary.withValues(alpha: 0.28),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

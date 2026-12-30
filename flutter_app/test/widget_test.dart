@@ -2895,7 +2895,7 @@ void main() {
   });
 
   testWidgets(
-      'iPhone duo 466x678 outer screen renders WorkTopics Frosted Sheet at full 378pt safe width (zero double-SafeArea) with single-row 3-pill toolbar',
+      'iPhone duo 466x678 outer screen renders WorkTopics Frosted Sheet at full 450pt width (no keyboard) with single-row 3-pill toolbar',
       (tester) async {
     tester.view.physicalSize = const Size(466, 678);
     tester.view.devicePixelRatio = 1.0;
@@ -2940,10 +2940,10 @@ void main() {
 
     final sheetRect =
         tester.getRect(find.byKey(const ValueKey('work_topics_board_sheet')));
-    // Exact bounds: left = 8pt, right = 466 - 80 = 386pt -> width = 378pt (NEVER crushed to 266pt!)
+    // Exact bounds when keyboard is closed on outer screen: left = 8pt, right = 466 - 8 = 458pt -> width = 450pt!
     expect(sheetRect.left, closeTo(8.0, 0.5));
-    expect(sheetRect.right, closeTo(386.0, 0.5));
-    expect(sheetRect.width, closeTo(378.0, 0.5));
+    expect(sheetRect.right, closeTo(458.0, 0.5));
+    expect(sheetRect.width, closeTo(450.0, 0.5));
 
     // All 3 compact pills sit on the exact same horizontal row!
     final y1 = tester.getCenter(find.text('新建课题')).dy;

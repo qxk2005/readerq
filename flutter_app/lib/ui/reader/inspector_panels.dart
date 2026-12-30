@@ -526,6 +526,7 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
 
     final glassActive =
         MasterpieceGlassScope.isActive(context) && !widget.isSheet;
+    final duoState = ref.watch(duoShellStateProvider);
 
     return ColoredBox(
       color: glassActive ? Colors.transparent : palette.sidebarBg,
@@ -539,7 +540,15 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
           children: [
             // 1. Segmented 3-Tab Switcher Header (generous spacing on desktop & narrow screens)
             Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+              padding: widget.isSheet
+                  ? const EdgeInsets.fromLTRB(12, 10, 12, 10)
+                  : duoState.outerTopBarClearancePadding(
+                      baseLeft: 12,
+                      baseRight: 12,
+                      top: 10,
+                      bottom: 10,
+                      barClearance: 78,
+                    ),
               child: LayoutBuilder(
                 builder: (context, headerConstraints) {
                   final tightHeader = headerConstraints.maxWidth < 310;
