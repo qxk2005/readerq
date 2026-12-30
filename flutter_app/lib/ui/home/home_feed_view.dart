@@ -240,8 +240,10 @@ class HomeFeedView extends ConsumerStatefulWidget {
 
 class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
   final ScrollController _scrollController = ScrollController();
+  final PageController _heroPageController = PageController();
   int? _lastColumnCount;
   bool _isAppreciatingArtwork = false;
+  int _heroActivePage = 0;
 
   static const List<({String? category, String label, IconData icon})>
       _categoryTabs = [
@@ -254,6 +256,7 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
   @override
   void dispose() {
     _scrollController.dispose();
+    _heroPageController.dispose();
     super.dispose();
   }
 
@@ -433,7 +436,7 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
           final width = constraints.maxWidth;
           final isNarrowPane = width < 560;
           final columnCount = _resolveColumns(width, settings);
-          final horizontalPad = width < 640 ? 14.0 : 22.0;
+          final horizontalPad = width < 640 ? 16.0 : 22.0;
           final gridGap = columnCount >= 3 || isNarrowPane ? 12.0 : 16.0;
           final approxCardWidth =
               (width - horizontalPad * 2 - gridGap * (columnCount - 1)) /
@@ -684,6 +687,7 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                           ),
                         ],
                         WorkRadarHomeStrip(
+                          horizontalPad: horizontalPad,
                           onOpenDocument: (doc) {
                             ref
                                 .read(homeCompanionSourceModeProvider.notifier)
@@ -800,7 +804,7 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                     ),
                   )
                 else ...[
-                  // 3. Apple Store Peek-Ahead Horizontal Hero Shelf (`今日精选`)
+                  // 3. Apple Store Horizontal Hero Shelf (`今日精选`)
                   if (showHeroShelf)
                     SliverToBoxAdapter(
                       child: Padding(
@@ -823,62 +827,127 @@ class _HomeFeedViewState extends ConsumerState<HomeFeedView> {
                                 glassEnabled: glassScope.enabled,
                               ),
                             ),
-                            const SizedBox(height: 6),
-                            SizedBox(
-                              height: isNarrowPane ? 324 : 348,
-                              child: HorizontalEdgeFadeMask(
-                                leftFadeWidth: 28,
-                                rightFadeWidth: isNarrowPane ? 56 : 68,
-                                child: ScrollConfiguration(
-                                  behavior:
-                                      ScrollConfiguration.of(context).copyWith(
-                                    dragDevices: const {
-                                      PointerDeviceKind.touch,
-                                      PointerDeviceKind.mouse,
-                                      PointerDeviceKind.trackpad,
-                                    },
-                                  ),
-                                  child: ListView.separated(
-                                    scrollDirection: Axis.horizontal,
-                                    physics: const BouncingScrollPhysics(),
-                                    padding: EdgeInsets.fromLTRB(
-                                      horizontalPad,
-                                      4,
-                                      horizontalPad,
-                                      14,
-                                    ),
-                                    itemCount: heroItems.length,
-                                    separatorBuilder: (_, __) =>
-                                        SizedBox(width: isNarrowPane ? 13 : 16),
-                                    itemBuilder: (context, idx) {
-                                      final doc = heroItems[idx];
-                                      final heroCardW = isNarrowPane
-                                          ? (width * 0.78).clamp(264.0, 316.0)
-                                          : 342.0;
-                                      return SizedBox(
-                                        width: heroCardW,
-                                        child: _AppleHeroPosterCard(
-                                          key: ValueKey(
-                                              'hero_${doc.id}_${doc.highlightsCount}_${doc.hasBlog}_${doc.imageUrl ?? ""}'),
-                                          doc: doc,
-                                          colorSpec:
-                                              _ApplePosterColorSpec.resolve(
-                                            idx,
-                                            palette.isDark,
-                                          ),
-                                          isSelected: doc.id == selectedId,
-                                          palette: palette,
-                                          onOpen: () => _openDoc(doc),
-                                          onLater: () => _moveDoc(doc, 'later'),
-                                          onArchive: () =>
-                                              _moveDoc(doc, 'archive'),
+                            const SizedBox(height: 10),
+                            if (isNarrowPane) ...[
+                              SizedBox(
+                                height: 326,
+                                child: PageView.builder(
+                                  key: const ValueKey('home_hero_narrow_pager'),
+                                  controller: _heroPageController,
+                                  physics: const BouncingScrollPhysics(),
+                                  itemCount: heroItems.length,
+                                  onPageChanged: (idx) {
+                                    if (_heroActivePage != idx) {
+                                      setState(() => _heroActivePage = idx);
+                                    }
+                                  },
+                                  itemBuilder: (context, idx) {
+                                    final doc = heroItems[idx];
+                                    return Padding(
+                                      padding: EdgeInsets.fromLTRB(
+                                        horizontalPad,
+                                        2,
+                                        horizontalPad,
+                                        12,
+                                      ),
+                                      child: _AppleHeroPosterCard(
+                                        key: ValueKey(
+                                            'hero_${doc.id}_${doc.highlightsCount}_${doc.hasBlog}_${doc.imageUrl ?? ""}'),
+                                        doc: doc,
+                                        colorSpec:
+                                            _ApplePosterColorSpec.resolve(
+                                          idx,
+                                          palette.isDark,
                                         ),
-                                      );
+                                        isSelected: doc.id == selectedId,
+                                        palette: palette,
+                                        onOpen: () => _openDoc(doc),
+                                        onLater: () => _moveDoc(doc, 'later'),
+                                        onArchive: () =>
+                                            _moveDoc(doc, 'archive'),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                              if (heroItems.length > 1)
+                                Center(
+                                  child: HomeCarouselPageIndicator(
+                                    key:
+                                        const ValueKey('home_hero_page_indicator'),
+                                    count: heroItems.length,
+                                    activeIndex: _heroActivePage.clamp(
+                                      0,
+                                      heroItems.length - 1,
+                                    ),
+                                    palette: palette,
+                                    glassEnabled: glassScope.enabled,
+                                    onSelectPage: (idx) {
+                                      if (_heroPageController.hasClients) {
+                                        _heroPageController.animateToPage(
+                                          idx,
+                                          duration:
+                                              const Duration(milliseconds: 260),
+                                          curve: Curves.easeOutCubic,
+                                        );
+                                      }
                                     },
                                   ),
                                 ),
+                            ] else
+                              SizedBox(
+                                height: 348,
+                                child: HorizontalEdgeFadeMask(
+                                  leftFadeWidth: 28,
+                                  rightFadeWidth: 68,
+                                  child: ScrollConfiguration(
+                                    behavior: ScrollConfiguration.of(context)
+                                        .copyWith(
+                                      dragDevices: const {
+                                        PointerDeviceKind.touch,
+                                        PointerDeviceKind.mouse,
+                                        PointerDeviceKind.trackpad,
+                                      },
+                                    ),
+                                    child: ListView.separated(
+                                      scrollDirection: Axis.horizontal,
+                                      physics: const BouncingScrollPhysics(),
+                                      padding: EdgeInsets.fromLTRB(
+                                        horizontalPad,
+                                        4,
+                                        horizontalPad,
+                                        14,
+                                      ),
+                                      itemCount: heroItems.length,
+                                      separatorBuilder: (_, __) =>
+                                          const SizedBox(width: 16),
+                                      itemBuilder: (context, idx) {
+                                        final doc = heroItems[idx];
+                                        return SizedBox(
+                                          width: 342.0,
+                                          child: _AppleHeroPosterCard(
+                                            key: ValueKey(
+                                                'hero_${doc.id}_${doc.highlightsCount}_${doc.hasBlog}_${doc.imageUrl ?? ""}'),
+                                            doc: doc,
+                                            colorSpec:
+                                                _ApplePosterColorSpec.resolve(
+                                              idx,
+                                              palette.isDark,
+                                            ),
+                                            isSelected: doc.id == selectedId,
+                                            palette: palette,
+                                            onOpen: () => _openDoc(doc),
+                                            onLater: () =>
+                                                _moveDoc(doc, 'later'),
+                                            onArchive: () =>
+                                                _moveDoc(doc, 'archive'),
+                                          ),
+                                        );
+                                      },
+                                    ),
+                                  ),
+                                ),
                               ),
-                            ),
                           ],
                         ),
                       ),
@@ -990,69 +1059,67 @@ class _AppleSectionHeader extends StatelessWidget {
 
     return Row(
       children: [
-        Container(
-          padding: glassEnabled
-              ? const EdgeInsets.symmetric(horizontal: 10, vertical: 4)
-              : EdgeInsets.zero,
-          decoration: glassEnabled
-              ? BoxDecoration(
-                  color: palette.glassFill(0.86),
-                  borderRadius: BorderRadius.circular(999),
-                )
-              : null,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              title,
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w800,
+                letterSpacing: -0.2,
+                color: glassEnabled
+                    ? const Color(0xFFFCFBF9)
+                    : appleCrimson,
+                shadows: glassEnabled
+                    ? MasterpieceExhibitionHeader.ivoryShadow
+                    : null,
+              ),
+            ),
+            if (subtitle != null && onTapTrailingPill == null) ...[
+              const SizedBox(width: 6),
               Text(
-                title,
+                '· $subtitle',
                 style: TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -0.2,
-                  color: appleCrimson,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: glassEnabled
+                      ? const Color(0xFFEAE4DC)
+                      : palette.textSecondary,
+                  shadows: glassEnabled
+                      ? MasterpieceExhibitionHeader.ivoryShadow
+                      : null,
                 ),
               ),
-              if (subtitle != null && onTapTrailingPill == null) ...[
-                const SizedBox(width: 6),
-                Text(
-                  '· $subtitle',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: palette.textSecondary,
-                  ),
-                ),
-              ],
             ],
-          ),
+          ],
         ),
         const Spacer(),
         if (onTapTrailingPill != null && subtitle != null)
           GestureDetector(
             onTap: onTapTrailingPill,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: glassEnabled
-                    ? palette.glassFill(0.86)
-                    : palette.surfaceElevated,
-                borderRadius: BorderRadius.circular(999),
-              ),
+            child: HomeDarkGlassCapsule(
+              palette: palette,
+              glassEnabled: glassEnabled,
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Icon(
                     LucideIcons.layoutGrid,
                     size: 12,
-                    color: palette.accent,
+                    color: glassEnabled
+                        ? const Color(0xFFEAE4DC)
+                        : palette.accent,
                   ),
                   const SizedBox(width: 5),
                   Text(
                     '$subtitle · 调整',
                     style: TextStyle(
                       fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: palette.textPrimary,
+                      fontWeight: FontWeight.w600,
+                      color: glassEnabled
+                          ? const Color(0xFFFCFBF9)
+                          : palette.textPrimary,
                     ),
                   ),
                 ],
@@ -1064,7 +1131,7 @@ class _AppleSectionHeader extends StatelessWidget {
   }
 }
 
-/// Apple Store Chromatic Showcase Poster Card (`26pt` Continuous Squircle, Zero Border, Bold Color Block).
+/// Apple Store Chromatic Showcase Poster Card (Unified `18pt` Radius, Bold Color Block).
 class _AppleHeroPosterCard extends StatelessWidget {
   final DocumentMeta doc;
   final _ApplePosterColorSpec colorSpec;
@@ -1090,18 +1157,15 @@ class _AppleHeroPosterCard extends StatelessWidget {
     final rawCover = doc.imageUrl?.trim() ?? '';
     final eyebrow = _buildEditorialEyebrow(doc);
     final progress = doc.readingProgress.clamp(0.0, 1.0);
-    const squircle = ContinuousRectangleBorder(
-      borderRadius: BorderRadius.all(Radius.circular(52)),
-    );
+    final cardRadius = BorderRadius.circular(kHomeCardCornerRadius);
 
     return Container(
-      decoration: ShapeDecoration(
-        shape: isSelected
-            ? squircle.copyWith(
-                side: BorderSide(color: palette.accent, width: 2.2),
-              )
-            : squircle,
-        shadows: [
+      decoration: BoxDecoration(
+        borderRadius: cardRadius,
+        border: isSelected
+            ? Border.all(color: palette.accent, width: 2.2)
+            : null,
+        boxShadow: [
           BoxShadow(
             color: Colors.black.withValues(alpha: palette.isDark ? 0.34 : 0.14),
             blurRadius: 22,
@@ -1109,8 +1173,8 @@ class _AppleHeroPosterCard extends StatelessWidget {
           ),
         ],
       ),
-      child: ClipPath(
-        clipper: const ShapeBorderClipper(shape: squircle),
+      child: ClipRRect(
+        borderRadius: cardRadius,
         child: Material(
           color: colorSpec.blockBg,
           child: InkWell(
@@ -1305,7 +1369,7 @@ class _AppleGridStoryCard extends StatelessWidget {
 
     return FrostedGlassSurface(
       palette: palette,
-      borderRadius: BorderRadius.circular(22),
+      borderRadius: BorderRadius.circular(kHomeCardCornerRadius),
       blurSigma: 22,
       opacityBoost: 0.08,
       isSelected: isSelected,
@@ -1315,7 +1379,7 @@ class _AppleGridStoryCard extends StatelessWidget {
           : Colors.white.withValues(alpha: palette.isDark ? 0.10 : 0.65),
       borderWidth: isSelected ? 2.0 : 0.65,
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(21.5),
+        borderRadius: BorderRadius.circular(kHomeCardCornerRadius - 0.5),
         child: Material(
           color: Colors.transparent,
           child: InkWell(

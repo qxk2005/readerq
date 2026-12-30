@@ -10,6 +10,10 @@ import '../../services/ios_duo_shell_service.dart';
 import '../../state/app_providers.dart';
 import '../../theme/reader_theme.dart';
 
+/// Shared home feed corner radius tokens so cards and pills stay visually unified.
+const double kHomeCardCornerRadius = 18.0;
+const double kHomePillCornerRadius = 999.0;
+
 /// Metadata for a curated public-domain world masterpiece or user-imported artwork.
 class MasterpieceArtwork {
   final String id;
@@ -582,7 +586,7 @@ class MasterpieceExhibitionHeader extends StatelessWidget {
     '星期日',
   ];
 
-  static const List<Shadow> _ivoryShadow = [
+  static const List<Shadow> ivoryShadow = [
     Shadow(
       color: Color(0xD8000000),
       blurRadius: 16,
@@ -608,9 +612,9 @@ class MasterpieceExhibitionHeader extends StatelessWidget {
       onTap: onEnterAppreciationMode,
       child: Padding(
         padding: EdgeInsets.fromLTRB(
-          horizontalPad + 2,
+          horizontalPad,
           topPadding,
-          horizontalPad + 2,
+          horizontalPad,
           10,
         ),
         child: Row(
@@ -627,7 +631,7 @@ class MasterpieceExhibitionHeader extends StatelessWidget {
                       fontWeight: FontWeight.w600,
                       letterSpacing: 0.6,
                       color: Color(0xFFEAE4DC),
-                      shadows: _ivoryShadow,
+                      shadows: ivoryShadow,
                     ),
                   ),
                   const SizedBox(height: 2),
@@ -640,7 +644,7 @@ class MasterpieceExhibitionHeader extends StatelessWidget {
                       letterSpacing: 0.5,
                       height: 1.10,
                       color: const Color(0xFFFCFBF9),
-                      shadows: _ivoryShadow,
+                      shadows: ivoryShadow,
                     ),
                   ),
                 ],
@@ -758,7 +762,7 @@ class MasterpieceFullAppreciationView extends StatelessWidget {
                                 fontWeight: FontWeight.w600,
                                 letterSpacing: 0.6,
                                 color: Color(0xFFEAE4DC),
-                                shadows: MasterpieceExhibitionHeader._ivoryShadow,
+                                shadows: MasterpieceExhibitionHeader.ivoryShadow,
                               ),
                             ),
                             const SizedBox(height: 3),
@@ -771,7 +775,7 @@ class MasterpieceFullAppreciationView extends StatelessWidget {
                                 letterSpacing: 0.5,
                                 height: 1.10,
                                 color: Color(0xFFFCFBF9),
-                                shadows: MasterpieceExhibitionHeader._ivoryShadow,
+                                shadows: MasterpieceExhibitionHeader.ivoryShadow,
                               ),
                             ),
                           ],
@@ -792,7 +796,7 @@ class MasterpieceFullAppreciationView extends StatelessWidget {
                       fontWeight: FontWeight.w700,
                       letterSpacing: 0.3,
                       color: Colors.white,
-                      shadows: MasterpieceExhibitionHeader._ivoryShadow,
+                      shadows: MasterpieceExhibitionHeader.ivoryShadow,
                     ),
                   ),
                   const SizedBox(height: 4),
@@ -802,7 +806,7 @@ class MasterpieceFullAppreciationView extends StatelessWidget {
                       fontSize: 13.5,
                       fontWeight: FontWeight.w500,
                       color: Color(0xFFE4DDD2),
-                      shadows: MasterpieceExhibitionHeader._ivoryShadow,
+                      shadows: MasterpieceExhibitionHeader.ivoryShadow,
                     ),
                   ),
                   const SizedBox(height: 10),
@@ -812,7 +816,7 @@ class MasterpieceFullAppreciationView extends StatelessWidget {
                       fontSize: 13.5,
                       height: 1.56,
                       color: Color(0xFFF5F0E8),
-                      shadows: MasterpieceExhibitionHeader._ivoryShadow,
+                      shadows: MasterpieceExhibitionHeader.ivoryShadow,
                     ),
                   ),
                   const SizedBox(height: 14),
@@ -822,7 +826,7 @@ class MasterpieceFullAppreciationView extends StatelessWidget {
                       fontSize: 11.5,
                       fontWeight: FontWeight.w600,
                       color: const Color(0xFFE0D8CC).withValues(alpha: 0.82),
-                      shadows: MasterpieceExhibitionHeader._ivoryShadow,
+                      shadows: MasterpieceExhibitionHeader.ivoryShadow,
                     ),
                   ),
                 ],
@@ -831,6 +835,116 @@ class MasterpieceFullAppreciationView extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class HomeDarkGlassCapsule extends StatelessWidget {
+  final ReaderPalette palette;
+  final bool glassEnabled;
+  final EdgeInsetsGeometry padding;
+  final Widget child;
+
+  const HomeDarkGlassCapsule({
+    super.key,
+    required this.palette,
+    required this.glassEnabled,
+    this.padding = const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final radius = BorderRadius.circular(kHomePillCornerRadius);
+    final decoration = BoxDecoration(
+      color: glassEnabled
+          ? Colors.black.withValues(alpha: 0.34)
+          : palette.surfaceElevated,
+      borderRadius: radius,
+      border: Border.all(
+        color: glassEnabled
+            ? Colors.white.withValues(alpha: 0.24)
+            : palette.border,
+        width: glassEnabled ? 0.7 : 1.0,
+      ),
+    );
+
+    final inner = Container(
+      constraints: const BoxConstraints(minHeight: 28),
+      padding: padding,
+      decoration: decoration,
+      child: child,
+    );
+
+    if (!glassEnabled) return inner;
+    return ClipRRect(
+      borderRadius: radius,
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+        child: inner,
+      ),
+    );
+  }
+}
+
+/// Minimalist dot indicator shared by narrow-pane home feed carousels.
+class HomeCarouselPageIndicator extends StatelessWidget {
+  final int count;
+  final int activeIndex;
+  final ReaderPalette palette;
+  final bool glassEnabled;
+  final ValueChanged<int>? onSelectPage;
+
+  const HomeCarouselPageIndicator({
+    super.key,
+    required this.count,
+    required this.activeIndex,
+    required this.palette,
+    required this.glassEnabled,
+    this.onSelectPage,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (count <= 1) return const SizedBox.shrink();
+    final safeIdx = activeIndex.clamp(0, count - 1);
+    final activeColor =
+        glassEnabled ? const Color(0xFFFCFBF9) : palette.accent;
+    final inactiveColor = glassEnabled
+        ? Colors.white.withValues(alpha: 0.42)
+        : palette.textMuted.withValues(alpha: 0.34);
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < count; i++)
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onSelectPage == null ? null : () => onSelectPage!(i),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 2.5, vertical: 2),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeOutCubic,
+                width: i == safeIdx ? 14.0 : 4.5,
+                height: 4.5,
+                decoration: BoxDecoration(
+                  color: i == safeIdx ? activeColor : inactiveColor,
+                  borderRadius: BorderRadius.circular(kHomePillCornerRadius),
+                  boxShadow: glassEnabled
+                      ? const [
+                          BoxShadow(
+                            color: Color(0x66000000),
+                            blurRadius: 4,
+                            offset: Offset(0, 1),
+                          ),
+                        ]
+                      : null,
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

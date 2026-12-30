@@ -84,8 +84,17 @@ Iterable<WorkRecommendationModel> workRadarArticles(
 
 class WorkRadarTopicPicker extends ConsumerWidget {
   final List<WorkRadarTopicArticles> groups;
+  final bool compactGlassCapsule;
+  final VoidCallback? onOpenManageTopics;
 
-  const WorkRadarTopicPicker({super.key, required this.groups});
+  static const String _manageTopicsActionValue = '__readerq_manage_topics__';
+
+  const WorkRadarTopicPicker({
+    super.key,
+    required this.groups,
+    this.compactGlassCapsule = false,
+    this.onOpenManageTopics,
+  });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -96,14 +105,48 @@ class WorkRadarTopicPicker extends ConsumerWidget {
     );
     final currentGroup =
         groups.where((group) => group.topic.id == current).firstOrNull;
+    final labelText = currentGroup?.topic.title ?? '全部课题';
+    final pillContent = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(
+          child: Text(
+            labelText,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: compactGlassCapsule ? 11.5 : 12,
+              fontWeight:
+                  compactGlassCapsule ? FontWeight.w600 : FontWeight.w700,
+              color: compactGlassCapsule
+                  ? const Color(0xFFFCFBF9)
+                  : palette.textPrimary,
+            ),
+          ),
+        ),
+        const SizedBox(width: 4),
+        Icon(
+          LucideIcons.chevronDown,
+          size: compactGlassCapsule ? 13 : 14,
+          color:
+              compactGlassCapsule ? const Color(0xFFEAE4DC) : palette.accent,
+        ),
+      ],
+    );
+
     return PopupMenuButton<String>(
       key: const ValueKey('work_radar_topic_picker'),
       tooltip: '切换课题',
       position: PopupMenuPosition.under,
       initialValue: current ?? '',
-      onSelected: (id) =>
-          ref.read(workRadarTopicIdProvider.notifier).state =
-              id.isEmpty ? null : id,
+      onSelected: (id) {
+        if (id == _manageTopicsActionValue) {
+          onOpenManageTopics?.call();
+          return;
+        }
+        ref.read(workRadarTopicIdProvider.notifier).state =
+            id.isEmpty ? null : id;
+      },
       itemBuilder: (context) => [
         CheckedPopupMenuItem(
           value: '',
@@ -116,34 +159,43 @@ class WorkRadarTopicPicker extends ConsumerWidget {
             checked: current == group.topic.id,
             child: Text(group.topic.title),
           ),
-      ],
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        decoration: BoxDecoration(
-          color: palette.surfaceElevated,
-          border: Border.all(color: palette.border),
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Flexible(
-              child: Text(
-                currentGroup?.topic.title ?? '全部课题',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                  color: palette.textPrimary,
+        if (onOpenManageTopics != null) ...[
+          const PopupMenuDivider(height: 8),
+          PopupMenuItem<String>(
+            value: _manageTopicsActionValue,
+            child: Row(
+              children: [
+                Icon(
+                  LucideIcons.slidersHorizontal,
+                  size: 14,
+                  color: palette.accent,
                 ),
-              ),
+                const SizedBox(width: 8),
+                Text('管理课题 (${groups.length})'),
+              ],
             ),
-            const SizedBox(width: 5),
-            Icon(LucideIcons.chevronDown, size: 14, color: palette.accent),
-          ],
-        ),
-      ),
+          ),
+        ],
+      ],
+      child: compactGlassCapsule
+          ? ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 136),
+              child: HomeDarkGlassCapsule(
+                palette: palette,
+                glassEnabled: true,
+                child: pillContent,
+              ),
+            )
+          : Container(
+              constraints: const BoxConstraints(minHeight: 28),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(
+                color: palette.surfaceElevated,
+                border: Border.all(color: palette.border),
+                borderRadius: BorderRadius.circular(kHomePillCornerRadius),
+              ),
+              child: pillContent,
+            ),
     );
   }
 }
@@ -834,10 +886,12 @@ class _WorkTopicsBoardDialogState
 /// Editorial Research & Work Radar Strip displayed in `HomeFeedView` (`读客日报`).
 class WorkRadarHomeStrip extends ConsumerStatefulWidget {
   final ValueChanged<DocumentMeta> onOpenDocument;
+  final double horizontalPad;
 
   const WorkRadarHomeStrip({
     super.key,
     required this.onOpenDocument,
+    this.horizontalPad = 16.0,
   });
 
   @override
@@ -845,7 +899,16 @@ class WorkRadarHomeStrip extends ConsumerStatefulWidget {
 }
 
 class _WorkRadarHomeStripState extends ConsumerState<WorkRadarHomeStrip> {
+  final PageController _pageController = PageController();
   bool _didIdleAutoCheck = false;
+  int _activePage = 0;
+  String? _lastTopicId;
+
+  @override
+  void dispose() {
+    _pageController.dispose();
+    super.dispose();
+  }
 
   Future<void> _silentIdleRefresh() async {
     try {
@@ -856,6 +919,91 @@ class _WorkRadarHomeStripState extends ConsumerState<WorkRadarHomeStrip> {
       await task.result;
       if (mounted) ref.invalidate(workRadarRecommendationsProvider);
     } catch (_) {}
+  }
+
+  Widget _buildRecommendationCard(
+    WorkRecommendationModel r,
+    ReaderPalette palette,
+  ) {
+    final cardRadius = BorderRadius.circular(kHomeCardCornerRadius);
+    return FrostedGlassSurface(
+      palette: palette,
+      blurSigma: 20,
+      opacityBoost: 0.04,
+      borderRadius: cardRadius,
+      child: InkWell(
+        borderRadius: cardRadius,
+        onTap: () {
+          ref.read(workRadarTopicIdProvider.notifier).state = r.matchedTopicId;
+          widget.onOpenDocument(r.document);
+        },
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF10B981).withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(kHomePillCornerRadius),
+                    ),
+                    child: Text(
+                      '${r.score}%',
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFF059669),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      r.matchedTopicTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: palette.accent,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                r.document.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  height: 1.28,
+                  color: palette.textPrimary,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                r.reason,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.8,
+                  color: palette.textSecondary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -877,209 +1025,182 @@ class _WorkRadarHomeStripState extends ConsumerState<WorkRadarHomeStrip> {
     final topicId =
         activeWorkRadarTopicId(groups, ref.watch(workRadarTopicIdProvider));
     final recommendations = workRadarArticles(groups, topicId).take(6).toList();
+    if (topicId != _lastTopicId) {
+      _lastTopicId = topicId;
+      _activePage = 0;
+      if (_pageController.hasClients) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _pageController.hasClients) {
+            _pageController.jumpToPage(0);
+          }
+        });
+      }
+    } else if (recommendations.isNotEmpty &&
+        _activePage >= recommendations.length) {
+      _activePage = 0;
+    }
+    final safeActivePage = recommendations.isEmpty
+        ? 0
+        : _activePage.clamp(0, recommendations.length - 1);
     final glassEnabled = MasterpieceGlassScope.isActive(context);
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 10),
+      padding: const EdgeInsets.only(top: 6, bottom: 14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4),
+            padding: EdgeInsets.symmetric(horizontal: widget.horizontalPad),
             child: Row(
               children: [
                 Expanded(
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: Container(
-                      padding: glassEnabled
-                          ? const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 4,
-                            )
-                          : EdgeInsets.zero,
-                      decoration: glassEnabled
-                          ? BoxDecoration(
-                              color: palette.glassFill(0.86),
-                              borderRadius: BorderRadius.circular(999),
-                            )
-                          : null,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            LucideIcons.target,
-                            size: 14,
-                            color: palette.accent,
-                          ),
-                          const SizedBox(width: 6),
-                          Flexible(
-                            child: Text(
-                              '课题严选 · ${recommendations.length} 篇高共鸣待读',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w800,
-                                color: palette.textPrimary,
-                              ),
-                            ),
-                          ),
-                        ],
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '课题严选',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: -0.2,
+                          color: glassEnabled
+                              ? const Color(0xFFFCFBF9)
+                              : palette.textPrimary,
+                          shadows: glassEnabled
+                              ? MasterpieceExhibitionHeader.ivoryShadow
+                              : null,
+                        ),
                       ),
-                    ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          '· ${recommendations.length} 篇',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: glassEnabled
+                                ? const Color(0xFFEAE4DC)
+                                : palette.textSecondary,
+                            shadows: glassEnabled
+                                ? MasterpieceExhibitionHeader.ivoryShadow
+                                : null,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(width: 8),
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => showWorkTopicsBoardDialog(context),
-                  child: Container(
-                    padding: glassEnabled
-                        ? const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 4,
-                          )
-                        : const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 2,
-                          ),
-                    decoration: glassEnabled
-                        ? BoxDecoration(
-                            color: palette.glassFill(0.86),
-                            borderRadius: BorderRadius.circular(999),
-                          )
-                        : null,
-                    child: Text(
-                      '管理课题 (${groups.length}) ›',
-                      style: TextStyle(
-                        fontSize: 11.8,
-                        fontWeight: FontWeight.w700,
-                        color: palette.accent,
-                      ),
-                    ),
-                  ),
+                const SizedBox(width: 10),
+                WorkRadarTopicPicker(
+                  groups: groups,
+                  compactGlassCapsule: glassEnabled,
+                  onOpenManageTopics: () => showWorkTopicsBoardDialog(context),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 8),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            child: WorkRadarTopicPicker(groups: groups),
-          ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 10),
           if (recommendations.isEmpty)
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
-              child: Container(
-                padding: glassEnabled
-                    ? const EdgeInsets.symmetric(horizontal: 10, vertical: 5)
-                    : EdgeInsets.zero,
-                decoration: glassEnabled
-                    ? BoxDecoration(
-                        color: palette.glassFill(0.86),
-                        borderRadius: BorderRadius.circular(999),
-                      )
-                    : null,
-                child: Text(
-                  '此课题暂无严选待读文章',
-                  style: TextStyle(fontSize: 12, color: palette.textSecondary),
+              padding: EdgeInsets.symmetric(
+                horizontal: widget.horizontalPad,
+                vertical: 6,
+              ),
+              child: Text(
+                '此课题暂无严选待读文章',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: glassEnabled
+                      ? const Color(0xFFEAE4DC)
+                      : palette.textSecondary,
+                  shadows: glassEnabled
+                      ? MasterpieceExhibitionHeader.ivoryShadow
+                      : null,
                 ),
               ),
             )
           else
-            SizedBox(
-              height: 106,
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                itemCount: recommendations.length,
-                separatorBuilder: (_, __) => const SizedBox(width: 10),
-                itemBuilder: (context, idx) {
-                  final r = recommendations[idx];
-                  return SizedBox(
-                    width: 248,
-                    child: FrostedGlassSurface(
-                      palette: palette,
-                      blurSigma: 20,
-                      opacityBoost: 0.04,
-                      borderRadius: BorderRadius.circular(14),
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(14),
-                        onTap: () {
-                          ref.read(workRadarTopicIdProvider.notifier).state =
-                              r.matchedTopicId;
-                          widget.onOpenDocument(r.document);
-                        },
-                        child: Padding(
-                          padding: const EdgeInsets.all(11),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 6, vertical: 1.5),
-                                    decoration: BoxDecoration(
-                                      color: const Color(0xFF10B981)
-                                          .withValues(alpha: 0.16),
-                                      borderRadius: BorderRadius.circular(6),
-                                    ),
-                                    child: Text(
-                                      '${r.score}%',
-                                      style: const TextStyle(
-                                        fontSize: 10.5,
-                                        fontWeight: FontWeight.w800,
-                                        color: Color(0xFF059669),
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Expanded(
-                                    child: Text(
-                                      r.matchedTopicTitle,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w600,
-                                        color: palette.accent,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 5),
-                              Text(
-                                r.document.title,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 12.8,
-                                  fontWeight: FontWeight.w700,
-                                  height: 1.28,
-                                  color: palette.textPrimary,
-                                ),
-                              ),
-                              const Spacer(),
-                              Text(
-                                r.reason,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 10.8,
-                                  color: palette.textSecondary,
-                                ),
-                              ),
-                            ],
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final isNarrowPane = constraints.maxWidth < 560;
+                if (isNarrowPane) {
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        height: 112,
+                        child: PageView.builder(
+                          key: const ValueKey('work_radar_narrow_pager'),
+                          controller: _pageController,
+                          physics: const BouncingScrollPhysics(),
+                          itemCount: recommendations.length,
+                          onPageChanged: (idx) {
+                            if (_activePage != idx) {
+                              setState(() => _activePage = idx);
+                            }
+                          },
+                          itemBuilder: (context, idx) => Padding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: widget.horizontalPad,
+                            ),
+                            child: _buildRecommendationCard(
+                              recommendations[idx],
+                              palette,
+                            ),
                           ),
                         ),
                       ),
-                    ),
+                      if (recommendations.length > 1) ...[
+                        const SizedBox(height: 8),
+                        Center(
+                          child: HomeCarouselPageIndicator(
+                            key: const ValueKey('work_radar_page_indicator'),
+                            count: recommendations.length,
+                            activeIndex: safeActivePage,
+                            palette: palette,
+                            glassEnabled: glassEnabled,
+                            onSelectPage: (idx) {
+                              if (_pageController.hasClients) {
+                                _pageController.animateToPage(
+                                  idx,
+                                  duration: const Duration(milliseconds: 260),
+                                  curve: Curves.easeOutCubic,
+                                );
+                              }
+                            },
+                          ),
+                        ),
+                      ],
+                    ],
                   );
-                },
-              ),
+                }
+
+                return SizedBox(
+                  height: 110,
+                  child: HorizontalEdgeFadeMask(
+                    leftFadeWidth: 24,
+                    rightFadeWidth: 52,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      physics: const BouncingScrollPhysics(),
+                      padding: EdgeInsets.symmetric(
+                        horizontal: widget.horizontalPad,
+                      ),
+                      itemCount: recommendations.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 12),
+                      itemBuilder: (context, idx) => SizedBox(
+                        width: 268,
+                        child: _buildRecommendationCard(
+                          recommendations[idx],
+                          palette,
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
             ),
         ],
       ),
