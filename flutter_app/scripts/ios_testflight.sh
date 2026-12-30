@@ -23,7 +23,7 @@ MODE="upload"          # upload | archive-only | export-ipa | open-organizer
 BUMP_MODE="auto"       # auto | yes | no
 CUSTOM_BUILD_NUMBER=""
 SKIP_POD_CHECK="false"
-ENABLE_CARPLAY="false"
+ENABLE_CARPLAY="true"
 
 usage() {
   cat <<'EOF'
@@ -37,7 +37,8 @@ usage() {
   --bump                   强制递增 pubspec.yaml 中的 Build 号（+1）
   --no-bump                跳过 Build 号自增（适合上传重试）
   --build-number <N>       显式指定本次 Build 号（纯数字，例如 20010）
-  --enable-carplay         启用 CarPlay Entitlement 与 Scene Manifest（仅在 Apple 获批后开启）
+  --enable-carplay         启用 CarPlay Entitlement 与 Scene Manifest（默认已开启）
+  --disable-carplay        临时禁用 CarPlay Entitlement 与 Scene Manifest
   --skip-pod-check         跳过 CocoaPods 目录存在性检查
   -h, --help               显示本帮助信息
 
@@ -107,6 +108,10 @@ while [[ $# -gt 0 ]]; do
       ENABLE_CARPLAY="true"
       shift
       ;;
+    --disable-carplay)
+      ENABLE_CARPLAY="false"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -168,13 +173,15 @@ if [[ -f "$ENV_LOCAL" ]]; then
   source "$ENV_LOCAL"
 fi
 
-if [[ "${ENABLE_CARPLAY_ENTITLEMENT:-false}" == "true" || "${ENABLE_CARPLAY_ENTITLEMENT:-0}" == "1" ]]; then
+if [[ "${ENABLE_CARPLAY_ENTITLEMENT:-}" == "false" || "${ENABLE_CARPLAY_ENTITLEMENT:-}" == "0" ]]; then
+  ENABLE_CARPLAY="false"
+elif [[ "${ENABLE_CARPLAY_ENTITLEMENT:-}" == "true" || "${ENABLE_CARPLAY_ENTITLEMENT:-}" == "1" ]]; then
   ENABLE_CARPLAY="true"
 fi
 if [[ "$ENABLE_CARPLAY" == "true" ]]; then
-  log_ok "已启用 CarPlay Audio Entitlement 与 Scene Manifest（请确保 Provisioning Profile 已获批）"
+  log_ok "已启用 CarPlay Audio Entitlement 与 Scene Manifest（默认开启）"
 else
-  log_ok "CarPlay 真机/TestFlight 开关保持关闭（避免未获批前触发 ITMS 拒收）"
+  log_ok "已按参数临时关闭 CarPlay Entitlement 与 Scene Manifest"
 fi
 
 if [[ -n "$ASC_KEY_PATH" ]]; then
@@ -285,9 +292,10 @@ log_ok "构建日志路径: $ARCHIVE_LOG"
 
 CARPLAY_BUILD_ARGS=()
 if [[ "$ENABLE_CARPLAY" == "true" ]]; then
+  # Runner/Runner.entitlements 已默认包含 com.apple.developer.carplay-audio；
+  # 不要在此覆写全局 CODE_SIGN_ENTITLEMENTS，以免误覆盖 ReaderQNewspaperWidget 扩展的 entitlements。
   CARPLAY_BUILD_ARGS+=(
     READERQ_ENABLE_CARPLAY=1
-    CODE_SIGN_ENTITLEMENTS=Runner/Runner-CarPlay.entitlements
   )
 else
   CARPLAY_BUILD_ARGS+=(
