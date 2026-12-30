@@ -54,6 +54,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var latestStatus: DaemonStatus?
     private var lastPollError: String?
     private var lastHeartbeatFeedback: String?
+    private var renderedIconCache: [String: NSImage] = [:]
+
+    private lazy var baseAppIconTrimmed: NSImage? = {
+        let sourceImage: NSImage? = {
+            if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+               let img = NSImage(contentsOf: url) {
+                return img
+            }
+            return NSApp.applicationIconImage
+        }()
+        guard let src = sourceImage else { return nil }
+
+        let size = 128
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: size,
+            pixelsHigh: size,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return src }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        src.draw(
+            in: NSRect(x: 0, y: 0, width: size, height: size),
+            from: .zero,
+            operation: .sourceOver,
+            fraction: 1.0
+        )
+        NSGraphicsContext.restoreGraphicsState()
+
+        var minX = size, minY = size, maxX = -1, maxY = -1
+        for y in 0..<size {
+            for x in 0..<size {
+                if let c = rep.colorAt(x: x, y: y), c.alphaComponent > 0.06 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+        guard maxX >= minX, maxY >= minY, let cg = rep.cgImage else { return src }
+        let cropRect = CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
+        guard let cropped = cg.cropping(to: cropRect) else { return src }
+        return NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
+    }()
 
     private lazy var localSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -515,15 +567,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func makeBrandedMenuBarIcon(badgeColor: NSColor, cacheKey: String) -> NSImage? {
+        guard let baseIcon = baseAppIconTrimmed else { return nil }
+        if let cached = renderedIconCache[cacheKey] {
+            return cached
+        }
+        let size = NSSize(width: 18, height: 18)
+        let img = NSImage(size: size, flipped: false) { _ in
+            baseIcon.draw(
+                in: NSRect(x: 0.5, y: 0.5, width: 17, height: 17),
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1.0
+            )
+            let outerDiameter: CGFloat = 7.2
+            let outerRect = NSRect(x: 10.6, y: 0.4, width: outerDiameter, height: outerDiameter)
+            NSColor.black.withAlphaComponent(0.75).setFill()
+            NSBezierPath(ovalIn: outerRect).fill()
+
+            let innerDiameter: CGFloat = 5.2
+            let inset = (outerDiameter - innerDiameter) / 2.0
+            let innerRect = outerRect.insetBy(dx: inset, dy: inset)
+            badgeColor.setFill()
+            NSBezierPath(ovalIn: innerRect).fill()
+            return true
+        }
+        img.isTemplate = false
+        renderedIconCache[cacheKey] = img
+        return img
+    }
+
     private func updateStatusIcon(color: NSColor, symbol: String) {
         guard let button = statusItem.button else { return }
-        let baseCfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
-        let colorCfg = NSImage.SymbolConfiguration(paletteColors: [color])
-        let cfg = baseCfg.applying(colorCfg)
-        let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "ReaderQ Codex")?
-            .withSymbolConfiguration(cfg)
-        img?.isTemplate = false
-        button.image = img
+        let cacheKey = "\(symbol)-\(color.description)"
+        if let branded = makeBrandedMenuBarIcon(badgeColor: color, cacheKey: cacheKey) {
+            button.image = branded
+        } else {
+            let baseCfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+            let colorCfg = NSImage.SymbolConfiguration(paletteColors: [color])
+            let cfg = baseCfg.applying(colorCfg)
+            let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "ReaderQ Codex")?
+                .withSymbolConfiguration(cfg)
+            img?.isTemplate = false
+            button.image = img
+        }
         button.toolTip = latestStatus.map {
             "ReaderQ Codex 网关 · 端口 \($0.port) · 已完成 \($0.completed_jobs) 个任务"
         } ?? "ReaderQ Codex 网关"
