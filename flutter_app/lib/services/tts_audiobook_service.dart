@@ -373,6 +373,75 @@ class TtsSmartNarratorSanitizer {
   }
 }
 
+class TtsQueueEntry {
+  final String id;
+  final String title;
+  final String author;
+  final String siteName;
+  final bool hasBlog;
+  final double readingProgress;
+  final String imageUrl;
+  final String sourceUrl;
+  final String preferredSourceMode; // 'smart' | 'blog' | 'reader'
+
+  const TtsQueueEntry({
+    required this.id,
+    required this.title,
+    this.author = '',
+    this.siteName = '',
+    this.hasBlog = false,
+    this.readingProgress = 0.0,
+    this.imageUrl = '',
+    this.sourceUrl = '',
+    this.preferredSourceMode = 'smart',
+  });
+
+  factory TtsQueueEntry.fromMap(
+    Map<dynamic, dynamic> map, {
+    String preferredSourceMode = 'smart',
+  }) {
+    return TtsQueueEntry(
+      id: (map['id'] ?? '').toString(),
+      title: (map['title'] ?? '').toString(),
+      author: (map['author'] ?? '').toString(),
+      siteName: (map['site_name'] ?? '').toString(),
+      hasBlog: map['has_blog'] == true || map['has_blog'] == 1,
+      readingProgress: (map['reading_progress'] as num?)?.toDouble() ?? 0.0,
+      imageUrl: (map['image_url'] ?? '').toString(),
+      sourceUrl: (map['source_url'] ?? '').toString(),
+      preferredSourceMode: preferredSourceMode,
+    );
+  }
+
+  TtsQueueEntry copyWith({double? readingProgress}) {
+    return TtsQueueEntry(
+      id: id,
+      title: title,
+      author: author,
+      siteName: siteName,
+      hasBlog: hasBlog,
+      readingProgress: readingProgress ?? this.readingProgress,
+      imageUrl: imageUrl,
+      sourceUrl: sourceUrl,
+      preferredSourceMode: preferredSourceMode,
+    );
+  }
+
+  Map<String, dynamic> toMap() {
+    return {
+      'id': id,
+      'title': title,
+      'author': author,
+      'site_name': siteName,
+      'has_blog': hasBlog,
+      'reading_progress': readingProgress,
+      'image_url': imageUrl,
+      'source_url': sourceUrl,
+      'preferred_source_mode': preferredSourceMode,
+    };
+  }
+}
+
 class TtsPlaybackState {
   final String? documentId;
   final String? documentTitle;
@@ -387,6 +456,9 @@ class TtsPlaybackState {
   final String activeProvider;
   final String activeVoice;
   final bool usingOfflineFallback;
+  final bool canToggleSourceMode;
+  final int queueIndex;
+  final int queueLength;
 
   const TtsPlaybackState({
     this.documentId,
@@ -402,9 +474,16 @@ class TtsPlaybackState {
     this.activeProvider = 'edge',
     this.activeVoice = 'zh-CN-XiaoxiaoNeural',
     this.usingOfflineFallback = false,
+    this.canToggleSourceMode = false,
+    this.queueIndex = -1,
+    this.queueLength = 0,
   });
 
   bool get isActive => isPlaying || isPaused || isBuffering;
+
+  bool get hasNextInQueue => queueIndex >= 0 && queueIndex + 1 < queueLength;
+
+  bool get hasPreviousInQueue => queueIndex > 0;
 
   String get voiceBadgeText =>
       TtsVoiceCatalog.displayVoiceName(activeProvider, activeVoice);
@@ -423,6 +502,9 @@ class TtsPlaybackState {
     String? activeProvider,
     String? activeVoice,
     bool? usingOfflineFallback,
+    bool? canToggleSourceMode,
+    int? queueIndex,
+    int? queueLength,
   }) {
     return TtsPlaybackState(
       documentId: documentId ?? this.documentId,
@@ -438,6 +520,9 @@ class TtsPlaybackState {
       activeProvider: activeProvider ?? this.activeProvider,
       activeVoice: activeVoice ?? this.activeVoice,
       usingOfflineFallback: usingOfflineFallback ?? this.usingOfflineFallback,
+      canToggleSourceMode: canToggleSourceMode ?? this.canToggleSourceMode,
+      queueIndex: queueIndex ?? this.queueIndex,
+      queueLength: queueLength ?? this.queueLength,
     );
   }
 }
@@ -457,12 +542,26 @@ typedef _SynthesizedChunkAudio = ({
 /// - Native iOS/macOS `MPNowPlayingInfoCenter` & `MPRemoteCommandCenter` (Lock Screen, Dynamic Island & AirPods)
 class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
   final Future<void> Function(Map<String, String> updates)? onPersistSettings;
+  final Future<void> Function(String docId, double progress)?
+      onPersistReadingProgress;
+  final Future<DocumentFull?> Function(String docId)? onLoadDocumentById;
 
-  TtsAudiobookController({this.onPersistSettings})
-      : super(const TtsPlaybackState());
+  TtsAudiobookController({
+    this.onPersistSettings,
+    this.onPersistReadingProgress,
+    this.onLoadDocumentById,
+  }) : super(const TtsPlaybackState());
 
   static const MethodChannel _nowPlayingChannel =
       MethodChannel('ai.qiuyang.readerq/now_playing');
+  static const List<double> _speedCycleSteps = [
+    1.0,
+    1.25,
+    1.5,
+    1.75,
+    2.0,
+    0.75,
+  ];
 
   AudioPlayer? _audioPlayer;
   AudioPlayer? _previewPlayer;
@@ -484,6 +583,21 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
   String? _activeDocCoverUrl;
   String? _activeDocSourceUrl;
   bool _nativePlayerPausedMidChunk = false;
+
+  DocumentFull? _activeDoc;
+  List<TtsQueueEntry> _playlistQueue = const [];
+  int _playlistIndex = -1;
+  bool _autoAdvanceQueue = false;
+  bool _persistProgress = true;
+  String? _lastReportedDocId;
+  double _lastReportedProgress = -1.0;
+
+  List<TtsQueueEntry> get playlistQueue => List.unmodifiable(_playlistQueue);
+  int get playlistIndex => _playlistIndex;
+  List<TtsQueueEntry> get upNextQueue =>
+      (_playlistIndex >= 0 && _playlistIndex + 1 < _playlistQueue.length)
+          ? List.unmodifiable(_playlistQueue.sublist(_playlistIndex + 1))
+          : const [];
 
   List<({int blockIdx, String utterance})> _queue = const [];
   List<double> _chunkEstSecs = const [];
@@ -637,6 +751,23 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
               if (pos != null) {
                 await seekToArticleSecond(pos);
               }
+              break;
+            case 'setRate':
+              final rate = (args is Map)
+                  ? (args['rate'] as num?)?.toDouble()
+                  : null;
+              if (rate != null) {
+                await setSpeed(rate);
+              }
+              break;
+            case 'cycleSpeed':
+              await cycleSpeed();
+              break;
+            case 'nextArticle':
+              await playNextInQueue();
+              break;
+            case 'toggleSourceMode':
+              await toggleSourceMode();
               break;
           }
           return null;
@@ -924,11 +1055,69 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
     }
   }
 
+  void _rebuildTimelineAnchors(List<({int blockIdx, String utterance})> q) {
+    final estList = <double>[];
+    final startList = <double>[];
+    double cumulative = 0.0;
+    for (final chunk in q) {
+      startList.add(cumulative);
+      final est = (chunk.utterance.length / 4.2).clamp(2.2, 120.0);
+      estList.add(est);
+      cumulative += est;
+    }
+    _chunkEstSecs = estList;
+    _chunkStartSecs = startList;
+    _totalArticleDurationSec = cumulative < 5.0 ? 5.0 : cumulative;
+  }
+
+  void _reportListeningProgress({bool force = false, bool completed = false}) {
+    if (!_persistProgress) return;
+    final docId = value.documentId;
+    if (docId == null || docId.isEmpty || _queue.isEmpty) return;
+
+    final double progress;
+    if (completed) {
+      progress = 1.0;
+    } else if (_queueCursor <= 0) {
+      progress = 0.0;
+    } else {
+      progress = ((_queueCursor + 1) / _queue.length).clamp(0.0, 0.99);
+    }
+
+    if (!force &&
+        _lastReportedDocId == docId &&
+        (progress - _lastReportedProgress).abs() < 0.03) {
+      return;
+    }
+
+    _lastReportedDocId = docId;
+    _lastReportedProgress = progress;
+
+    if (_playlistIndex >= 0 &&
+        _playlistIndex < _playlistQueue.length &&
+        _playlistQueue[_playlistIndex].id == docId) {
+      final updated = List<TtsQueueEntry>.from(_playlistQueue);
+      updated[_playlistIndex] =
+          updated[_playlistIndex].copyWith(readingProgress: progress);
+      _playlistQueue = updated;
+    }
+
+    final cb = onPersistReadingProgress;
+    if (cb != null) {
+      unawaited(cb(docId, progress).catchError((_) {}));
+    }
+  }
+
   Future<void> startDocument(
     DocumentFull doc, {
     int startBlockIndex = 0,
     double? speed,
     String sourceMode = 'reader',
+    double? resumeProgress,
+    List<TtsQueueEntry>? playlistQueue,
+    int? playlistIndex,
+    bool autoAdvanceQueue = false,
+    bool persistProgress = true,
   }) async {
     await _ensureInit();
     _utteranceEpoch++;
@@ -942,6 +1131,24 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
 
     final q = TtsSmartNarratorSanitizer.buildNaturalQueue(activeBlocks);
     if (q.isEmpty) return;
+
+    if (playlistQueue != null) {
+      _playlistQueue = List<TtsQueueEntry>.from(playlistQueue);
+      _playlistIndex = (playlistIndex ??
+              _playlistQueue.indexWhere((e) => e.id == doc.meta.id))
+          .clamp(-1, _playlistQueue.length - 1);
+      _autoAdvanceQueue = autoAdvanceQueue;
+    } else if (_playlistQueue.isEmpty ||
+        !_playlistQueue.any((e) => e.id == doc.meta.id)) {
+      _playlistQueue = const [];
+      _playlistIndex = -1;
+      _autoAdvanceQueue = false;
+    }
+
+    _activeDoc = doc;
+    _persistProgress = persistProgress;
+    _lastReportedDocId = null;
+    _lastReportedProgress = -1.0;
 
     // Resolve cover image URL: `meta.imageUrl` -> fallback to 1st `http` image block in article!
     String? coverUrl = doc.meta.imageUrl?.trim();
@@ -958,25 +1165,23 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
     _activeDocCoverUrl = coverUrl;
     _activeDocSourceUrl = doc.meta.sourceUrl ?? doc.meta.url;
 
-    // Precompute full-article continuous timeline anchors (~4.2 chars/sec at 1.0x)
-    final estList = <double>[];
-    final startList = <double>[];
-    double cumulative = 0.0;
-    for (final chunk in q) {
-      startList.add(cumulative);
-      final est = (chunk.utterance.length / 4.2).clamp(2.2, 120.0);
-      estList.add(est);
-      cumulative += est;
-    }
-    _chunkEstSecs = estList;
-    _chunkStartSecs = startList;
-    _totalArticleDurationSec = cumulative < 5.0 ? 5.0 : cumulative;
+    _rebuildTimelineAnchors(q);
 
     _queue = q;
-    _queueCursor = q.indexWhere((e) => e.blockIdx >= startBlockIndex);
-    if (_queueCursor < 0) _queueCursor = 0;
+    if (startBlockIndex == 0 &&
+        resumeProgress != null &&
+        resumeProgress > 0.02 &&
+        resumeProgress < 0.96 &&
+        q.length > 1) {
+      _queueCursor =
+          (resumeProgress * (q.length - 1)).round().clamp(0, q.length - 1);
+    } else {
+      _queueCursor = q.indexWhere((e) => e.blockIdx >= startBlockIndex);
+      if (_queueCursor < 0) _queueCursor = 0;
+    }
 
     final rate = (speed ?? value.speed).clamp(0.75, 2.0);
+    final canToggle = doc.blocks.isNotEmpty && doc.blogBlocks.isNotEmpty;
     value = TtsPlaybackState(
       documentId: doc.meta.id,
       documentTitle: doc.meta.title,
@@ -992,8 +1197,145 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
       activeVoice: _configuredVoice,
       usingOfflineFallback:
           _configuredProvider == 'system_offline' || _configuredProvider == 'system',
+      canToggleSourceMode: canToggle,
+      queueIndex: _playlistIndex,
+      queueLength: _playlistQueue.length,
     );
     await _speakCurrent();
+  }
+
+  String _resolveSourceModeForEntry(TtsQueueEntry entry, DocumentFull doc) {
+    final hasBlog = doc.blogBlocks.isNotEmpty;
+    final hasBody = doc.blocks.isNotEmpty;
+    return switch (entry.preferredSourceMode) {
+      'blog' => hasBlog ? 'blog' : 'reader',
+      'reader' => hasBody ? 'reader' : (hasBlog ? 'blog' : 'reader'),
+      _ => hasBlog ? 'blog' : 'reader',
+    };
+  }
+
+  Future<bool> playFromPlaylist({
+    required List<TtsQueueEntry> queue,
+    required int index,
+    bool autoAdvance = true,
+  }) async {
+    if (queue.isEmpty || index < 0 || index >= queue.length) return false;
+    _playlistQueue = List<TtsQueueEntry>.from(queue);
+    _autoAdvanceQueue = autoAdvance;
+    return playQueueIndex(index);
+  }
+
+  Future<bool> playQueueIndex(
+    int index, {
+    bool skipForwardOnError = true,
+  }) async {
+    final loader = onLoadDocumentById;
+    if (loader == null || _playlistQueue.isEmpty) return false;
+    if (index < 0 || index >= _playlistQueue.length) return false;
+
+    final maxAttempts = skipForwardOnError ? 4 : 1;
+    var cursor = index;
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
+      if (cursor < 0 || cursor >= _playlistQueue.length) break;
+      final entry = _playlistQueue[cursor];
+      try {
+        final doc = await loader(entry.id);
+        if (doc != null) {
+          final mode = _resolveSourceModeForEntry(entry, doc);
+          final blocks = mode == 'blog' ? doc.blogBlocks : doc.blocks;
+          final queue = TtsSmartNarratorSanitizer.buildNaturalQueue(blocks);
+          if (queue.isNotEmpty) {
+            final resume = entry.readingProgress > 0.02 &&
+                    entry.readingProgress < 0.96
+                ? entry.readingProgress
+                : (doc.meta.readingProgress > 0.02 &&
+                        doc.meta.readingProgress < 0.96
+                    ? doc.meta.readingProgress
+                    : null);
+            await startDocument(
+              doc,
+              sourceMode: mode,
+              resumeProgress: resume,
+              playlistQueue: _playlistQueue,
+              playlistIndex: cursor,
+              autoAdvanceQueue: _autoAdvanceQueue,
+            );
+            return true;
+          }
+        }
+      } catch (_) {}
+      if (!skipForwardOnError) break;
+      cursor++;
+    }
+    return false;
+  }
+
+  Future<bool> playNextInQueue() async {
+    if (!value.hasNextInQueue) return false;
+    _reportListeningProgress(force: true);
+    final ok = await playQueueIndex(_playlistIndex + 1);
+    if (!ok) {
+      await stop();
+    }
+    return ok;
+  }
+
+  Future<bool> playPreviousInQueue() async {
+    if (!value.hasPreviousInQueue) return false;
+    _reportListeningProgress(force: true);
+    return playQueueIndex(_playlistIndex - 1, skipForwardOnError: false);
+  }
+
+  Future<bool> toggleSourceMode() async {
+    final doc = _activeDoc;
+    if (doc == null || !value.canToggleSourceMode || !value.isActive) {
+      return false;
+    }
+    final nextMode = value.sourceMode == 'blog' ? 'reader' : 'blog';
+    final nextBlocks = nextMode == 'blog' ? doc.blogBlocks : doc.blocks;
+    final nextQueue = TtsSmartNarratorSanitizer.buildNaturalQueue(nextBlocks);
+    if (nextQueue.isEmpty) return false;
+
+    final ratio = _queue.length <= 1
+        ? 0.0
+        : (_queueCursor / (_queue.length - 1)).clamp(0.0, 1.0);
+    final wasPaused = value.isPaused;
+
+    _utteranceEpoch++;
+    _cancelPrefetchQueue();
+    await _stopEnginesOnly();
+
+    _queue = nextQueue;
+    _queueCursor =
+        (ratio * (nextQueue.length - 1)).round().clamp(0, nextQueue.length - 1);
+    _rebuildTimelineAnchors(nextQueue);
+
+    value = value.copyWith(
+      sourceMode: nextMode,
+      currentBlockIndex: _queue[_queueCursor].blockIdx,
+      totalBlocks: nextBlocks.length,
+    );
+
+    if (wasPaused) {
+      unawaited(_syncNowPlayingCenter());
+    } else {
+      await _speakCurrent();
+    }
+    return true;
+  }
+
+  Future<double> cycleSpeed() async {
+    final cur = value.speed;
+    int matchIdx = -1;
+    for (var i = 0; i < _speedCycleSteps.length; i++) {
+      if ((_speedCycleSteps[i] - cur).abs() < 0.06) {
+        matchIdx = i;
+        break;
+      }
+    }
+    final next = _speedCycleSteps[(matchIdx + 1) % _speedCycleSteps.length];
+    await setSpeed(next);
+    return next;
   }
 
   Future<void> _speakCurrent() async {
@@ -1021,6 +1363,7 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
       activeProvider: targetProv,
       activeVoice: targetVoice,
     );
+    _reportListeningProgress();
     unawaited(_syncNowPlayingCenter());
 
     if (_isFlutterTestEnv) {
@@ -1106,7 +1449,12 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
       _queueCursor++;
       unawaited(_speakCurrent());
     } else {
-      unawaited(stop());
+      _reportListeningProgress(force: true, completed: true);
+      if (_autoAdvanceQueue && value.hasNextInQueue) {
+        unawaited(playNextInQueue());
+      } else {
+        unawaited(stop());
+      }
     }
   }
 
@@ -1137,6 +1485,7 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
         isPaused: true,
         isBuffering: false,
       );
+      _reportListeningProgress(force: true);
       unawaited(_syncNowPlayingCenter());
     } else {
       if (!_isFlutterTestEnv && !value.usingOfflineFallback) {
@@ -1314,11 +1663,16 @@ class TtsAudiobookController extends ValueNotifier<TtsPlaybackState> {
   }
 
   Future<void> stop() async {
+    _reportListeningProgress(force: true);
     _utteranceEpoch++;
     _cancelPrefetchQueue();
     await _stopEnginesOnly();
     _activeDocCoverUrl = null;
     _activeDocSourceUrl = null;
+    _activeDoc = null;
+    _playlistQueue = const [];
+    _playlistIndex = -1;
+    _autoAdvanceQueue = false;
     value = TtsPlaybackState(
       speed: value.speed,
       activeProvider: _configuredProvider,

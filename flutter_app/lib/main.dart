@@ -24,6 +24,7 @@ class ReaderQApp extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    ref.watch(carPlayBridgeProvider);
     final palette = ref.watch(paletteProvider);
 
     return ShadApp(

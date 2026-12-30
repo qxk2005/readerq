@@ -22,6 +22,7 @@ import WidgetKit
     IcloudKvBridge.shared.configure(messenger: flutterEngine.binaryMessenger)
     NewspaperWidgetBridge.shared.configure(messenger: flutterEngine.binaryMessenger)
     NowPlayingAudioBridge.shared.configure(messenger: flutterEngine.binaryMessenger)
+    CarPlayBridge.shared.configure(messenger: flutterEngine.binaryMessenger)
     MediaSaverBridge.shared.configure(messenger: flutterEngine.binaryMessenger)
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
@@ -31,6 +32,14 @@ import WidgetKit
     configurationForConnecting connectingSceneSession: UISceneSession,
     options: UIScene.ConnectionOptions
   ) -> UISceneConfiguration {
+    if connectingSceneSession.role == .carTemplateApplication {
+      let config = UISceneConfiguration(
+        name: "CarPlay Configuration",
+        sessionRole: connectingSceneSession.role
+      )
+      config.delegateClass = CarPlaySceneDelegate.self
+      return config
+    }
     let config = UISceneConfiguration(
       name: "Default Configuration",
       sessionRole: connectingSceneSession.role
@@ -72,6 +81,9 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     let window = UIWindow(windowScene: windowScene)
 
     if let appDelegate = UIApplication.shared.delegate as? AppDelegate {
+      if appDelegate.flutterEngine.viewController != nil {
+        appDelegate.flutterEngine.viewController = nil
+      }
       let flutterViewController = FlutterViewController(
         engine: appDelegate.flutterEngine,
         nibName: nil,
@@ -1294,6 +1306,8 @@ final class NowPlayingAudioBridge {
   private var channel: FlutterMethodChannel?
   private var commandsRegistered = false
   private var remoteEventsBegun = false
+  private var audioObserversInstalled = false
+  private var wasPlayingBeforeInterruption = false
 
   private let player: AVPlayer = {
     let p = AVPlayer()
@@ -1323,6 +1337,7 @@ final class NowPlayingAudioBridge {
     )
     self.channel = ch
     setupPeriodicObserver()
+    setupAudioSessionObservers()
 
     ch.setMethodCallHandler { [weak self] call, result in
       guard let self = self else {
@@ -1527,6 +1542,65 @@ final class NowPlayingAudioBridge {
     }
   }
 
+  private func setupAudioSessionObservers() {
+    guard !audioObserversInstalled else { return }
+    audioObserversInstalled = true
+    let nc = NotificationCenter.default
+    nc.addObserver(
+      forName: AVAudioSession.interruptionNotification,
+      object: AVAudioSession.sharedInstance(),
+      queue: .main
+    ) { [weak self] note in
+      self?.handleAudioInterruption(note)
+    }
+    nc.addObserver(
+      forName: AVAudioSession.routeChangeNotification,
+      object: AVAudioSession.sharedInstance(),
+      queue: .main
+    ) { [weak self] note in
+      self?.handleAudioRouteChange(note)
+    }
+  }
+
+  private func handleAudioInterruption(_ note: Notification) {
+    guard let info = note.userInfo,
+          let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+          let type = AVAudioSession.InterruptionType(rawValue: rawType) else {
+      return
+    }
+    switch type {
+    case .began:
+      if isCurrentlyPlaying {
+        wasPlayingBeforeInterruption = true
+        pauseLocalAudio()
+        sendRemoteEvent("pause")
+      }
+    case .ended:
+      let rawOpts = (info[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
+      let opts = AVAudioSession.InterruptionOptions(rawValue: rawOpts)
+      let shouldResume = opts.contains(.shouldResume) && wasPlayingBeforeInterruption
+      wasPlayingBeforeInterruption = false
+      if shouldResume {
+        sendRemoteEvent("play")
+      }
+    @unknown default:
+      break
+    }
+  }
+
+  private func handleAudioRouteChange(_ note: Notification) {
+    guard let info = note.userInfo,
+          let rawReason = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+          let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else {
+      return
+    }
+    if reason == .oldDeviceUnavailable && isCurrentlyPlaying {
+      wasPlayingBeforeInterruption = false
+      pauseLocalAudio()
+      sendRemoteEvent("pause")
+    }
+  }
+
   private func ensureRemoteCommandsRegistered() {
     let cc = MPRemoteCommandCenter.shared()
     cc.playCommand.isEnabled = true
@@ -1535,6 +1609,8 @@ final class NowPlayingAudioBridge {
     cc.nextTrackCommand.isEnabled = true
     cc.previousTrackCommand.isEnabled = true
     cc.changePlaybackPositionCommand.isEnabled = true
+    cc.changePlaybackRateCommand.isEnabled = true
+    cc.changePlaybackRateCommand.supportedPlaybackRates = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
     cc.skipForwardCommand.isEnabled = false
     cc.skipBackwardCommand.isEnabled = false
 
@@ -1571,6 +1647,21 @@ final class NowPlayingAudioBridge {
           arguments: [
             "action": "seekPosition",
             "positionSeconds": posEvent.positionTime,
+          ]
+        )
+      }
+      return .success
+    }
+    cc.changePlaybackRateCommand.addTarget { [weak self] event in
+      guard let rateEvent = event as? MPChangePlaybackRateCommandEvent else {
+        return .commandFailed
+      }
+      DispatchQueue.main.async {
+        self?.channel?.invokeMethod(
+          "onRemoteCommand",
+          arguments: [
+            "action": "setRate",
+            "rate": Double(rateEvent.playbackRate),
           ]
         )
       }
@@ -1910,6 +2001,7 @@ final class NowPlayingAudioBridge {
     cc.nextTrackCommand.isEnabled = false
     cc.previousTrackCommand.isEnabled = false
     cc.changePlaybackPositionCommand.isEnabled = false
+    cc.changePlaybackRateCommand.isEnabled = false
   }
 }
 

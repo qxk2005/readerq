@@ -201,8 +201,34 @@ pub struct DocumentQuery {
     pub feed_filter: Option<String>,
     #[serde(default)]
     pub unread_only: Option<bool>,
+    #[serde(default)]
+    pub only_with_blog: Option<bool>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CarPlayCatalogItem {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub site_name: String,
+    pub location: String,
+    pub reading_progress: f64,
+    pub word_count: i64,
+    pub reading_time: String,
+    pub has_body: bool,
+    pub has_blog: bool,
+    pub image_url: String,
+    pub source_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CarPlayCatalogResponse {
+    pub reading: Vec<CarPlayCatalogItem>,
+    pub inbox: Vec<CarPlayCatalogItem>,
+    pub ai_blog: Vec<CarPlayCatalogItem>,
+    pub feeds: Vec<CarPlayCatalogItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

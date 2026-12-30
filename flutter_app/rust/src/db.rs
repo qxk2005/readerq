@@ -4,9 +4,9 @@ use crate::html_ast::{
     parse_markdown_to_blocks, protected_highlight_block_indices, rebuild_blocks_excluding_indices,
 };
 use crate::models::{
-    AppSettings, CleanedBodySpec, DocumentFull, DocumentMeta, DocumentQuery, Highlight,
-    LibraryStats, MigrationReport, RssDirectoryTree, RssFeedGroupNode, RssFeedSourceNode,
-    SubtitleSegment, TagStat,
+    AppSettings, CarPlayCatalogItem, CarPlayCatalogResponse, CleanedBodySpec, DocumentFull,
+    DocumentMeta, DocumentQuery, Highlight, LibraryStats, MigrationReport, RssDirectoryTree,
+    RssFeedGroupNode, RssFeedSourceNode, SubtitleSegment, TagStat,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -1430,6 +1430,10 @@ pub fn query_documents(conn: &Connection, q: &DocumentQuery) -> Result<Vec<Docum
 
     if q.unread_only == Some(true) {
         where_clauses.push("d.reading_progress < 0.85".to_string());
+    }
+
+    if q.only_with_blog == Some(true) {
+        where_clauses.push("d.has_blog = 1".to_string());
     }
 
     let where_sql = where_clauses.join(" AND ");
@@ -3378,6 +3382,107 @@ pub fn migrate_legacy_db(conn: &mut Connection, legacy_path: &Path) -> Result<Mi
     Ok(report)
 }
 
+pub fn get_carplay_catalog(
+    conn: &Connection,
+    limit_per_tab: i64,
+) -> Result<CarPlayCatalogResponse> {
+    let limit = limit_per_tab.clamp(1, 50);
+
+    fn fetch_bucket(conn: &Connection, sql: &str, limit: i64) -> Result<Vec<CarPlayCatalogItem>> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params![limit], |r| {
+            Ok(CarPlayCatalogItem {
+                id: r.get(0)?,
+                title: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                author: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                site_name: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                location: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                reading_progress: r.get::<_, Option<f64>>(5)?.unwrap_or(0.0),
+                word_count: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                reading_time: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                has_body: r.get::<_, i64>(8).unwrap_or(0) != 0,
+                has_blog: r.get::<_, i64>(9).unwrap_or(0) != 0,
+                image_url: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                source_url: r
+                    .get::<_, Option<String>>(11)?
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| r.get::<_, Option<String>>(12).ok().flatten())
+                    .unwrap_or_default(),
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    let cols = "id, title, author, site_name, location, reading_progress,
+                word_count, reading_time, has_body, has_blog, image_url, source_url, url";
+
+    let reading = fetch_bucket(
+        conn,
+        &format!(
+            "SELECT {cols} FROM documents_meta
+             WHERE parent_id IS NULL AND TRIM(COALESCE(title, '')) != ''
+               AND location = 'later'
+             ORDER BY
+               CASE WHEN reading_progress > 0.01 AND reading_progress < 0.98 THEN 0 ELSE 1 END ASC,
+               COALESCE(NULLIF(last_activity_at, ''), NULLIF(saved_at, ''), NULLIF(created_at, ''), '') DESC,
+               id DESC
+             LIMIT ?1"
+        ),
+        limit,
+    )?;
+
+    let inbox = fetch_bucket(
+        conn,
+        &format!(
+            "SELECT {cols} FROM documents_meta
+             WHERE parent_id IS NULL AND TRIM(COALESCE(title, '')) != ''
+               AND location = 'new'
+             ORDER BY
+               COALESCE(NULLIF(saved_at, ''), NULLIF(created_at, ''), NULLIF(last_activity_at, ''), '') DESC,
+               id DESC
+             LIMIT ?1"
+        ),
+        limit,
+    )?;
+
+    let ai_blog = fetch_bucket(
+        conn,
+        &format!(
+            "SELECT {cols} FROM documents_meta
+             WHERE parent_id IS NULL AND TRIM(COALESCE(title, '')) != ''
+               AND has_blog = 1 AND location != 'trash'
+             ORDER BY
+               COALESCE(NULLIF(last_activity_at, ''), NULLIF(updated_at, ''), NULLIF(created_at, ''), '') DESC,
+               id DESC
+             LIMIT ?1"
+        ),
+        limit,
+    )?;
+
+    let feeds = fetch_bucket(
+        conn,
+        &format!(
+            "SELECT {cols} FROM documents_meta
+             WHERE parent_id IS NULL AND TRIM(COALESCE(title, '')) != ''
+               AND location = 'feed'
+             ORDER BY
+               CASE WHEN highlights_count > 0 AND COALESCE(last_highlighted_at, '') != '' THEN 0 ELSE 1 END ASC,
+               CASE WHEN highlights_count > 0 AND COALESCE(last_highlighted_at, '') != '' THEN last_highlighted_at ELSE '' END DESC,
+               COALESCE(NULLIF(published_date, ''), NULLIF(saved_at, ''), NULLIF(created_at, ''), NULLIF(last_activity_at, ''), '') DESC,
+               id DESC
+             LIMIT ?1"
+        ),
+        limit,
+    )?;
+
+    Ok(CarPlayCatalogResponse {
+        reading,
+        inbox,
+        ai_blog,
+        feeds,
+    })
+}
+
 /// Sub-millisecond snapshot builder for the iOS "读客日报 · ReaderQ" NYT-style Home Screen Widget:
 /// Extracts active theme, Readwise token, live counts, up to 6 in-progress articles (`0.02 <= progress < 0.96`),
 /// and up to 10 latest unread articles (deduplicated against in-progress items).
@@ -4118,6 +4223,7 @@ mod rss_tree_tests {
                 only_with_highlights: None,
                 feed_filter: Some("feed::video::andrej karpathy".into()),
                 unread_only: None,
+                only_with_blog: None,
                 limit: Some(50),
                 offset: Some(0),
             },
@@ -4338,6 +4444,196 @@ mod rss_tree_tests {
             )
             .unwrap();
         assert_eq!(doc_mismatch, 0);
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn test_carplay_catalog_and_only_with_blog_filter() {
+        let db_path = std::env::temp_dir().join(format!(
+            "readerq_carplay_test_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        let mut conn = open_db(&db_path).unwrap();
+
+        upsert_documents_batch(
+            &mut conn,
+            &[
+                DocumentInput {
+                    id: "later_unread".into(),
+                    url: Some("https://example.com/l1".into()),
+                    source_url: None,
+                    title: Some("Later Unread".into()),
+                    author: Some("Author A".into()),
+                    source: None,
+                    category: Some("article".into()),
+                    location: Some("later".into()),
+                    site_name: Some("Site A".into()),
+                    word_count: Some(1200),
+                    reading_time: Some("6 min".into()),
+                    created_at: Some("2026-12-20T10:00:00Z".into()),
+                    updated_at: Some("2026-12-20T10:00:00Z".into()),
+                    published_date: None,
+                    saved_at: Some("2026-12-20T10:00:00Z".into()),
+                    summary: None,
+                    notes: None,
+                    image_url: None,
+                    parent_id: None,
+                    reading_progress: Some(0.0),
+                    html_content: Some("<p>body</p>".into()),
+                    blog_markdown: None,
+                    tags: vec![],
+                },
+                DocumentInput {
+                    id: "later_in_progress".into(),
+                    url: Some("https://example.com/l2".into()),
+                    source_url: None,
+                    title: Some("Later In Progress".into()),
+                    author: Some("Author B".into()),
+                    source: None,
+                    category: Some("article".into()),
+                    location: Some("later".into()),
+                    site_name: Some("Site B".into()),
+                    word_count: Some(1800),
+                    reading_time: Some("9 min".into()),
+                    created_at: Some("2026-12-19T10:00:00Z".into()),
+                    updated_at: Some("2026-12-19T10:00:00Z".into()),
+                    published_date: None,
+                    saved_at: Some("2026-12-19T10:00:00Z".into()),
+                    summary: None,
+                    notes: None,
+                    image_url: None,
+                    parent_id: None,
+                    reading_progress: Some(0.42),
+                    html_content: Some("<p>body</p>".into()),
+                    blog_markdown: Some("# Blog".into()),
+                    tags: vec![],
+                },
+                DocumentInput {
+                    id: "inbox_item".into(),
+                    url: Some("https://example.com/n1".into()),
+                    source_url: None,
+                    title: Some("Inbox Article".into()),
+                    author: None,
+                    source: None,
+                    category: Some("article".into()),
+                    location: Some("new".into()),
+                    site_name: None,
+                    word_count: Some(800),
+                    reading_time: None,
+                    created_at: Some("2026-12-21T10:00:00Z".into()),
+                    updated_at: Some("2026-12-21T10:00:00Z".into()),
+                    published_date: None,
+                    saved_at: Some("2026-12-21T10:00:00Z".into()),
+                    summary: None,
+                    notes: None,
+                    image_url: None,
+                    parent_id: None,
+                    reading_progress: Some(0.0),
+                    html_content: None,
+                    blog_markdown: None,
+                    tags: vec![],
+                },
+                DocumentInput {
+                    id: "feed_blog".into(),
+                    url: Some("https://example.com/f1".into()),
+                    source_url: None,
+                    title: Some("Feed Blog".into()),
+                    author: None,
+                    source: None,
+                    category: Some("rss".into()),
+                    location: Some("feed".into()),
+                    site_name: Some("RSS Site".into()),
+                    word_count: Some(900),
+                    reading_time: None,
+                    created_at: Some("2026-12-22T10:00:00Z".into()),
+                    updated_at: Some("2026-12-22T10:00:00Z".into()),
+                    published_date: Some("2026-12-22T10:00:00Z".into()),
+                    saved_at: Some("2026-12-22T10:00:00Z".into()),
+                    summary: None,
+                    notes: None,
+                    image_url: None,
+                    parent_id: None,
+                    reading_progress: Some(0.0),
+                    html_content: Some("<p>feed</p>".into()),
+                    blog_markdown: Some("# Feed Blog".into()),
+                    tags: vec![],
+                },
+                DocumentInput {
+                    id: "trash_blog".into(),
+                    url: Some("https://example.com/t1".into()),
+                    source_url: None,
+                    title: Some("Trashed Blog".into()),
+                    author: None,
+                    source: None,
+                    category: Some("article".into()),
+                    location: Some("trash".into()),
+                    site_name: None,
+                    word_count: Some(500),
+                    reading_time: None,
+                    created_at: Some("2026-12-23T10:00:00Z".into()),
+                    updated_at: Some("2026-12-23T10:00:00Z".into()),
+                    published_date: None,
+                    saved_at: Some("2026-12-23T10:00:00Z".into()),
+                    summary: None,
+                    notes: None,
+                    image_url: None,
+                    parent_id: None,
+                    reading_progress: Some(0.0),
+                    html_content: Some("<p>trash</p>".into()),
+                    blog_markdown: Some("# Trash Blog".into()),
+                    tags: vec![],
+                },
+            ],
+        )
+        .unwrap();
+
+        let catalog = get_carplay_catalog(&conn, 24).unwrap();
+        assert_eq!(catalog.reading.len(), 2);
+        // In-progress article must be prioritized first in reading tab
+        assert_eq!(catalog.reading[0].id, "later_in_progress");
+        assert_eq!(catalog.reading[1].id, "later_unread");
+        assert_eq!(catalog.inbox.len(), 1);
+        assert_eq!(catalog.inbox[0].id, "inbox_item");
+        assert_eq!(catalog.feeds.len(), 1);
+        assert_eq!(catalog.feeds[0].id, "feed_blog");
+        // ai_blog excludes trashed documents and includes only has_blog = 1
+        let blog_ids: Vec<&str> = catalog.ai_blog.iter().map(|i| i.id.as_str()).collect();
+        assert!(blog_ids.contains(&"later_in_progress"));
+        assert!(blog_ids.contains(&"feed_blog"));
+        assert!(!blog_ids.contains(&"trash_blog"));
+        assert!(!blog_ids.contains(&"later_unread"));
+
+        // Curated stream (`location: None`) excludes unhighlighted RSS feeds
+        let q_res = query_documents(
+            &conn,
+            &DocumentQuery {
+                only_with_blog: Some(true),
+                limit: Some(20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(q_res.len(), 1);
+        assert_eq!(q_res[0].id, "later_in_progress");
+        assert!(q_res.iter().all(|d| d.has_blog));
+
+        let q_feed_blog = query_documents(
+            &conn,
+            &DocumentQuery {
+                location: Some("feed".into()),
+                only_with_blog: Some(true),
+                limit: Some(20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(q_feed_blog.len(), 1);
+        assert_eq!(q_feed_blog[0].id, "feed_blog");
 
         let _ = std::fs::remove_file(&db_path);
     }

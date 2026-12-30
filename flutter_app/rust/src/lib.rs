@@ -204,6 +204,12 @@ fn dispatch_sync(db_path: &Path, method: &str, payload: Value) -> Result<String>
                 Ok(ok_json(crate::db::get_widget_briefing(conn)?))
             });
         }
+        "get_carplay_catalog" => {
+            let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(24);
+            return with_read_conn(db_path, |conn| {
+                Ok(ok_json(crate::db::get_carplay_catalog(conn, limit)?))
+            });
+        }
         "get_offline_and_sync_status" => {
             return with_read_conn(db_path, |conn| {
                 Ok(ok_json(crate::db::get_offline_and_sync_status(conn)?))

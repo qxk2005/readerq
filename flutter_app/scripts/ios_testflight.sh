@@ -23,6 +23,7 @@ MODE="upload"          # upload | archive-only | export-ipa | open-organizer
 BUMP_MODE="auto"       # auto | yes | no
 CUSTOM_BUILD_NUMBER=""
 SKIP_POD_CHECK="false"
+ENABLE_CARPLAY="false"
 
 usage() {
   cat <<'EOF'
@@ -36,6 +37,7 @@ usage() {
   --bump                   强制递增 pubspec.yaml 中的 Build 号（+1）
   --no-bump                跳过 Build 号自增（适合上传重试）
   --build-number <N>       显式指定本次 Build 号（纯数字，例如 20010）
+  --enable-carplay         启用 CarPlay Entitlement 与 Scene Manifest（仅在 Apple 获批后开启）
   --skip-pod-check         跳过 CocoaPods 目录存在性检查
   -h, --help               显示本帮助信息
 
@@ -101,6 +103,10 @@ while [[ $# -gt 0 ]]; do
       SKIP_POD_CHECK="true"
       shift
       ;;
+    --enable-carplay)
+      ENABLE_CARPLAY="true"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -160,6 +166,15 @@ ASC_KEY_PATH="${ASC_KEY_PATH:-}"
 if [[ -f "$ENV_LOCAL" ]]; then
   # shellcheck disable=SC1090
   source "$ENV_LOCAL"
+fi
+
+if [[ "${ENABLE_CARPLAY_ENTITLEMENT:-false}" == "true" || "${ENABLE_CARPLAY_ENTITLEMENT:-0}" == "1" ]]; then
+  ENABLE_CARPLAY="true"
+fi
+if [[ "$ENABLE_CARPLAY" == "true" ]]; then
+  log_ok "已启用 CarPlay Audio Entitlement 与 Scene Manifest（请确保 Provisioning Profile 已获批）"
+else
+  log_ok "CarPlay 真机/TestFlight 开关保持关闭（避免未获批前触发 ITMS 拒收）"
 fi
 
 if [[ -n "$ASC_KEY_PATH" ]]; then
@@ -268,6 +283,18 @@ ARCHIVE_LOG="$OUTPUT_ROOT/archive-${TIMESTAMP}.log"
 log_ok "归档输出路径: $ARCHIVE_PATH"
 log_ok "构建日志路径: $ARCHIVE_LOG"
 
+CARPLAY_BUILD_ARGS=()
+if [[ "$ENABLE_CARPLAY" == "true" ]]; then
+  CARPLAY_BUILD_ARGS+=(
+    READERQ_ENABLE_CARPLAY=1
+    CODE_SIGN_ENTITLEMENTS=Runner/Runner-CarPlay.entitlements
+  )
+else
+  CARPLAY_BUILD_ARGS+=(
+    READERQ_ENABLE_CARPLAY=0
+  )
+fi
+
 set +e
 xcodebuild \
   -workspace "$IOS_DIR/Runner.xcworkspace" \
@@ -276,7 +303,8 @@ xcodebuild \
   -destination 'generic/platform=iOS' \
   -archivePath "$ARCHIVE_PATH" \
   "${XCODE_AUTH_ARGS[@]}" \
-  archive 2>&1 | tee "$ARCHIVE_LOG" | grep -E "Archive Succeeded|error:|warning:.*Provisioning|Building|Signing|Compiling|Linking|Build ReaderQ Rust Core|\*\* ARCHIVE" || true
+  "${CARPLAY_BUILD_ARGS[@]}" \
+  archive 2>&1 | tee "$ARCHIVE_LOG" | grep -E "Archive Succeeded|error:|warning:.*Provisioning|Building|Signing|Compiling|Linking|Build ReaderQ Rust Core|CarPlay|\*\* ARCHIVE" || true
 ARCHIVE_EXIT="${PIPESTATUS[0]}"
 set -e
 
@@ -397,6 +425,25 @@ if [[ ! -d "$DSYM_DIR" ]]; then
   exit 1
 fi
 log_ok "dSYM 符号表已就绪"
+
+CARPLAY_SCENE_CHECK="$(plist_read "$APP_PLIST" "UIApplicationSceneManifest:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication:0:UISceneDelegateClassName")"
+if [[ "$ENABLE_CARPLAY" == "true" ]]; then
+  if [[ "$CARPLAY_SCENE_CHECK" != "CarPlaySceneDelegate" ]]; then
+    log_err "已启用 CarPlay，但 Info.plist 缺少 CarPlaySceneDelegate 配置（当前: '$CARPLAY_SCENE_CHECK'）"
+    exit 1
+  fi
+  if ! codesign -d --entitlements :- "$APP_DIR" 2>/dev/null | grep -q "com.apple.developer.carplay-audio"; then
+    log_err "已启用 CarPlay，但签名 entitlements 中未检测到 com.apple.developer.carplay-audio"
+    exit 1
+  fi
+  log_ok "CarPlay Scene Manifest 与 com.apple.developer.carplay-audio Entitlement 巡检通过"
+else
+  if [[ -n "$CARPLAY_SCENE_CHECK" ]]; then
+    log_err "未启用 CarPlay，但 Info.plist 仍包含 CPTemplateApplicationSceneSessionRoleApplication（可能导致 ITMS 拒收）"
+    exit 1
+  fi
+  log_ok "Info.plist 未注入 CarPlay Scene Manifest（符合未获批前 TestFlight 安全策略）"
+fi
 
 # 6. 后续分发动作
 case "$MODE" in

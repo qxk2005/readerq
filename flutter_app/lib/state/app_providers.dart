@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
 import '../models/reader_models.dart';
+import '../services/carplay_bridge_service.dart';
 import '../services/icloud_config_sync_service.dart';
 import '../services/ios_widget_bridge_service.dart';
 import '../services/reader_haptics.dart';
@@ -142,6 +143,32 @@ final ttsControllerProvider = Provider<TtsAudiobookController>((ref) {
   final ctrl = TtsAudiobookController(
     onPersistSettings: (updates) =>
         ref.read(settingsProvider.notifier).updateMap(updates),
+    onPersistReadingProgress: (docId, progress) async {
+      if (!ReaderQCoreBridge.instance.isInitialized) return;
+      await ReaderQCoreBridge.instance.call('update_reading_progress', {
+        'id': docId,
+        'progress': progress,
+      });
+    },
+    onLoadDocumentById: (docId) async {
+      if (!ReaderQCoreBridge.instance.isInitialized) return null;
+      final localRaw = await ReaderQCoreBridge.instance
+          .call('get_document_full', {'id': docId}) as Map<String, dynamic>?;
+      if (localRaw != null) {
+        final full = DocumentFull.fromJson(localRaw);
+        final needsNetworkBody = !full.meta.hasBody &&
+            !full.meta.hasBlog &&
+            !docId.startsWith('rw_book_');
+        if (!needsNetworkBody) return full;
+      }
+      final task = ReaderQCoreBridge.instance
+          .invokeStream('fetch_document_body', {'id': docId});
+      final fetchedRaw = await task.result as Map<String, dynamic>?;
+      if (fetchedRaw != null) {
+        return DocumentFull.fromJson(fetchedRaw);
+      }
+      return localRaw != null ? DocumentFull.fromJson(localRaw) : null;
+    },
   );
   ref.listen<AppSettings>(
     settingsProvider,
@@ -150,6 +177,22 @@ final ttsControllerProvider = Provider<TtsAudiobookController>((ref) {
   );
   ref.onDispose(ctrl.dispose);
   return ctrl;
+});
+
+final carPlayBridgeProvider = Provider<CarPlayBridgeService>((ref) {
+  final ttsCtrl = ref.watch(ttsControllerProvider);
+  final bridge = CarPlayBridgeService(
+    ttsController: ttsCtrl,
+    ensureCoreReady: () async {
+      await ref.read(coreBootstrapProvider.future);
+    },
+  );
+  bridge.initialize();
+  ref.listen<int>(libraryRefreshTickProvider, (_, __) {
+    bridge.notifyCatalogChanged();
+  });
+  ref.onDispose(bridge.dispose);
+  return bridge;
 });
 
 /// Application Settings & Theme State (with Apple iCloud Bi-Directional Non-Destructive Sync!)
