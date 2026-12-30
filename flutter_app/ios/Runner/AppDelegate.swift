@@ -11,6 +11,7 @@ import WidgetKit
 @main
 @objc class AppDelegate: FlutterAppDelegate {
   lazy var flutterEngine = FlutterEngine(name: "readerq_engine")
+  private var memoryWarningObserver: NSObjectProtocol?
 
   override func application(
     _ application: UIApplication,
@@ -24,6 +25,15 @@ import WidgetKit
     NowPlayingAudioBridge.shared.configure(messenger: flutterEngine.binaryMessenger)
     CarPlayBridge.shared.configure(messenger: flutterEngine.binaryMessenger)
     MediaSaverBridge.shared.configure(messenger: flutterEngine.binaryMessenger)
+    if memoryWarningObserver == nil {
+      memoryWarningObserver = NotificationCenter.default.addObserver(
+        forName: UIApplication.didReceiveMemoryWarningNotification,
+        object: nil,
+        queue: .main
+      ) { _ in
+        NowPlayingAudioBridge.shared.emitMemoryWarning()
+      }
+    }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
@@ -58,11 +68,6 @@ import WidgetKit
       return true
     }
     return super.application(app, open: url, options: options)
-  }
-
-  override func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
-    super.applicationDidReceiveMemoryWarning(application)
-    NowPlayingAudioBridge.shared.emitMemoryWarning()
   }
 }
 

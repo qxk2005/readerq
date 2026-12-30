@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::Sha256;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use url::Url;
 
 type HmacSha1 = Hmac<Sha1>;
@@ -548,8 +550,117 @@ pub struct CloudReviewStat {
     pub completed_at: Option<String>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct DbFileFingerprint {
+    path: String,
+    db_len: u64,
+    db_mtime_nanos: u128,
+    wal_len: u64,
+    wal_mtime_nanos: u128,
+    conn_total_changes: u64,
+}
+
+struct CachedCloudProfile {
+    fingerprint: DbFileFingerprint,
+    exported_at: Instant,
+    profile: CloudSyncProfile,
+}
+
+static LOCAL_CLOUD_PROFILE_CACHE: OnceLock<Mutex<HashMap<String, CachedCloudProfile>>> =
+    OnceLock::new();
+const LOCAL_CLOUD_PROFILE_CACHE_TTL: Duration = Duration::from_secs(12);
+
+fn file_len_and_mtime(path: &Path) -> (u64, u128) {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (meta.len(), nanos)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+fn disk_db_fingerprint(conn: &rusqlite::Connection) -> Option<DbFileFingerprint> {
+    let raw_path = conn.path()?;
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed == ":memory:" {
+        return None;
+    }
+    let db_path = Path::new(trimmed);
+    let (db_len, db_mtime_nanos) = file_len_and_mtime(db_path);
+    let wal_path = format!("{trimmed}-wal");
+    let (wal_len, wal_mtime_nanos) = file_len_and_mtime(Path::new(&wal_path));
+    // Intentionally exclude `-shm` mtime because SQLite WAL readers update `-shm` slots on pure reads.
+    Some(DbFileFingerprint {
+        path: trimmed.to_string(),
+        db_len,
+        db_mtime_nanos,
+        wal_len,
+        wal_mtime_nanos,
+        conn_total_changes: conn.total_changes(),
+    })
+}
+
+/// Invalidates the short-lived serialized `export_local_cloud_profile` cache for the given DB connection.
+pub fn invalidate_local_cloud_profile_cache_for_conn(conn: &rusqlite::Connection) {
+    let Some(raw_path) = conn.path() else {
+        return;
+    };
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed == ":memory:" {
+        return;
+    }
+    if let Some(lock) = LOCAL_CLOUD_PROFILE_CACHE.get() {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(trimmed);
+    }
+}
+
 /// Merge-before-write OSS profile sync (fixes both the old 404 random-path bug AND multi-device overwrite!).
+/// Serializes concurrent exports across background sync workers and reuses a short-lived disk-fingerprinted
+/// snapshot so cold starts never run duplicate 600-doc decompression + work-topic LIKE scans in parallel.
 pub fn export_local_cloud_profile(conn: &rusqlite::Connection) -> Result<CloudSyncProfile> {
+    if disk_db_fingerprint(conn).is_none() {
+        return export_local_cloud_profile_uncached(conn);
+    }
+
+    let lock = LOCAL_CLOUD_PROFILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let fp = disk_db_fingerprint(conn);
+    if let Some(ref fp_now) = fp {
+        if let Some(cached) = guard.get(&fp_now.path) {
+            if cached.fingerprint == *fp_now
+                && cached.exported_at.elapsed() < LOCAL_CLOUD_PROFILE_CACHE_TTL
+            {
+                return Ok(cached.profile.clone());
+            }
+        }
+    }
+
+    let profile = export_local_cloud_profile_uncached(conn)?;
+    if let Some(fp_after) = disk_db_fingerprint(conn) {
+        if guard.len() >= 8 && !guard.contains_key(&fp_after.path) {
+            guard.clear();
+        }
+        guard.insert(
+            fp_after.path.clone(),
+            CachedCloudProfile {
+                fingerprint: fp_after,
+                exported_at: Instant::now(),
+                profile: profile.clone(),
+            },
+        );
+    }
+    Ok(profile)
+}
+
+fn export_local_cloud_profile_uncached(conn: &rusqlite::Connection) -> Result<CloudSyncProfile> {
     let mut profile = CloudSyncProfile {
         updated_at: Utc::now().to_rfc3339(),
         ..Default::default()
@@ -1094,6 +1205,7 @@ pub fn apply_merged_profile_to_db(
     }
 
     tx.commit()?;
+    invalidate_local_cloud_profile_cache_for_conn(conn);
     Ok(())
 }
 
@@ -1585,5 +1697,49 @@ mod tests {
             mac_order.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
             vec!["doc_c", "doc_a", "doc_b"]
         );
+    }
+
+    #[test]
+    fn export_local_cloud_profile_cache_reuses_and_invalidates_on_write() {
+        let unique = format!(
+            "readerq_oss_cache_test_{}_{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let db_path = std::env::temp_dir().join(unique);
+        let wal_path = db_path.with_extension("db-wal");
+        let shm_path = db_path.with_extension("db-shm");
+
+        {
+            let conn = crate::db::open_db(&db_path).unwrap();
+            invalidate_local_cloud_profile_cache_for_conn(&conn);
+
+            let first = export_local_cloud_profile(&conn).unwrap();
+            let second = export_local_cloud_profile(&conn).unwrap();
+            assert_eq!(first.updated_at, second.updated_at);
+            assert!(!first.zen_ratings.contains_key("doc_cache_1"));
+
+            conn.execute(
+                "INSERT INTO zen_ratings (document_id, rating, comment, feedback_tags_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    "doc_cache_1",
+                    5i64,
+                    "great",
+                    "[]",
+                    "2026-12-30T12:00:00Z"
+                ],
+            )
+            .unwrap();
+
+            let third = export_local_cloud_profile(&conn).unwrap();
+            assert!(third.zen_ratings.contains_key("doc_cache_1"));
+
+            invalidate_local_cloud_profile_cache_for_conn(&conn);
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&shm_path);
     }
 }
