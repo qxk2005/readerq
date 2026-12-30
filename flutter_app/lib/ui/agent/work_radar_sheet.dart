@@ -877,6 +877,7 @@ class _WorkRadarHomeStripState extends ConsumerState<WorkRadarHomeStrip> {
     final topicId =
         activeWorkRadarTopicId(groups, ref.watch(workRadarTopicIdProvider));
     final recommendations = workRadarArticles(groups, topicId).take(6).toList();
+    final glassEnabled = MasterpieceGlassScope.isActive(context);
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 10),
@@ -887,26 +888,68 @@ class _WorkRadarHomeStripState extends ConsumerState<WorkRadarHomeStrip> {
             padding: const EdgeInsets.symmetric(horizontal: 4),
             child: Row(
               children: [
-                Icon(LucideIcons.target, size: 14, color: palette.accent),
-                const SizedBox(width: 6),
                 Expanded(
-                  child: Text(
-                    '课题严选 · ${recommendations.length} 篇高共鸣待读',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w800,
-                      color: palette.textPrimary,
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Container(
+                      padding: glassEnabled
+                          ? const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            )
+                          : EdgeInsets.zero,
+                      decoration: glassEnabled
+                          ? BoxDecoration(
+                              color: palette.glassFill(0.86),
+                              borderRadius: BorderRadius.circular(999),
+                            )
+                          : null,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            LucideIcons.target,
+                            size: 14,
+                            color: palette.accent,
+                          ),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              '课题严选 · ${recommendations.length} 篇高共鸣待读',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w800,
+                                color: palette.textPrimary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
+                const SizedBox(width: 8),
                 GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onTap: () => showWorkTopicsBoardDialog(context),
-                  child: Padding(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  child: Container(
+                    padding: glassEnabled
+                        ? const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          )
+                        : const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                    decoration: glassEnabled
+                        ? BoxDecoration(
+                            color: palette.glassFill(0.86),
+                            borderRadius: BorderRadius.circular(999),
+                          )
+                        : null,
                     child: Text(
                       '管理课题 (${groups.length}) ›',
                       style: TextStyle(
@@ -929,9 +972,20 @@ class _WorkRadarHomeStripState extends ConsumerState<WorkRadarHomeStrip> {
           if (recommendations.isEmpty)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
-              child: Text(
-                '此课题暂无严选待读文章',
-                style: TextStyle(fontSize: 12, color: palette.textSecondary),
+              child: Container(
+                padding: glassEnabled
+                    ? const EdgeInsets.symmetric(horizontal: 10, vertical: 5)
+                    : EdgeInsets.zero,
+                decoration: glassEnabled
+                    ? BoxDecoration(
+                        color: palette.glassFill(0.86),
+                        borderRadius: BorderRadius.circular(999),
+                      )
+                    : null,
+                child: Text(
+                  '此课题暂无严选待读文章',
+                  style: TextStyle(fontSize: 12, color: palette.textSecondary),
+                ),
               ),
             )
           else
