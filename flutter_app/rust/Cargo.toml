@@ -40,7 +40,11 @@ default = []
 zonos_ios_static = []
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
-tokio = { version = "1.40", features = ["process"] }
+tokio = { version = "1.40", features = ["process", "signal"] }
+
+[[bin]]
+name = "readerq_codex_daemon"
+path = "src/bin/readerq_codex_daemon.rs"
 
 [profile.release]
 lto = "thin"

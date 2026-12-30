@@ -457,6 +457,16 @@ pub async fn probe_codex_environment_ex(db_path: &Path, force_auto_detect: bool)
             list_local_codex_models_catalog();
         let port = settings.desktop_gateway_port.clamp(1024, 65535);
         let (lan_urls, tailscale_urls, tailscale_dns_name) = detect_network_endpoints(port);
+        let external_health = if is_desktop_gateway_running() {
+            None
+        } else {
+            probe_local_gateway_health(port).await
+        };
+        let gateway_running = is_desktop_gateway_running() || external_health.is_some();
+        let gateway_managed_by_daemon = external_health
+            .as_ref()
+            .and_then(|v| v.get("standalone_daemon").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
 
         let Some(bin) = resolved_bin else {
             return Ok(json!({
@@ -473,7 +483,8 @@ pub async fn probe_codex_environment_ex(db_path: &Path, force_auto_detect: bool)
                 "readwise_mcp_registered": false,
                 "mcp_servers": [],
                 "builtin_ai_ready": settings.openai_api_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false),
-                "gateway_running": is_desktop_gateway_running(),
+                "gateway_running": gateway_running,
+                "gateway_managed_by_daemon": gateway_managed_by_daemon,
                 "gateway_lan_urls": lan_urls,
                 "gateway_tailscale_urls": tailscale_urls,
                 "tailscale_dns_name": tailscale_dns_name,
@@ -545,7 +556,8 @@ pub async fn probe_codex_environment_ex(db_path: &Path, force_auto_detect: bool)
             "readwise_mcp_registered": readwise_registered,
             "mcp_servers": mcp_servers,
             "builtin_ai_ready": settings.openai_api_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false),
-            "gateway_running": is_desktop_gateway_running(),
+            "gateway_running": gateway_running,
+            "gateway_managed_by_daemon": gateway_managed_by_daemon,
             "gateway_lan_urls": lan_urls,
             "gateway_tailscale_urls": tailscale_urls,
             "tailscale_dns_name": tailscale_dns_name,
@@ -945,6 +957,11 @@ where
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+
+    #[cfg(target_os = "macos")]
+    for (k, v) in resolve_macos_proxy_env_if_unset() {
+        cmd.env(k, v);
+    }
 
     let mut child = cmd.spawn().context("启动 Codex 智能体进程失败")?;
 
@@ -2381,6 +2398,344 @@ pub async fn test_mac_codex_bridge(db_path: &Path) -> Result<Value> {
 static GATEWAY_SHUTDOWN: Lazy<Mutex<Option<(i64, Arc<AtomicBool>)>>> =
     Lazy::new(|| Mutex::new(None));
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+static STANDALONE_DAEMON_MODE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+struct GatewayRuntimeTelemetry {
+    started_at_ms: i64,
+    last_oss_beacon_ok_ms: i64,
+    last_oss_beacon_error: Option<String>,
+    active_jobs: usize,
+    completed_jobs: u64,
+    failed_jobs: u64,
+    last_job_at_ms: i64,
+    last_job_channel: Option<String>,
+    cached_codex_version: Option<(Instant, String, Option<String>)>,
+    cached_endpoints: Option<(Instant, i64, Vec<String>, Vec<String>, Option<String>)>,
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+impl Default for GatewayRuntimeTelemetry {
+    fn default() -> Self {
+        Self {
+            started_at_ms: chrono::Utc::now().timestamp_millis(),
+            last_oss_beacon_ok_ms: 0,
+            last_oss_beacon_error: None,
+            active_jobs: 0,
+            completed_jobs: 0,
+            failed_jobs: 0,
+            last_job_at_ms: 0,
+            last_job_channel: None,
+            cached_codex_version: None,
+            cached_endpoints: None,
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+static GATEWAY_TELEMETRY: Lazy<Mutex<GatewayRuntimeTelemetry>> =
+    Lazy::new(|| Mutex::new(GatewayRuntimeTelemetry::default()));
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub fn set_standalone_daemon_mode(enabled: bool) {
+    STANDALONE_DAEMON_MODE.store(enabled, Ordering::Relaxed);
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub fn is_standalone_daemon_mode() -> bool {
+    STANDALONE_DAEMON_MODE.load(Ordering::Relaxed)
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+struct ActiveJobGuard {
+    channel: &'static str,
+    succeeded: bool,
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+impl ActiveJobGuard {
+    fn start(channel: &'static str) -> Self {
+        if let Ok(mut t) = GATEWAY_TELEMETRY.lock() {
+            t.active_jobs += 1;
+            t.last_job_at_ms = chrono::Utc::now().timestamp_millis();
+            t.last_job_channel = Some(channel.to_string());
+        }
+        Self {
+            channel,
+            succeeded: false,
+        }
+    }
+
+    fn mark_success(&mut self) {
+        self.succeeded = true;
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        if let Ok(mut t) = GATEWAY_TELEMETRY.lock() {
+            t.active_jobs = t.active_jobs.saturating_sub(1);
+            if self.succeeded {
+                t.completed_jobs += 1;
+            } else {
+                t.failed_jobs += 1;
+            }
+            t.last_job_at_ms = chrono::Utc::now().timestamp_millis();
+            t.last_job_channel = Some(self.channel.to_string());
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().map(|v4| v4.is_loopback()).unwrap_or(false)
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) fn parse_scutil_proxy_output(
+    raw: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let mut kv: HashMap<String, String> = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once(':') {
+            kv.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    let build_url = |enable_key: &str, host_key: &str, port_key: &str, scheme: &str| {
+        let enabled = kv.get(enable_key).map(|v| v == "1").unwrap_or(false);
+        if !enabled {
+            return None;
+        }
+        let host = kv
+            .get(host_key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())?;
+        let port = kv
+            .get(port_key)
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)?;
+        Some(format!("{scheme}://{host}:{port}"))
+    };
+
+    let http_proxy = build_url("HTTPEnable", "HTTPProxy", "HTTPPort", "http");
+    let https_proxy = build_url("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http");
+    let socks_proxy = build_url("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "socks5h");
+    (http_proxy, https_proxy, socks_proxy)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_proxy_env_if_unset() -> Vec<(String, String)> {
+    const EXISTING_KEYS: [&str; 6] = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ];
+    if EXISTING_KEYS
+        .iter()
+        .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false))
+    {
+        return Vec::new();
+    }
+    let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let (http_p, https_p, socks_p) = parse_scutil_proxy_output(&raw);
+    let mut envs = Vec::new();
+    if let Some(ref h) = http_p {
+        envs.push(("HTTP_PROXY".to_string(), h.clone()));
+        envs.push(("http_proxy".to_string(), h.clone()));
+    }
+    if let Some(ref hs) = https_p {
+        envs.push(("HTTPS_PROXY".to_string(), hs.clone()));
+        envs.push(("https_proxy".to_string(), hs.clone()));
+    }
+    if http_p.is_none() && https_p.is_none() {
+        if let Some(ref s) = socks_p {
+            envs.push(("ALL_PROXY".to_string(), s.clone()));
+            envs.push(("all_proxy".to_string(), s.clone()));
+        }
+    }
+    if !envs.is_empty() {
+        let no_proxy = "127.0.0.1,localhost,*.local,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10";
+        envs.push(("NO_PROXY".to_string(), no_proxy.to_string()));
+        envs.push(("no_proxy".to_string(), no_proxy.to_string()));
+    }
+    envs
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn probe_local_gateway_health(port: i64) -> Option<Value> {
+    let client = Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(300))
+        .timeout(Duration::from_millis(450))
+        .build()
+        .ok()?;
+    let url = format!("http://127.0.0.1:{port}/health");
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    if val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+        && val.get("service").and_then(|v| v.as_str()) == Some("readerq_codex_gateway")
+    {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn get_cached_codex_version(bin: &Path) -> Option<String> {
+    let bin_str = bin.display().to_string();
+    if let Ok(t) = GATEWAY_TELEMETRY.lock() {
+        if let Some((fetched_at, ref cached_bin, ref cached_ver)) = t.cached_codex_version {
+            if cached_bin == &bin_str && fetched_at.elapsed() < Duration::from_secs(120) {
+                return cached_ver.clone();
+            }
+        }
+    }
+    let env_path = augmented_desktop_path();
+    let ver = tokio::process::Command::new(bin)
+        .arg("--version")
+        .env("PATH", &env_path)
+        .output()
+        .await
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Ok(mut t) = GATEWAY_TELEMETRY.lock() {
+        t.cached_codex_version = Some((Instant::now(), bin_str, ver.clone()));
+    }
+    ver
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn get_cached_network_endpoints(port: i64) -> (Vec<String>, Vec<String>, Option<String>) {
+    if let Ok(t) = GATEWAY_TELEMETRY.lock() {
+        if let Some((fetched_at, cached_port, ref lan, ref ts, ref dns)) = t.cached_endpoints {
+            if cached_port == port && fetched_at.elapsed() < Duration::from_secs(15) {
+                return (lan.clone(), ts.clone(), dns.clone());
+            }
+        }
+    }
+    let (lan, ts, dns) = detect_network_endpoints(port);
+    if let Ok(mut t) = GATEWAY_TELEMETRY.lock() {
+        t.cached_endpoints = Some((Instant::now(), port, lan.clone(), ts.clone(), dns.clone()));
+    }
+    (lan, ts, dns)
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn record_oss_beacon_result(res: &Result<()>) {
+    if let Ok(mut t) = GATEWAY_TELEMETRY.lock() {
+        match res {
+            Ok(()) => {
+                t.last_oss_beacon_ok_ms = chrono::Utc::now().timestamp_millis();
+                t.last_oss_beacon_error = None;
+            }
+            Err(e) => {
+                t.last_oss_beacon_error = Some(e.to_string());
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub async fn run_standalone_codex_daemon(db_path: PathBuf) -> Result<()> {
+    set_standalone_daemon_mode(true);
+    {
+        let conn = open_db(&db_path)?;
+        let settings = get_settings(&conn)?;
+        if !settings.desktop_gateway_enabled {
+            return Err(anyhow!(
+                "桌面智能体网关已在设置中关闭 (desktop_gateway_enabled=false)，守护进程退出"
+            ));
+        }
+    }
+
+    let state = ensure_desktop_gateway_state(&db_path).await?;
+    if state
+        .get("delegated_to_external_daemon")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        let ext_pid = state
+            .get("external_pid")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        return Err(anyhow!(
+            "端口已被另一个 ReaderQ Codex 网关实例占用 (pid={ext_pid})，放弃重复启动"
+        ));
+    }
+
+    let port = state
+        .get("port")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(17890);
+    let settings = open_db(&db_path).and_then(|c| get_settings(&c))?;
+    let codex_ready = resolve_codex_binary(&settings).is_some();
+    let oss_ok = settings.oss_relay_enabled && oss_config_from_settings(&settings).is_ok();
+
+    println!("READERQ_DAEMON_READY port={port}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    eprintln!(
+        "[readerq-codex-daemon] started pid={} port={} codex_ready={} oss_relay_ready={} db={}",
+        std::process::id(),
+        port,
+        codex_ready,
+        oss_ok,
+        db_path.display()
+    );
+
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .context("注册 SIGTERM 信号监听失败")?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("[readerq-codex-daemon] received SIGINT, shutting down...");
+            }
+            _ = sigterm.recv() => {
+                eprintln!("[readerq-codex-daemon] received SIGTERM, shutting down...");
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        eprintln!("[readerq-codex-daemon] received shutdown signal");
+    }
+
+    if let Ok(mut guard) = GATEWAY_SHUTDOWN.lock() {
+        if let Some((_, stop_flag)) = guard.take() {
+            stop_flag.store(true, Ordering::Relaxed);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    Ok(())
+}
+
 pub fn is_desktop_gateway_running() -> bool {
     GATEWAY_SHUTDOWN
         .lock()
@@ -2415,6 +2770,28 @@ pub async fn ensure_desktop_gateway_state(db_path: &Path) -> Result<Value> {
         let port = settings.desktop_gateway_port.clamp(1024, 65535);
         let lan_urls = detect_local_ipv4_urls(port);
 
+        // If another ReaderQ Codex gateway (e.g. standalone menu-bar daemon) already owns this port,
+        // politely yield instead of competing for the port or duplicating OSS relay polling.
+        if !is_desktop_gateway_running() {
+            if let Some(ext_health) = probe_local_gateway_health(port).await {
+                let ext_pid = ext_health.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+                if ext_pid != std::process::id() as u64 {
+                    let is_daemon = ext_health
+                        .get("standalone_daemon")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    return Ok(json!({
+                        "running": true,
+                        "port": port,
+                        "lan_urls": lan_urls,
+                        "delegated_to_external_daemon": true,
+                        "external_pid": ext_pid,
+                        "standalone_daemon": is_daemon,
+                    }));
+                }
+            }
+        }
+
         // Zero-typing auto-provisioning: auto-generate random token & populate primary LAN URL if missing!
         let mut auto_updates = HashMap::new();
         let token = match settings
@@ -2447,9 +2824,11 @@ pub async fn ensure_desktop_gateway_state(db_path: &Path) -> Result<Value> {
         }
 
         // Refresh encrypted OSS beacon immediately when OSS relay is enabled!
-        if settings.oss_relay_enabled {
-            let _ = publish_desktop_oss_beacon(&settings, port, &token).await;
+    if settings.oss_relay_enabled {
+        if let Err(e) = publish_desktop_oss_beacon(&settings, port, &token).await {
+            record_oss_beacon_result(&Err(e));
         }
+    }
 
         if let Ok(guard) = GATEWAY_SHUTDOWN.lock() {
             if let Some((cur_port, ref flag)) = *guard {
@@ -2486,12 +2865,13 @@ pub async fn ensure_desktop_gateway_state(db_path: &Path) -> Result<Value> {
                     r = listener.accept() => r,
                     _ = tokio::time::sleep(Duration::from_millis(400)) => continue,
                 };
-                let Ok((mut socket, _)) = accept_res else {
+                let Ok((mut socket, peer_addr)) = accept_res else {
                     continue;
                 };
                 let db_req = db_tcp.clone();
+                let peer_ip = peer_addr.ip();
                 tokio::spawn(async move {
-                    let _ = handle_gateway_http_conn(&mut socket, &db_req).await;
+                    let _ = handle_gateway_http_conn(&mut socket, &db_req, peer_ip).await;
                 });
             }
         });
@@ -2536,14 +2916,17 @@ async fn publish_desktop_oss_beacon(settings: &AppSettings, port: i64, token: &s
         "effective_default_model": effective_default_model,
     });
     let enc = relay_encrypt_json(&cfg, &beacon)?;
-    oss_put_bytes(
+    let put_res = oss_put_bytes(
         &client,
         &cfg,
         &relay_key(&cfg, "mac_beacon.enc"),
         "application/octet-stream",
         enc,
     )
-    .await?;
+    .await;
+    let unit_res = put_res.map(|_| ());
+    record_oss_beacon_result(&unit_res);
+    unit_res?;
     Ok(())
 }
 
@@ -2574,7 +2957,9 @@ async fn run_desktop_oss_relay_loop(db_path: PathBuf, port: i64, stop_flag: Arc<
                     .clone()
                     .unwrap_or_default();
                 if last_beacon.elapsed() >= Duration::from_secs(24) {
-                    let _ = publish_desktop_oss_beacon(&settings, port, &tok).await;
+                    if let Err(e) = publish_desktop_oss_beacon(&settings, port, &tok).await {
+                        record_oss_beacon_result(&Err(e));
+                    }
                     last_beacon = Instant::now();
                 }
 
@@ -2647,6 +3032,7 @@ async fn execute_claimed_oss_relay_job(
     cfg: &OssConfig,
     req_id: &str,
 ) -> Result<()> {
+    let mut job_guard = ActiveJobGuard::start("oss_relay");
     let client = build_http_client()?;
     let req_key = relay_key(cfg, &format!("req_{req_id}.enc"));
     let resp_key = relay_key(cfg, &format!("resp_{req_id}.enc"));
@@ -2685,6 +3071,7 @@ async fn execute_claimed_oss_relay_job(
             crate::agent_image::generate_visual_asset(db_path, &img_payload, cancel, |_| {}).await;
         let final_payload = match gen_res {
             Ok(asset) => {
+                job_guard.mark_success();
                 use base64::Engine;
                 let png_b64 = asset
                     .local_path
@@ -2743,6 +3130,7 @@ async fn execute_claimed_oss_relay_job(
     let exec_res = run_codex_exec_stream(db_path, settings, &prompt, allow_write, None, cancel, |_| {}).await;
     let final_payload = match exec_res {
         Ok(mut out) => {
+            job_guard.mark_success();
             let mut remote_assets = Vec::new();
             if !out.generated_image_paths.is_empty() {
                 let assets = crate::agent_image::materialize_exec_images_to_assets(
@@ -2791,6 +3179,7 @@ async fn execute_claimed_oss_relay_job(
 async fn handle_gateway_http_conn(
     socket: &mut tokio::net::TcpStream,
     db_path: &Path,
+    peer_ip: std::net::IpAddr,
 ) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2840,11 +3229,139 @@ async fn handle_gateway_http_conn(
     let req_line = lines.next().unwrap_or("");
 
     if req_line.starts_with("GET /health") {
-        let resp_body = json!({ "ok": true, "service": "readerq_codex_gateway" }).to_string();
+        let resp_body = json!({
+            "ok": true,
+            "service": "readerq_codex_gateway",
+            "pid": std::process::id(),
+            "standalone_daemon": is_standalone_daemon_mode(),
+        })
+        .to_string();
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             resp_body.len(),
             resp_body
+        );
+        socket.write_all(resp.as_bytes()).await?;
+        return Ok(());
+    }
+
+    // Loopback-only management endpoints for the macOS menu-bar companion app (never expose secrets).
+    if req_line.starts_with("GET /v1/daemon/status")
+        || req_line.starts_with("POST /v1/daemon/heartbeat")
+    {
+        if !is_loopback_ip(peer_ip) {
+            let body = json!({ "ok": false, "error": "Loopback access only" }).to_string();
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await?;
+            return Ok(());
+        }
+
+        let settings = open_db(db_path).and_then(|conn| get_settings(&conn))?;
+        let port = settings.desktop_gateway_port.clamp(1024, 65535);
+
+        if req_line.starts_with("POST /v1/daemon/heartbeat") {
+            let tok = settings
+                .desktop_gateway_token
+                .clone()
+                .unwrap_or_default();
+            let beacon_res = publish_desktop_oss_beacon(&settings, port, &tok).await;
+            if let Err(ref e) = beacon_res {
+                record_oss_beacon_result(&Err(anyhow!("{e}")));
+            }
+            let (last_ok_ms, last_err) = GATEWAY_TELEMETRY
+                .lock()
+                .map(|t| (t.last_oss_beacon_ok_ms, t.last_oss_beacon_error.clone()))
+                .unwrap_or((0, None));
+            let body = match beacon_res {
+                Ok(()) => json!({
+                    "ok": true,
+                    "last_oss_beacon_ok_ms": last_ok_ms,
+                    "error": Value::Null,
+                }),
+                Err(e) => json!({
+                    "ok": false,
+                    "last_oss_beacon_ok_ms": last_ok_ms,
+                    "error": last_err.unwrap_or_else(|| e.to_string()),
+                }),
+            }
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await?;
+            return Ok(());
+        }
+
+        let codex_bin = resolve_codex_binary(&settings);
+        let codex_ready = codex_bin.is_some();
+        let codex_path = codex_bin.as_ref().map(|p| p.display().to_string());
+        let codex_version = match codex_bin.as_deref() {
+            Some(bin) => get_cached_codex_version(bin).await,
+            None => None,
+        };
+        let (_, effective_default_model, _) = list_local_codex_models_catalog();
+        let (lan_urls, tailscale_urls, tailscale_dns_name) = get_cached_network_endpoints(port);
+        let oss_configured = oss_config_from_settings(&settings).is_ok();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let body = {
+            let t = GATEWAY_TELEMETRY
+                .lock()
+                .map(|g| {
+                    (
+                        g.started_at_ms,
+                        g.last_oss_beacon_ok_ms,
+                        g.last_oss_beacon_error.clone(),
+                        g.active_jobs,
+                        g.completed_jobs,
+                        g.failed_jobs,
+                        g.last_job_at_ms,
+                        g.last_job_channel.clone(),
+                    )
+                })
+                .unwrap_or((now_ms, 0, None, 0, 0, 0, 0, None));
+            let uptime_secs = ((now_ms - t.0) / 1000).max(0);
+            let last_oss_beacon_age_secs = if t.1 > 0 {
+                Value::from(((now_ms - t.1) / 1000).max(0))
+            } else {
+                Value::Null
+            };
+            json!({
+                "ok": true,
+                "pid": std::process::id(),
+                "standalone_daemon": is_standalone_daemon_mode(),
+                "port": port,
+                "uptime_secs": uptime_secs,
+                "codex_ready": codex_ready,
+                "codex_path": codex_path,
+                "codex_version": codex_version,
+                "effective_default_model": effective_default_model,
+                "lan_urls": lan_urls,
+                "tailscale_urls": tailscale_urls,
+                "tailscale_dns_name": tailscale_dns_name,
+                "oss_relay_enabled": settings.oss_relay_enabled,
+                "oss_relay_configured": oss_configured,
+                "last_oss_beacon_ok_ms": t.1,
+                "last_oss_beacon_age_secs": last_oss_beacon_age_secs,
+                "last_oss_beacon_error": t.2,
+                "active_jobs": t.3,
+                "completed_jobs": t.4,
+                "failed_jobs": t.5,
+                "last_job_at_ms": t.6,
+                "last_job_channel": t.7,
+                "db_path": db_path.display().to_string(),
+            })
+            .to_string()
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
         );
         socket.write_all(resp.as_bytes()).await?;
         return Ok(());
@@ -2881,6 +3398,7 @@ async fn handle_gateway_http_conn(
     }
 
     if req_line.starts_with("POST /v1/agent/run") {
+        let mut job_guard = ActiveJobGuard::start("http_gateway");
         let body_start = (header_end + 4).min(raw_bytes.len());
         let body_json: Value =
             serde_json::from_slice(&raw_bytes[body_start..]).unwrap_or_else(|_| json!({}));
@@ -2899,6 +3417,7 @@ async fn handle_gateway_http_conn(
                 .await;
         let out_body = match exec_res {
             Ok(mut out) => {
+                job_guard.mark_success();
                 use base64::Engine;
                 let mut remote_assets = Vec::new();
                 let mut png_b64_by_id = serde_json::Map::new();
@@ -2959,6 +3478,7 @@ async fn handle_gateway_http_conn(
         );
         socket.write_all(resp.as_bytes()).await?;
     } else if req_line.starts_with("POST /v1/agent/generate_image") {
+        let mut job_guard = ActiveJobGuard::start("http_gateway");
         let body_start = (header_end + 4).min(raw_bytes.len());
         let mut body_json: Value =
             serde_json::from_slice(&raw_bytes[body_start..]).unwrap_or_else(|_| json!({}));
@@ -2970,6 +3490,7 @@ async fn handle_gateway_http_conn(
             crate::agent_image::generate_visual_asset(db_path, &body_json, cancel, |_| {}).await;
         let out_body = match gen_res {
             Ok(asset) => {
+                job_guard.mark_success();
                 use base64::Engine;
                 let png_b64 = asset
                     .local_path
@@ -4321,5 +4842,113 @@ string="true">软件护城河 复制边界 兼容性 权限
         let synth_msgs = bodies[2].get("messages").and_then(|v| v.as_array()).unwrap();
         assert!(synth_msgs.iter().all(|m| m.get("role").and_then(|v| v.as_str()) != Some("tool")));
         assert!(synth_msgs.iter().all(|m| m.get("tool_calls").is_none()));
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn test_parse_scutil_proxy_output() {
+        let sample = r#"
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 0
+}
+"#;
+        let (http_p, https_p, socks_p) = parse_scutil_proxy_output(sample);
+        assert_eq!(http_p.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(https_p.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(socks_p, None);
+
+        let socks_only = r#"
+<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSProxy : 127.0.0.1
+  SOCKSPort : 1080
+}
+"#;
+        let (h2, hs2, s2) = parse_scutil_proxy_output(socks_only);
+        assert_eq!(h2, None);
+        assert_eq!(hs2, None);
+        assert_eq!(s2.as_deref(), Some("socks5h://127.0.0.1:1080"));
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[tokio::test]
+    async fn test_daemon_status_loopback_enforcement_and_health() {
+        let tmp_db = std::env::temp_dir().join(format!(
+            "rq_daemon_status_{}.db",
+            chrono::Utc::now().timestamp_micros()
+        ));
+        {
+            let conn = open_db(&tmp_db).unwrap();
+            let mut m = HashMap::new();
+            m.insert("desktop_gateway_token".to_string(), "rqgw_secret_never_leak".to_string());
+            m.insert("oss_relay_enabled".to_string(), "false".to_string());
+            save_settings_map(&conn, &m).unwrap();
+        }
+
+        async fn send_raw(
+            db_path: &Path,
+            req: &str,
+            peer_ip: std::net::IpAddr,
+        ) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let db_c = db_path.to_path_buf();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = handle_gateway_http_conn(&mut sock, &db_c, peer_ip).await;
+            });
+            let mut cli = tokio::net::TcpStream::connect(addr).await.unwrap();
+            cli.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = String::new();
+            cli.read_to_string(&mut buf).await.unwrap();
+            let _ = srv.await;
+            buf
+        }
+
+        let health_resp = send_raw(
+            &tmp_db,
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            "192.168.1.5".parse().unwrap(),
+        )
+        .await;
+        assert!(health_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(health_resp.contains("\"service\":\"readerq_codex_gateway\""));
+
+        let forbidden_resp = send_raw(
+            &tmp_db,
+            "GET /v1/daemon/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            "192.168.1.5".parse().unwrap(),
+        )
+        .await;
+        assert!(forbidden_resp.starts_with("HTTP/1.1 403 Forbidden"));
+
+        let forbidden_hb = send_raw(
+            &tmp_db,
+            "POST /v1/daemon/heartbeat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+            "10.0.0.2".parse().unwrap(),
+        )
+        .await;
+        assert!(forbidden_hb.starts_with("HTTP/1.1 403 Forbidden"));
+
+        let status_resp = send_raw(
+            &tmp_db,
+            "GET /v1/daemon/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await;
+        assert!(status_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(status_resp.contains("\"ok\":true"));
+        assert!(!status_resp.contains("rqgw_secret_never_leak"));
+
+        let _ = std::fs::remove_file(&tmp_db);
     }
 }
