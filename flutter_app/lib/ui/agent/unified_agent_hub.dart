@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:readerq_ffi/readerq_ffi.dart';
@@ -17,6 +18,304 @@ import 'agent_visual_card.dart';
 
 /// Trigger provider to launch Article Quest modal for a document from anywhere.
 final pendingOpenQuestDocIdProvider = StateProvider<String?>((ref) => null);
+
+final RegExp _dsmlCallsBlockRe = RegExp(
+  r'<\s*[|｜]\s*DSML\s*[|｜]\s*(?:function_)?calls\s*>[\s\S]*?<\s*/\s*[|｜]\s*DSML\s*[|｜]\s*(?:function_)?calls\s*>',
+  caseSensitive: false,
+);
+final RegExp _dsmlStartRe = RegExp(
+  r'<\s*[|｜]\s*DSML\s*[|｜]',
+  caseSensitive: false,
+);
+final RegExp _toolCallXmlBlockRe = RegExp(
+  r'<tool_call>\s*[\s\S]*?</tool_call>',
+  caseSensitive: false,
+);
+final RegExp _legacyDeepSeekToolRe = RegExp(
+  r'<[|｜]tool[\u2581_]calls[\u2581_]begin[|｜]>[\s\S]*?(?:<[|｜]tool[\u2581_]calls[\u2581_]end[|｜]>|$)',
+);
+final RegExp _thinkBlockRe = RegExp(r'<think>[\s\S]*?</think>', caseSensitive: false);
+
+const String kLeakedHistoryFallbackMessage =
+    '⚠️ 该历史回复因旧版本模型工具调用协议泄露未能正常生成正文，请重新提问。';
+
+/// Display-side safeguard that strips leaked DeepSeek DSML / `<tool_call>` / `<think>` markup.
+String sanitizeAgentDisplayMarkdown(String raw, {bool forStreaming = false}) {
+  final hasToolMarkup = _dsmlStartRe.hasMatch(raw) ||
+      raw.toLowerCase().contains('<tool_call>') ||
+      _legacyDeepSeekToolRe.hasMatch(raw);
+
+  var cleaned = raw.replaceAll(_thinkBlockRe, '');
+  final openThinkIdx = cleaned.toLowerCase().indexOf('<think>');
+  if (openThinkIdx >= 0 && !cleaned.toLowerCase().contains('</think>', openThinkIdx)) {
+    cleaned = cleaned.substring(0, openThinkIdx);
+  }
+  cleaned = cleaned.replaceAll(_dsmlCallsBlockRe, '');
+  cleaned = cleaned.replaceAll(_toolCallXmlBlockRe, '');
+  cleaned = cleaned.replaceAll(_legacyDeepSeekToolRe, '');
+
+  final dsmlStartMatch = _dsmlStartRe.firstMatch(cleaned);
+  if (dsmlStartMatch != null) {
+    cleaned = cleaned.substring(0, dsmlStartMatch.start);
+  }
+  final openToolCallIdx = cleaned.toLowerCase().indexOf('<tool_call>');
+  if (openToolCallIdx >= 0) {
+    cleaned = cleaned.substring(0, openToolCallIdx);
+  }
+
+  cleaned = cleaned.trim();
+  if (cleaned.isEmpty && hasToolMarkup && !forStreaming) {
+    return kLeakedHistoryFallbackMessage;
+  }
+  return cleaned;
+}
+
+/// Maps persisted `engine_used` identifier to an accurate human-readable footer label.
+String formatAgentEngineFooterLabel(String engineUsed, {String? builtinModel}) {
+  final modelTrim = (builtinModel ?? '').trim();
+  return switch (engineUsed) {
+    'codex_cli' => '⚡ 由本机 Codex 智能体 + MCP 驱动',
+    'lan_gateway' => '⚡ 由 Mac Codex 局域网直连驱动',
+    'tailscale_gateway' => '🌐 由 Mac Codex Tailscale 专网直连驱动',
+    'desktop_gateway' => '🖥️ 由 Mac Codex 桌面网关远程驱动',
+    'oss_relay_codex' => '☁️ 由 Mac Codex · OSS 加密中继驱动',
+    _ => modelTrim.isNotEmpty
+        ? '🤖 由 ReaderQ 内置多轮工具智能体驱动（$modelTrim）'
+        : '🤖 由 ReaderQ 内置多轮工具智能体驱动',
+  };
+}
+
+enum AgentCodexStatusKind { connected, fallback, offline, probing }
+
+class AgentCodexStatusSummary {
+  final AgentCodexStatusKind kind;
+  final String pillLabel;
+  final String headline;
+  final String channelSummary;
+  final String settingsTabId;
+  final String settingsSectionId;
+  final bool isDesktop;
+  final String modeLabel;
+  final String builtinModel;
+  final bool builtinAiReady;
+
+  const AgentCodexStatusSummary({
+    required this.kind,
+    required this.pillLabel,
+    required this.headline,
+    required this.channelSummary,
+    required this.settingsTabId,
+    required this.settingsSectionId,
+    required this.isDesktop,
+    required this.modeLabel,
+    required this.builtinModel,
+    required this.builtinAiReady,
+  });
+}
+
+String _formatAgentModeLabel(String mode) {
+  return switch (mode) {
+    'codex_only' => '仅使用 Codex',
+    'builtin_only' => '仅使用内置引擎',
+    _ => '双模自适应（Codex 优先，离线回落内置）',
+  };
+}
+
+/// Computes unified pill label and diagnostic metadata for both Desktop and Mobile clients.
+AgentCodexStatusSummary resolveCodexStatusSummary({
+  required Map<String, dynamic>? probeData,
+  required bool isProbing,
+  required String? probeError,
+  required AppSettings settings,
+}) {
+  final defaultIsDesktop = !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.macOS ||
+          defaultTargetPlatform == TargetPlatform.windows ||
+          defaultTargetPlatform == TargetPlatform.linux);
+  final isDesktop = probeData?['is_desktop'] is bool
+      ? probeData!['is_desktop'] as bool
+      : defaultIsDesktop;
+  final settingsTabId = isDesktop ? 'agent' : 'gateway';
+  final settingsSectionId = isDesktop ? 'agent_mcp' : 'gw_status';
+  final mode = (probeData?['agent_mode'] as String?) ?? settings.agentMode;
+  final modeLabel = _formatAgentModeLabel(mode);
+  final builtinModel = ((probeData?['builtin_model'] as String?)?.trim().isNotEmpty == true)
+      ? (probeData!['builtin_model'] as String).trim()
+      : (settings.openaiModel.trim().isNotEmpty ? settings.openaiModel.trim() : 'gpt-4o-mini');
+  final builtinAiReady = probeData?['builtin_ai_ready'] == true ||
+      (settings.openaiApiKey != null && settings.openaiApiKey!.trim().isNotEmpty);
+
+  if (mode == 'builtin_only') {
+    return AgentCodexStatusSummary(
+      kind: AgentCodexStatusKind.fallback,
+      pillLabel: '内置 · $builtinModel',
+      headline: '已锁定使用内置多轮智能体',
+      channelSummary: '当前调度模式为「仅使用内置引擎」，不会连接 Codex。',
+      settingsTabId: settingsTabId,
+      settingsSectionId: settingsSectionId,
+      isDesktop: isDesktop,
+      modeLabel: modeLabel,
+      builtinModel: builtinModel,
+      builtinAiReady: builtinAiReady,
+    );
+  }
+
+  if (isProbing && probeData == null) {
+    return AgentCodexStatusSummary(
+      kind: AgentCodexStatusKind.probing,
+      pillLabel: '正在检测 Codex…',
+      headline: '正在检测 Codex 连接状态',
+      channelSummary: isDesktop ? '正在检测本机 Codex CLI 与 Readwise MCP…' : '正在探测局域网 / Tailscale / OSS 中继通道…',
+      settingsTabId: settingsTabId,
+      settingsSectionId: settingsSectionId,
+      isDesktop: isDesktop,
+      modeLabel: modeLabel,
+      builtinModel: builtinModel,
+      builtinAiReady: builtinAiReady,
+    );
+  }
+
+  if (probeError != null && probeData == null) {
+    return AgentCodexStatusSummary(
+      kind: builtinAiReady ? AgentCodexStatusKind.fallback : AgentCodexStatusKind.offline,
+      pillLabel: builtinAiReady ? 'Codex 探测失败 · 内置 $builtinModel' : 'Codex 未连接',
+      headline: 'Codex 状态探测失败',
+      channelSummary: probeError,
+      settingsTabId: settingsTabId,
+      settingsSectionId: settingsSectionId,
+      isDesktop: isDesktop,
+      modeLabel: modeLabel,
+      builtinModel: builtinModel,
+      builtinAiReady: builtinAiReady,
+    );
+  }
+
+  if (probeData == null) {
+    return AgentCodexStatusSummary(
+      kind: builtinAiReady ? AgentCodexStatusKind.fallback : AgentCodexStatusKind.offline,
+      pillLabel: builtinAiReady ? 'Codex 待检测 · 内置 $builtinModel' : 'Codex 待检测',
+      headline: '尚未检测 Codex 连接状态',
+      channelSummary: '点击「立即重测」即可实时探测可用通道。',
+      settingsTabId: settingsTabId,
+      settingsSectionId: settingsSectionId,
+      isDesktop: isDesktop,
+      modeLabel: modeLabel,
+      builtinModel: builtinModel,
+      builtinAiReady: builtinAiReady,
+    );
+  }
+
+  if (isDesktop) {
+    final codexOk = probeData['codex_available'] == true;
+    final mcpOk = probeData['readwise_mcp_registered'] == true;
+    if (codexOk) {
+      return AgentCodexStatusSummary(
+        kind: AgentCodexStatusKind.connected,
+        pillLabel: mcpOk ? '本机 Codex + MCP' : '本机 Codex 已就绪',
+        headline: '本机 Codex CLI 已连接',
+        channelSummary: mcpOk
+            ? 'Readwise MCP 已挂载，支持跨全库深度检索与原生生图。'
+            : '本机 Codex 可用，但尚未检测到 Readwise MCP 挂载。',
+        settingsTabId: settingsTabId,
+        settingsSectionId: settingsSectionId,
+        isDesktop: isDesktop,
+        modeLabel: modeLabel,
+        builtinModel: builtinModel,
+        builtinAiReady: builtinAiReady,
+      );
+    }
+    return AgentCodexStatusSummary(
+      kind: (mode == 'codex_only' || !builtinAiReady)
+          ? AgentCodexStatusKind.offline
+          : AgentCodexStatusKind.fallback,
+      pillLabel: builtinAiReady && mode != 'codex_only'
+          ? 'Codex 离线 · 内置 $builtinModel'
+          : 'Codex 未检测到',
+      headline: '未检测到本机 Codex CLI',
+      channelSummary: mode == 'codex_only'
+          ? '当前为「仅使用 Codex」，请前往设置配置 Codex 路径。'
+          : '当前将自动回落至内置多轮智能体（$builtinModel）。',
+      settingsTabId: settingsTabId,
+      settingsSectionId: settingsSectionId,
+      isDesktop: isDesktop,
+      modeLabel: modeLabel,
+      builtinModel: builtinModel,
+      builtinAiReady: builtinAiReady,
+    );
+  }
+
+  // Mobile: LAN / Tailscale / OSS Relay / Offline Fallback
+  final activeChannel = (probeData['active_channel'] ?? 'offline').toString();
+  final latencyMs = (probeData['latency_ms'] as num?)?.toInt();
+  final latencyText = latencyMs != null ? ' · ${latencyMs}ms' : '';
+  final lastSeenSecs = (probeData['mac_last_seen_secs'] as num?)?.toInt();
+
+  if (activeChannel == 'lan_direct') {
+    return AgentCodexStatusSummary(
+      kind: AgentCodexStatusKind.connected,
+      pillLabel: 'Mac Codex · 局域网$latencyText',
+      headline: '已直连 Mac Codex（局域网）',
+      channelSummary: '通过同网局域网高速直连桌面端 Codex 网关。',
+      settingsTabId: settingsTabId,
+      settingsSectionId: settingsSectionId,
+      isDesktop: isDesktop,
+      modeLabel: modeLabel,
+      builtinModel: builtinModel,
+      builtinAiReady: builtinAiReady,
+    );
+  }
+  if (activeChannel == 'tailscale_direct') {
+    return AgentCodexStatusSummary(
+      kind: AgentCodexStatusKind.connected,
+      pillLabel: 'Mac Codex · Tailscale$latencyText',
+      headline: '已直连 Mac Codex（Tailscale 专网）',
+      channelSummary: '通过 Tailscale 加密专网连接桌面端 Codex 网关。',
+      settingsTabId: settingsTabId,
+      settingsSectionId: settingsSectionId,
+      isDesktop: isDesktop,
+      modeLabel: modeLabel,
+      builtinModel: builtinModel,
+      builtinAiReady: builtinAiReady,
+    );
+  }
+  if (activeChannel == 'oss_relay') {
+    final ageSuffix = lastSeenSecs != null ? '（心跳 ${lastSeenSecs}s 前）' : '';
+    return AgentCodexStatusSummary(
+      kind: AgentCodexStatusKind.connected,
+      pillLabel: 'Mac Codex · OSS 中继',
+      headline: '已连接 Mac Codex（5G OSS 加密中继）',
+      channelSummary: '局域网/专网未直连，将通过阿里云 OSS 端到端加密中继调用 Mac Codex$ageSuffix。',
+      settingsTabId: settingsTabId,
+      settingsSectionId: settingsSectionId,
+      isDesktop: isDesktop,
+      modeLabel: modeLabel,
+      builtinModel: builtinModel,
+      builtinAiReady: builtinAiReady,
+    );
+  }
+
+  final offlineHint = lastSeenSecs != null
+      ? 'Mac 上次心跳距今 ${lastSeenSecs}s（已离线或休眠）'
+      : '未探测到在线的 Mac Codex 网关或 OSS 中继心跳';
+  return AgentCodexStatusSummary(
+    kind: (mode == 'codex_only' || !builtinAiReady)
+        ? AgentCodexStatusKind.offline
+        : AgentCodexStatusKind.fallback,
+    pillLabel: builtinAiReady && mode != 'codex_only'
+        ? 'Codex 离线 · 内置 $builtinModel'
+        : 'Codex 离线',
+    headline: 'Mac Codex 当前未连接',
+    channelSummary: mode == 'codex_only'
+        ? '$offlineHint；当前模式为「仅使用 Codex」，任务将无法执行。'
+        : '$offlineHint；当前将自动使用内置多轮智能体（$builtinModel）。',
+    settingsTabId: settingsTabId,
+    settingsSectionId: settingsSectionId,
+    isDesktop: isDesktop,
+    modeLabel: modeLabel,
+    builtinModel: builtinModel,
+    builtinAiReady: builtinAiReady,
+  );
+}
 
 Future<void> showGlobalAgentHubDialog(
   BuildContext context, {
@@ -66,10 +365,17 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
 
   bool _isStreaming = false;
   String _streamingMarkdown = '';
+  String? _streamingEngineCode;
+  String? _streamingEngineLabel;
   List<AgentToolStepModel> _streamingSteps = [];
   void Function()? _cancelStream;
   StreamSubscription<Map<String, dynamic>>? _streamSub;
   bool _isGeneratingQuickAsset = false;
+
+  Map<String, dynamic>? _codexProbeData;
+  bool _isProbingCodex = false;
+  String? _codexProbeError;
+  final ValueNotifier<int> _probeTick = ValueNotifier<int>(0);
 
   AgentCitationModel? _inspectedCitation;
 
@@ -82,6 +388,7 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _loadSessionsAndInitialMessages();
+      unawaited(_probeCodexStatus());
     });
   }
 
@@ -89,9 +396,37 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
   void dispose() {
     _cancelStream?.call();
     _streamSub?.cancel();
+    _probeTick.dispose();
     _inputCtrl.dispose();
     _scrollCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _probeCodexStatus() async {
+    if (_isProbingCodex || !ReaderQCoreBridge.instance.isInitialized) return;
+    setState(() {
+      _isProbingCodex = true;
+      _codexProbeError = null;
+    });
+    _probeTick.value++;
+    try {
+      final raw = await ReaderQCoreBridge.instance
+          .invokeStream('probe_codex_environment', {'force_auto_detect': false})
+          .result;
+      if (!mounted) return;
+      setState(() {
+        _codexProbeData =
+            raw is Map ? Map<String, dynamic>.from(raw) : <String, dynamic>{};
+        _isProbingCodex = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _codexProbeError = e.toString();
+        _isProbingCodex = false;
+      });
+    }
+    _probeTick.value++;
   }
 
   Future<void> _loadSessionsAndInitialMessages() async {
@@ -210,6 +545,8 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
       ];
       _isStreaming = true;
       _streamingMarkdown = '';
+      _streamingEngineCode = null;
+      _streamingEngineLabel = null;
       _streamingSteps = [];
     });
     _scrollToBottom();
@@ -228,11 +565,22 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
       _streamSub = task.events.listen((evt) {
         if (!mounted) return;
         final kind = (evt['event'] ?? '').toString();
-        if (kind == 'chunk') {
+        if (kind == 'engine_selected') {
           setState(() {
-            _streamingMarkdown = (evt['text'] ?? '').toString();
+            _streamingEngineCode = evt['engine']?.toString();
+            _streamingEngineLabel = evt['label']?.toString();
           });
-          _scrollToBottom();
+        } else if (kind == 'chunk') {
+          final cleaned = sanitizeAgentDisplayMarkdown(
+            (evt['text'] ?? '').toString(),
+            forStreaming: true,
+          );
+          if (cleaned.isNotEmpty) {
+            setState(() {
+              _streamingMarkdown = cleaned;
+            });
+            _scrollToBottom();
+          }
         } else if (kind == 'tool_step') {
           final stepMap = evt['step'] as Map<String, dynamic>?;
           if (stepMap != null) {
@@ -257,6 +605,8 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
         _messages = [..._messages, assistantMsg];
         _isStreaming = false;
         _streamingMarkdown = '';
+        _streamingEngineCode = null;
+        _streamingEngineLabel = null;
         _streamingSteps = [];
       });
       unawaited(_refreshSessionsListSilently());
@@ -275,6 +625,8 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
           ),
         ];
         _isStreaming = false;
+        _streamingEngineCode = null;
+        _streamingEngineLabel = null;
       });
     } finally {
       await _streamSub?.cancel();
@@ -604,6 +956,9 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
                     ),
                 ],
               ),
+              const SizedBox(height: 6),
+              // Live Codex Connection & Engine Status Pill
+              _buildCodexStatusPill(palette),
               const SizedBox(height: 6),
               // Scope Selector Pills
               SingleChildScrollView(
@@ -1104,8 +1459,329 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
     );
   }
 
+  Color _statusDotColor(AgentCodexStatusKind kind) {
+    return switch (kind) {
+      AgentCodexStatusKind.connected => const Color(0xFF10B981),
+      AgentCodexStatusKind.fallback => const Color(0xFFF59E0B),
+      AgentCodexStatusKind.offline => const Color(0xFFEF4444),
+      AgentCodexStatusKind.probing => const Color(0xFF6B7280),
+    };
+  }
+
+  Widget _buildCodexStatusPill(ReaderPalette palette) {
+    final settings = ref.watch(settingsProvider);
+    final summary = resolveCodexStatusSummary(
+      probeData: _codexProbeData,
+      isProbing: _isProbingCodex,
+      probeError: _codexProbeError,
+      settings: settings,
+    );
+    final dotColor = _statusDotColor(summary.kind);
+
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: InkWell(
+        key: const ValueKey('agent_codex_status_pill'),
+        borderRadius: BorderRadius.circular(999),
+        onTap: () => _showCodexDiagnosticSheet(palette),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+          decoration: BoxDecoration(
+            color: dotColor.withValues(alpha: 0.1),
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: dotColor.withValues(alpha: 0.38)),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (summary.kind == AgentCodexStatusKind.probing)
+                SizedBox(
+                  width: 9,
+                  height: 9,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.6,
+                    color: dotColor,
+                  ),
+                )
+              else
+                Container(
+                  width: 7,
+                  height: 7,
+                  decoration: BoxDecoration(
+                    color: dotColor,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  summary.pillLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: palette.textPrimary,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
+              Icon(
+                LucideIcons.chevronRight,
+                size: 12,
+                color: palette.textSecondary,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDiagRow(
+    ReaderPalette palette,
+    String label,
+    String value, {
+    Color? valueColor,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 96,
+            child: Text(
+              label,
+              style: TextStyle(fontSize: 12, color: palette.textMuted),
+            ),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: valueColor ?? palette.textPrimary,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showCodexDiagnosticSheet(ReaderPalette palette) async {
+    ReaderHaptics.selectionTick();
+    await showReaderQFrostedBottomSheet<void>(
+      context: context,
+      maxWidth: 460,
+      maxHeightFraction: 0.72,
+      surfaceKey: const ValueKey('agent_codex_diag_sheet'),
+      builder: (sheetCtx) => ValueListenableBuilder<int>(
+        valueListenable: _probeTick,
+        builder: (_, __, ___) {
+          final settings = ref.read(settingsProvider);
+          final summary = resolveCodexStatusSummary(
+            probeData: _codexProbeData,
+            isProbing: _isProbingCodex,
+            probeError: _codexProbeError,
+            settings: settings,
+          );
+          final dotColor = _statusDotColor(summary.kind);
+          final data = _codexProbeData;
+          final latencyMs = (data?['latency_ms'] as num?)?.toInt();
+          final lastSeenSecs = (data?['mac_last_seen_secs'] as num?)?.toInt();
+          final activeChannel = (data?['active_channel'] ?? 'offline').toString();
+          final codexAvailable = data?['codex_available'] == true;
+          final mcpOk = data?['readwise_mcp_registered'] == true;
+          final gwRunning = data?['gateway_running'] == true;
+          final ossOnline = data?['oss_relay_online'] == true;
+
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(18, 14, 18, 18),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 10,
+                        height: 10,
+                        decoration: BoxDecoration(
+                          color: dotColor,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          summary.headline,
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            color: palette.textPrimary,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => Navigator.of(sheetCtx).pop(),
+                        icon: Icon(
+                          LucideIcons.x,
+                          size: 16,
+                          color: palette.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    summary.channelSummary,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.45,
+                      color: palette.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: palette.surfaceElevated,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: palette.border),
+                    ),
+                    child: Column(
+                      children: [
+                        _buildDiagRow(palette, '调度模式', summary.modeLabel),
+                        if (summary.isDesktop) ...[
+                          _buildDiagRow(
+                            palette,
+                            '本机 Codex',
+                            codexAvailable
+                                ? (data?['version']?.toString() ?? '已就绪')
+                                : '未检测到',
+                            valueColor: codexAvailable
+                                ? const Color(0xFF10B981)
+                                : const Color(0xFFF59E0B),
+                          ),
+                          _buildDiagRow(
+                            palette,
+                            'Readwise MCP',
+                            mcpOk ? '已挂载' : '未挂载',
+                            valueColor: mcpOk
+                                ? const Color(0xFF10B981)
+                                : palette.textSecondary,
+                          ),
+                          _buildDiagRow(
+                            palette,
+                            '桌面网关',
+                            gwRunning ? '运行中' : '未运行',
+                          ),
+                        ] else ...[
+                          _buildDiagRow(
+                            palette,
+                            '当前直连通道',
+                            switch (activeChannel) {
+                              'lan_direct' =>
+                                '局域网直连${latencyMs != null ? " (${latencyMs}ms)" : ""}',
+                              'tailscale_direct' =>
+                                'Tailscale 专网${latencyMs != null ? " (${latencyMs}ms)" : ""}',
+                              'oss_relay' => '5G OSS 加密中继',
+                              _ => '未连接（离线）',
+                            },
+                            valueColor: activeChannel == 'offline'
+                                ? const Color(0xFFEF4444)
+                                : const Color(0xFF10B981),
+                          ),
+                          _buildDiagRow(
+                            palette,
+                            'OSS 5G 中继',
+                            ossOnline
+                                ? '在线${lastSeenSecs != null ? "（心跳 ${lastSeenSecs}s 前）" : ""}'
+                                : (lastSeenSecs != null
+                                    ? '离线（上次心跳 ${lastSeenSecs}s 前）'
+                                    : '未检测到在线信标'),
+                          ),
+                        ],
+                        _buildDiagRow(
+                          palette,
+                          '回落内置模型',
+                          '${summary.builtinModel}（${summary.builtinAiReady ? "API Key 已就绪" : "未配置 Key"}）',
+                          valueColor: summary.builtinAiReady
+                              ? palette.textPrimary
+                              : const Color(0xFFEF4444),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          key: const ValueKey('agent_codex_diag_retest_btn'),
+                          onPressed: _isProbingCodex ? null : _probeCodexStatus,
+                          icon: _isProbingCodex
+                              ? SizedBox(
+                                  width: 13,
+                                  height: 13,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 1.8,
+                                    color: palette.accent,
+                                  ),
+                                )
+                              : const Icon(LucideIcons.refreshCw, size: 14),
+                          label: Text(_isProbingCodex ? '检测中…' : '立即重测'),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: FilledButton.icon(
+                          key: const ValueKey('agent_codex_diag_settings_btn'),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: palette.accent,
+                            foregroundColor: Colors.white,
+                          ),
+                          onPressed: () {
+                            Navigator.of(sheetCtx).pop();
+                            widget.onNavigateAway?.call();
+                            ref.read(rightInspectorTabProvider.notifier).state =
+                                null;
+                            ref
+                                .read(activeDocumentProvider.notifier)
+                                .selectDocument(null);
+                            ref
+                                .read(pendingSettingsTargetProvider.notifier)
+                                .state = (
+                              tabId: summary.settingsTabId,
+                              sectionId: summary.settingsSectionId,
+                            );
+                            ref
+                                .read(workspaceFilterProvider.notifier)
+                                .update((s) => s.copyWith(navTab: 'settings'));
+                          },
+                          icon: const Icon(LucideIcons.settings, size: 14),
+                          label: const Text('前往智能体设置'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   Widget _buildMessageBubble(ReaderPalette palette, AgentMessageModel msg) {
     final isUser = msg.role == 'user';
+    final settings = ref.watch(settingsProvider);
     if (isUser) {
       return Align(
         alignment: Alignment.centerRight,
@@ -1128,6 +1804,8 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
       );
     }
 
+    final displayMarkdown = sanitizeAgentDisplayMarkdown(msg.content);
+
     return Container(
       margin: const EdgeInsets.only(bottom: 14),
       padding: const EdgeInsets.all(12),
@@ -1148,7 +1826,7 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
           if (msg.toolSteps.isNotEmpty)
             _buildToolStepsTrace(palette, msg.toolSteps),
           NativeMarkdownView(
-            markdown: msg.content,
+            markdown: displayMarkdown,
             palette: palette,
             baseFontSize: 13.5,
             onLinkTap: (url, label) =>
@@ -1221,11 +1899,10 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
           if (msg.engineUsed.isNotEmpty) ...[
             const SizedBox(height: 6),
             Text(
-              switch (msg.engineUsed) {
-                'codex_cli' => '⚡ 由本机 Codex 智能体 + MCP 驱动',
-                'desktop_gateway' => '🖥️ 由桌面端 Codex 网关远程驱动',
-                _ => '🤖 由 ReaderQ 内置多轮工具智能体驱动',
-              },
+              formatAgentEngineFooterLabel(
+                msg.engineUsed,
+                builtinModel: settings.openaiModel,
+              ),
               style: TextStyle(fontSize: 10.5, color: palette.textMuted),
             ),
           ],
@@ -1235,6 +1912,15 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
   }
 
   Widget _buildStreamingBubble(ReaderPalette palette) {
+    final isCodexEngine = _streamingEngineCode != null &&
+        _streamingEngineCode != 'rust_builtin';
+    final badgeColor = _streamingEngineCode == null
+        ? palette.textMuted
+        : (isCodexEngine ? const Color(0xFF10B981) : const Color(0xFFF59E0B));
+    final badgeText = _streamingEngineLabel?.trim().isNotEmpty == true
+        ? '${isCodexEngine ? "⚡" : "🤖"} 本轮由 ${_streamingEngineLabel!.trim()} 驱动'
+        : '⏳ 正在协商最佳智能体引擎…';
+
     return Container(
       margin: const EdgeInsets.only(bottom: 14),
       padding: const EdgeInsets.all(12),
@@ -1246,6 +1932,25 @@ class _UnifiedAgentHubState extends ConsumerState<UnifiedAgentHub> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: badgeColor.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: badgeColor.withValues(alpha: 0.35)),
+              ),
+              child: Text(
+                badgeText,
+                style: TextStyle(
+                  fontSize: 10.8,
+                  fontWeight: FontWeight.w600,
+                  color: badgeColor,
+                ),
+              ),
+            ),
+          ),
           _buildToolStepsTrace(palette, _streamingSteps,
               initiallyExpanded: true),
           if (_streamingMarkdown.isEmpty)

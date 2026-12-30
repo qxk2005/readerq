@@ -601,6 +601,10 @@ final halfFoldedReaderDeltaProvider = StateProvider<double>((ref) => 0.0);
 /// Focuses & scrolls directly to a target highlight card inside `InspectorPanels` (`划线笔记`).
 final pendingFocusHighlightIdProvider = StateProvider<String?>((ref) => null);
 
+/// Deep-link target to open a specific category & subsection inside `SettingsView`.
+final pendingSettingsTargetProvider =
+    StateProvider<({String tabId, String? sectionId})?>((ref) => null);
+
 /// Cross-mode (`reader` vs `blog`) highlight jump request when tapping `定位段落` in `划线笔记`.
 final pendingJumpHighlightRequestProvider = StateProvider<
     ({

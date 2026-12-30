@@ -300,7 +300,17 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       unawaited(_loadAndroidWidgetStatus());
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && ReaderQCoreBridge.instance.isInitialized) {
+      if (!mounted) return;
+      final pendingTarget = ref.read(pendingSettingsTargetProvider);
+      if (pendingTarget != null) {
+        ref.read(pendingSettingsTargetProvider.notifier).state = null;
+        _jumpToSection(
+          pendingTarget.tabId,
+          pendingTarget.sectionId,
+          enterCompactDetail: true,
+        );
+      }
+      if (ReaderQCoreBridge.instance.isInitialized) {
         unawaited(_probeCloudDiffNow());
         unawaited(_refreshTtsCacheStats());
         if (TtsVoiceCatalog.isZonosSupportedPlatform) {
@@ -2409,6 +2419,19 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<({String tabId, String? sectionId})?>(
+      pendingSettingsTargetProvider,
+      (_, next) {
+        if (next != null) {
+          ref.read(pendingSettingsTargetProvider.notifier).state = null;
+          _jumpToSection(
+            next.tabId,
+            next.sectionId,
+            enterCompactDetail: true,
+          );
+        }
+      },
+    );
     ref.listen<AppSettings>(settingsProvider, (prev, next) {
       final cloudUpdated = prev != null &&
           next.icloudAppliedMs > 0 &&

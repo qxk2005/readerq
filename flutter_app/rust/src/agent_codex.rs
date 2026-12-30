@@ -2,6 +2,7 @@ use crate::agent_store::list_work_topics;
 use crate::db::{
     get_document_full, get_settings, open_db, query_documents, query_highlights, save_settings_map,
 };
+use crate::html_ast::strip_llm_control_and_tool_markup;
 use crate::models::{AgentToolStep, AppSettings, ArticleBlock, DocumentQuery, OssConfig};
 use crate::oss_vault::{
     build_ai_http_client, build_http_client, oss_config_from_settings, oss_delete_object,
@@ -15,10 +16,11 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{anyhow, Context, Result};
 use once_cell::sync::Lazy;
 use rand::RngCore;
+use regex::Regex;
 use reqwest::Client;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -390,6 +392,7 @@ pub async fn probe_codex_environment_ex(db_path: &Path, force_auto_detect: bool)
         let mut gw_reachable = false;
         let mut active_channel = "offline";
         let mut active_lan_url: Option<String> = candidates.first().cloned();
+        let mut active_latency_ms: Option<i64> = None;
         if !candidates.is_empty() {
             if let Ok(fast_client) = Client::builder()
                 .connect_timeout(Duration::from_millis(1100))
@@ -397,10 +400,12 @@ pub async fn probe_codex_environment_ex(db_path: &Path, force_auto_detect: bool)
                 .build()
             {
                 for cand in &candidates {
+                    let t0 = Instant::now();
                     let probe_url = format!("{}/health", cand.trim_end_matches('/'));
                     if let Ok(resp) = fast_client.get(&probe_url).send().await {
                         if resp.status().is_success() {
                             gw_reachable = true;
+                            active_latency_ms = Some(t0.elapsed().as_millis() as i64);
                             active_lan_url = Some(cand.clone());
                             active_channel = if is_tailscale_endpoint(cand) {
                                 "tailscale_direct"
@@ -420,9 +425,12 @@ pub async fn probe_codex_environment_ex(db_path: &Path, force_auto_detect: bool)
         return Ok(json!({
             "is_desktop": false,
             "codex_available": false,
+            "agent_mode": settings.agent_mode,
+            "builtin_model": settings.openai_model.as_deref().unwrap_or("gpt-4o-mini"),
             "mobile_gateway_configured": !candidates.is_empty() || (settings.oss_relay_enabled && oss_config_from_settings(&settings).is_ok()),
             "mobile_gateway_reachable": gw_reachable,
             "active_channel": active_channel,
+            "latency_ms": active_latency_ms,
             "oss_relay_online": oss_relay_online && settings.oss_relay_enabled,
             "oss_relay_configured": oss_config_from_settings(&settings).is_ok(),
             "discovered_lan_url": active_lan_url,
@@ -454,6 +462,8 @@ pub async fn probe_codex_environment_ex(db_path: &Path, force_auto_detect: bool)
             return Ok(json!({
                 "is_desktop": true,
                 "codex_available": false,
+                "agent_mode": settings.agent_mode,
+                "builtin_model": settings.openai_model.as_deref().unwrap_or("gpt-4o-mini"),
                 "codex_path": null,
                 "auto_detected_codex_path": auto_bin.map(|p| p.display().to_string()),
                 "version": null,
@@ -524,6 +534,8 @@ pub async fn probe_codex_environment_ex(db_path: &Path, force_auto_detect: bool)
         Ok(json!({
             "is_desktop": true,
             "codex_available": true,
+            "agent_mode": settings.agent_mode,
+            "builtin_model": settings.openai_model.as_deref().unwrap_or("gpt-4o-mini"),
             "codex_path": bin.display().to_string(),
             "auto_detected_codex_path": auto_bin.map(|p| p.display().to_string()),
             "version": version,
@@ -1427,6 +1439,128 @@ fn resolve_effective_codex_model(settings: &AppSettings) -> Option<String> {
 // Built-in Cross-Platform Rust Tool-Calling Agent (Mobile & Fallback Engine)
 // ============================================================================
 
+const MAX_BUILTIN_TOOL_ROUNDS: usize = 6;
+const MAX_BUILTIN_TOOL_CALLS_PER_ROUND: usize = 6;
+const MAX_TOOL_EVIDENCE_CHARS: usize = 6000;
+
+static DSML_INVOKE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(?is)<\s*[|｜]\s*DSML\s*[|｜]\s*invoke\s+name\s*=\s*"([^"]+)"\s*>([\s\S]*?)<\s*/\s*[|｜]\s*DSML\s*[|｜]\s*invoke\s*>"#,
+    )
+    .unwrap()
+});
+static DSML_PARAM_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(?is)<\s*[|｜]\s*DSML\s*[|｜]\s*parameter\s+name\s*=\s*"([^"]+)"(?:\s+string\s*=\s*"(true|false)")?\s*>([\s\S]*?)<\s*/\s*[|｜]\s*DSML\s*[|｜]\s*parameter\s*>"#,
+    )
+    .unwrap()
+});
+static TOOL_CALL_TAG_EXTRACT_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?is)<tool_call>\s*([\s\S]*?)\s*</tool_call>").unwrap());
+static RAW_TOOL_MARKUP_DETECT_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)<\s*[|｜]\s*DSML\s*[|｜]|<tool_call>|<[|｜]tool[\u{2581}_]calls[\u{2581}_]begin[|｜]>")
+        .unwrap()
+});
+
+#[derive(Debug, Clone)]
+struct ParsedToolCall {
+    id: String,
+    name: String,
+    arguments: Value,
+}
+
+fn is_builtin_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "search_knowledge_base" | "read_document_blocks" | "get_work_research_topics"
+    )
+}
+
+fn contains_raw_tool_markup(raw: &str) -> bool {
+    RAW_TOOL_MARKUP_DETECT_RE.is_match(raw)
+}
+
+fn extract_text_tool_calls(raw: &str) -> Vec<ParsedToolCall> {
+    let mut parsed = Vec::new();
+    let mut seq = 0usize;
+
+    // 1. DeepSeek DSML (`<｜DSML｜invoke name="...">` with fullwidth/halfwidth bars & arbitrary spaces)
+    for inv in DSML_INVOKE_RE.captures_iter(raw) {
+        let name = inv.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        if !is_builtin_tool_name(name) {
+            continue;
+        }
+        let body = inv.get(2).map(|m| m.as_str()).unwrap_or("");
+        let mut args_map = serde_json::Map::new();
+        for p in DSML_PARAM_RE.captures_iter(body) {
+            let p_name = p.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            if p_name.is_empty() {
+                continue;
+            }
+            let is_str_flag = p.get(2).map(|m| m.as_str().trim()).unwrap_or("true");
+            let p_val_raw = p.get(3).map(|m| m.as_str().trim()).unwrap_or("");
+            let p_val = if is_str_flag.eq_ignore_ascii_case("false") {
+                serde_json::from_str::<Value>(p_val_raw)
+                    .unwrap_or_else(|_| Value::String(p_val_raw.to_string()))
+            } else {
+                Value::String(p_val_raw.to_string())
+            };
+            args_map.insert(p_name.to_string(), p_val);
+        }
+        parsed.push(ParsedToolCall {
+            id: format!("dsml_call_{seq}"),
+            name: name.to_string(),
+            arguments: Value::Object(args_map),
+        });
+        seq += 1;
+    }
+
+    // 2. XML `<tool_call>{ "name": ..., "arguments": ... }</tool_call>` (Qwen / OpenAI-proxy style)
+    if parsed.is_empty() {
+        for cap in TOOL_CALL_TAG_EXTRACT_RE.captures_iter(raw) {
+            let inner = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            if let Ok(obj) = serde_json::from_str::<Value>(inner) {
+                let name = obj
+                    .get("name")
+                    .or_else(|| obj.get("function").and_then(|f| f.get("name")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !is_builtin_tool_name(name) {
+                    continue;
+                }
+                let raw_args = obj
+                    .get("arguments")
+                    .or_else(|| obj.get("function").and_then(|f| f.get("arguments")));
+                let args_val = match raw_args {
+                    Some(Value::Object(m)) => Value::Object(m.clone()),
+                    Some(Value::String(s)) => {
+                        serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
+                    }
+                    _ => json!({}),
+                };
+                parsed.push(ParsedToolCall {
+                    id: format!("xml_call_{seq}"),
+                    name: name.to_string(),
+                    arguments: args_val,
+                });
+                seq += 1;
+            }
+        }
+    }
+
+    parsed
+}
+
+fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars).collect();
+    out.push_str("…（已截断）");
+    out
+}
+
 pub async fn run_builtin_tool_agent_stream<F>(
     db_path: &Path,
     settings: &AppSettings,
@@ -1450,9 +1584,18 @@ where
         .unwrap_or("https://api.openai.com/v1");
     let model = settings.openai_model.as_deref().unwrap_or("gpt-4o-mini");
 
+    on_event(json!({
+        "event": "engine_selected",
+        "engine": "rust_builtin",
+        "label": format!("内置多轮智能体 · {model}"),
+        "model": model,
+    }));
+
     let ai_client = build_ai_http_client()?;
     let http_client = build_http_client()?;
     let mut tool_steps = Vec::new();
+    let mut collected_tool_evidence: Vec<String> = Vec::new();
+    let mut executed_call_keys: HashSet<String> = HashSet::new();
 
     let tools = json!([
         {
@@ -1499,23 +1642,31 @@ where
     ]);
 
     let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
-    messages.extend(history);
+    messages.extend(history.clone());
     messages.push(json!({ "role": "user", "content": user_prompt }));
 
     let endpoint = resolve_chat_completions_endpoint(base_url);
+    let m_low = model.trim().to_lowercase();
+    let supports_temperature = !m_low.starts_with("o1")
+        && !m_low.starts_with("o3")
+        && !m_low.starts_with("o4")
+        && !m_low.starts_with("gpt-5")
+        && !m_low.contains("deepseek-reasoner");
 
-    // Up to 3 autonomous tool-calling hops before final streaming synthesis
-    for round in 0..3 {
+    // Up to MAX_BUILTIN_TOOL_ROUNDS autonomous tool-calling hops before clean streaming synthesis
+    for round in 0..MAX_BUILTIN_TOOL_ROUNDS {
         if cancel.load(Ordering::Relaxed) {
             return Err(anyhow!("智能体任务已取消"));
         }
-        let body = json!({
+        let mut body = json!({
             "model": model,
             "messages": messages,
             "tools": tools,
             "tool_choice": "auto",
-            "temperature": 0.3,
         });
+        if supports_temperature {
+            body["temperature"] = json!(0.3);
+        }
 
         let resp = ai_client
             .post(&endpoint)
@@ -1542,46 +1693,110 @@ where
             break;
         };
 
-        let Some(tool_calls) = choice_msg
+        let mut round_calls: Vec<ParsedToolCall> = Vec::new();
+        let mut used_structured_calls = false;
+
+        if let Some(tool_calls) = choice_msg
             .get("tool_calls")
             .and_then(|tc| tc.as_array())
             .filter(|arr| !arr.is_empty())
-        else {
-            // Model chose to answer directly without further tool calls!
-            if let Some(direct_txt) = choice_msg.get("content").and_then(|c| c.as_str()) {
-                if !direct_txt.trim().is_empty() && round > 0 {
-                    on_event(json!({ "event": "chunk", "text": direct_txt }));
+        {
+            used_structured_calls = true;
+            for (idx, tc) in tool_calls.iter().take(MAX_BUILTIN_TOOL_CALLS_PER_ROUND).enumerate() {
+                let tc_id = tc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&format!("call_{round}_{idx}"))
+                    .to_string();
+                let fn_name = tc
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let args_str = tc
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("{}");
+                let args_val: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                round_calls.push(ParsedToolCall {
+                    id: tc_id,
+                    name: fn_name.to_string(),
+                    arguments: args_val,
+                });
+            }
+        } else if let Some(content_raw) = choice_msg.get("content").and_then(|c| c.as_str()) {
+            let recovered = extract_text_tool_calls(content_raw);
+            if !recovered.is_empty() {
+                round_calls = recovered
+                    .into_iter()
+                    .take(MAX_BUILTIN_TOOL_CALLS_PER_ROUND)
+                    .collect();
+            } else {
+                // Model chose to answer directly without further tool calls
+                let has_raw_markup = contains_raw_tool_markup(content_raw);
+                let clean_direct = strip_llm_control_and_tool_markup(content_raw);
+                if !clean_direct.is_empty() && !has_raw_markup {
+                    on_event(json!({ "event": "chunk", "text": clean_direct }));
                     return Ok(AgentExecutionOutput {
-                        text: direct_txt.to_string(),
+                        text: clean_direct,
                         tool_steps,
                         engine_used: "rust_builtin".to_string(),
                         generated_image_paths: Vec::new(),
                         generated_assets: Vec::new(),
                     });
                 }
+                break;
             }
+        } else {
             break;
-        };
+        }
 
-        messages.push(choice_msg.clone());
+        if round_calls.is_empty() {
+            break;
+        }
 
-        for (idx, tc) in tool_calls.iter().enumerate() {
-            let tc_id = tc
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("call_0")
-                .to_string();
-            let fn_name = tc
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let args_str = tc
-                .get("function")
-                .and_then(|f| f.get("arguments"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("{}");
-            let args_val: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+        if used_structured_calls {
+            messages.push(choice_msg.clone());
+        } else {
+            let normalized_tcs: Vec<Value> = round_calls
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "type": "function",
+                        "function": {
+                            "name": c.name,
+                            "arguments": c.arguments.to_string(),
+                        }
+                    })
+                })
+                .collect();
+            messages.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": normalized_tcs,
+            }));
+        }
+
+        for (idx, call) in round_calls.iter().enumerate() {
+            let fn_name = call.name.as_str();
+            let args_val = &call.arguments;
+            let args_str = args_val.to_string();
+            let dedup_key = format!("{fn_name}::{args_str}");
+
+            if !executed_call_keys.insert(dedup_key) {
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": json!({
+                        "note": "该完全相同的工具调用已在前序步骤执行过，请勿重复调用，直接利用已有结果继续或完成总结。"
+                    })
+                    .to_string(),
+                }));
+                continue;
+            }
 
             let step_id = format!("builtin_{round}_{idx}");
             let step_label = match fn_name {
@@ -1607,9 +1822,10 @@ where
 
             let step_start = Instant::now();
             let tool_result =
-                execute_builtin_tool(db_path, settings, &http_client, fn_name, &args_val)
+                execute_builtin_tool(db_path, settings, &http_client, fn_name, args_val)
                     .await
                     .unwrap_or_else(|e| json!({ "error": e.to_string() }));
+            let tool_result_str = tool_result.to_string();
 
             let done_step = AgentToolStep {
                 step_id,
@@ -1622,28 +1838,92 @@ where
             upsert_step_in_vec(&mut tool_steps, done_step.clone());
             on_event(json!({ "event": "tool_step", "step": done_step }));
 
+            let evidence_snippet = truncate_utf8_chars(&tool_result_str, MAX_TOOL_EVIDENCE_CHARS);
+            collected_tool_evidence.push(format!(
+                "### 工具结果 [{round}.{idx}] `{fn_name}`\n参数：{}\n返回：\n{evidence_snippet}",
+                truncate_utf8_chars(&args_str, 240)
+            ));
+
             messages.push(json!({
                 "role": "tool",
-                "tool_call_id": tc_id,
-                "content": tool_result.to_string(),
+                "tool_call_id": call.id,
+                "content": tool_result_str,
             }));
         }
     }
 
-    // Stream final synthesized response
-    let final_text = stream_openai_completion(
+    // Build a clean tool-free synthesis prompt so DeepSeek / reasoning models never emit leaked DSML calls
+    let mut synthesis_messages = vec![json!({ "role": "system", "content": system_prompt })];
+    synthesis_messages.extend(history);
+    synthesis_messages.push(json!({ "role": "user", "content": user_prompt }));
+    if !collected_tool_evidence.is_empty() {
+        synthesis_messages.push(json!({
+            "role": "user",
+            "content": format!(
+                "## 已完成检索的知识库工具证据（共 {} 条）\n{}\n\n---\n【系统收尾指令】工具调用阶段已结束，当前模式已禁用所有工具。请严禁再输出任何 DSML、XML 或 JSON 工具调用代码（例如 `<｜DSML｜calls>`、`<tool_call>`），直接基于上述检索结果与前置上下文，用简体中文给出结构化、句句可溯源的最终回答。",
+                collected_tool_evidence.len(),
+                collected_tool_evidence.join("\n\n")
+            ),
+        }));
+    }
+
+    // Stream final synthesized response (auto-retry once if upstream still leaked raw tool markup and got stripped empty)
+    let first_attempt = stream_openai_completion(
         &ai_client,
         base_url,
         api_key,
         model,
-        messages,
+        synthesis_messages.clone(),
         6144,
-        cancel,
+        cancel.clone(),
         |partial| {
-            on_event(json!({ "event": "chunk", "text": partial }));
+            let cleaned_partial = strip_llm_control_and_tool_markup(partial);
+            if !cleaned_partial.is_empty() {
+                on_event(json!({ "event": "chunk", "text": cleaned_partial }));
+            }
         },
     )
-    .await?;
+    .await;
+
+    let mut final_text = match first_attempt {
+        Ok(raw) => strip_llm_control_and_tool_markup(&raw),
+        Err(e) => {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(e);
+            }
+            String::new()
+        }
+    };
+
+    if (final_text.trim().is_empty() || contains_raw_tool_markup(&final_text))
+        && !cancel.load(Ordering::Relaxed)
+    {
+        synthesis_messages.push(json!({
+            "role": "user",
+            "content": "你刚才的输出包含了无效的工具调用代码或为空，系统已自动拦截。当前不能再调用任何工具，请立刻只用简体中文输出最终的阅读分析与结论（可引用上述已检索到的证据并标注溯源标记），严禁出现任何 XML/DSML 标签。",
+        }));
+        let retry_raw = stream_openai_completion(
+            &ai_client,
+            base_url,
+            api_key,
+            model,
+            synthesis_messages,
+            6144,
+            cancel,
+            |partial| {
+                let cleaned_partial = strip_llm_control_and_tool_markup(partial);
+                if !cleaned_partial.is_empty() {
+                    on_event(json!({ "event": "chunk", "text": cleaned_partial }));
+                }
+            },
+        )
+        .await?;
+        final_text = strip_llm_control_and_tool_markup(&retry_raw);
+    }
+
+    if final_text.trim().is_empty() {
+        return Err(anyhow!("智能体未能生成有效正文回答，请稍后重试或切换模型"));
+    }
 
     Ok(AgentExecutionOutput {
         text: final_text,
@@ -2982,6 +3262,11 @@ where
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     if mode != "builtin_only" {
         if resolve_codex_binary(settings).is_some() {
+            on_event(json!({
+                "event": "engine_selected",
+                "engine": "codex_cli",
+                "label": "本机 Codex + MCP",
+            }));
             match run_codex_exec_stream(
                 db_path,
                 settings,
@@ -3087,13 +3372,28 @@ where
             )
             .await
             {
-                Ok(out) => {
+                Ok(mut out) => {
                     let is_ts = is_tailscale_endpoint(cand);
+                    let refined_engine = if is_ts {
+                        "tailscale_gateway"
+                    } else {
+                        "lan_gateway"
+                    };
+                    out.engine_used = refined_engine.to_string();
+                    on_event(json!({
+                        "event": "engine_selected",
+                        "engine": refined_engine,
+                        "label": if is_ts {
+                            "Mac Codex · Tailscale 直连"
+                        } else {
+                            "Mac Codex · 局域网直连"
+                        },
+                    }));
                     on_event(json!({
                         "event": "tool_step",
                         "step": AgentToolStep {
                             step_id: "lan_direct".to_string(),
-                            tool_name: if is_ts { "tailscale_gateway" } else { "lan_gateway" }.to_string(),
+                            tool_name: refined_engine.to_string(),
                             label: if is_ts {
                                 "🌐 已通过 Tailscale 专网直连 Mac Codex 完成推理"
                             } else {
@@ -3118,6 +3418,11 @@ where
 
         // 2b. If LAN/Tailscale not reachable (e.g. outdoor 5G without Tailscale!) AND OSS relay enabled & fresh (<55s)
         if mac_oss_online && settings.oss_relay_enabled {
+            on_event(json!({
+                "event": "engine_selected",
+                "engine": "oss_relay_codex",
+                "label": "Mac Codex · OSS 加密中继",
+            }));
             match call_oss_encrypted_relay(
                 db_path,
                 settings,
@@ -3832,4 +4137,189 @@ where
     }
 
     Ok(result_doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_extract_text_tool_calls_dsml_and_qwen() {
+        let dsml_sample = r#"< | DSML | calls>
+< | DSML | invoke
+name="read_document_blocks">
+< | DSML | parameter name="document_id"
+string="true">01m541jveh7wk06tg38zf37e01<
+/ | DSML | parameter>
+< | DSML | parameter name="keyword_focus"
+string="true">软件护城河 复制边界 兼容性 权限
+</ | DSML | parameter>
+</ | DSML | invoke>
+< | DSML | invoke name="evil_shell_exec">
+< | DSML | parameter name="cmd" string="true">rm -rf /</ | DSML | parameter>
+</ | DSML | invoke>
+</ | DSML | calls>"#;
+
+        let calls = extract_text_tool_calls(dsml_sample);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_document_blocks");
+        assert_eq!(
+            calls[0].arguments.get("document_id").and_then(|v| v.as_str()),
+            Some("01m541jveh7wk06tg38zf37e01")
+        );
+        assert_eq!(
+            calls[0].arguments.get("keyword_focus").and_then(|v| v.as_str()),
+            Some("软件护城河 复制边界 兼容性 权限")
+        );
+        assert!(contains_raw_tool_markup(dsml_sample));
+
+        let qwen_sample = r#"<tool_call>{"name":"search_knowledge_base","arguments":{"query":"护城河","limit":5}}</tool_call>"#;
+        let q_calls = extract_text_tool_calls(qwen_sample);
+        assert_eq!(q_calls.len(), 1);
+        assert_eq!(q_calls[0].name, "search_knowledge_base");
+        assert_eq!(q_calls[0].arguments.get("limit").and_then(|v| v.as_i64()), Some(5));
+        assert!(contains_raw_tool_markup(qwen_sample));
+    }
+
+    #[tokio::test]
+    async fn test_builtin_tool_agent_dsml_leak_recovery_with_mock_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let req_count_srv = req_count.clone();
+        let seen_bodies_srv = seen_bodies.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = match sock.read(&mut tmp).await {
+                        Ok(n) if n > 0 => n,
+                        _ => break,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let body_json: Value = if let Some(he) = header_end {
+                    serde_json::from_slice(&buf[he..]).unwrap_or_else(|_| json!({}))
+                } else {
+                    json!({})
+                };
+                seen_bodies_srv.lock().unwrap().push(body_json);
+                let idx = req_count_srv.fetch_add(1, Ordering::SeqCst);
+
+                let (content_type, body) = match idx {
+                    // Round 0 (tools enabled): model leaks DSML into `content` instead of `tool_calls`
+                    0 => {
+                        let resp = json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "<｜DSML｜calls><｜DSML｜invoke name=\"get_work_research_topics\"></｜DSML｜invoke></｜DSML｜calls>"
+                                }
+                            }]
+                        });
+                        ("application/json", resp.to_string())
+                    }
+                    // Round 1 (tools enabled): return empty tool-call stop to transition to synthesis
+                    1 => {
+                        let resp = json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "<｜DSML｜calls><｜DSML｜invoke name=\"unknown_tool\"></｜DSML｜invoke></｜DSML｜calls>"
+                                }
+                            }]
+                        });
+                        ("application/json", resp.to_string())
+                    }
+                    // Synthesis attempt 1 (stream): model STILL leaks only DSML -> stripped empty -> must trigger retry!
+                    2 => {
+                        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"<｜DSML｜calls><｜DSML｜invoke name=\\\"read_document_blocks\\\"></｜DSML｜invoke></｜DSML｜calls>\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                        ("text/event-stream", sse.to_string())
+                    }
+                    // Synthesis retry (stream): clean Chinese final answer
+                    _ => {
+                        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"核心结论：已成功完成跨库检索与自动收尾。\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                        ("text/event-stream", sse.to_string())
+                    }
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            }
+        });
+
+        let tmp_db = std::env::temp_dir().join(format!(
+            "rq_dsml_recovery_{}.db",
+            chrono::Utc::now().timestamp_micros()
+        ));
+        {
+            let _conn = open_db(&tmp_db).unwrap();
+        }
+        let mut settings = AppSettings::default();
+        settings.openai_api_key = Some("sk-test-mock".to_string());
+        settings.openai_base_url = Some(format!("http://{addr}/v1"));
+        settings.openai_model = Some("deepseek-chat".to_string());
+
+        let mut events = Vec::new();
+        let out = run_builtin_tool_agent_stream(
+            &tmp_db,
+            &settings,
+            "你是 ReaderQ 智能体。",
+            "检索我的研究课题",
+            Vec::new(),
+            Arc::new(AtomicBool::new(false)),
+            |evt| events.push(evt),
+        )
+        .await
+        .unwrap();
+
+        server.abort();
+        let _ = std::fs::remove_file(&tmp_db);
+
+        assert_eq!(out.engine_used, "rust_builtin");
+        assert!(out.text.contains("核心结论：已成功完成跨库检索与自动收尾。"));
+        assert!(!out.text.contains("DSML"));
+        assert!(events.iter().any(|e| e.get("event").and_then(|v| v.as_str()) == Some("engine_selected")));
+        assert!(events.iter().any(|e| {
+            e.get("event").and_then(|v| v.as_str()) == Some("tool_step")
+                && e.get("step").and_then(|s| s.get("tool_name")).and_then(|v| v.as_str()) == Some("get_work_research_topics")
+        }));
+
+        // Verify synthesis requests contain NO raw `role: "tool"` messages or `tool_calls`
+        let bodies = seen_bodies.lock().unwrap();
+        assert!(bodies.len() >= 4);
+        let synth_msgs = bodies[2].get("messages").and_then(|v| v.as_array()).unwrap();
+        assert!(synth_msgs.iter().all(|m| m.get("role").and_then(|v| v.as_str()) != Some("tool")));
+        assert!(synth_msgs.iter().all(|m| m.get("tool_calls").is_none()));
+    }
 }

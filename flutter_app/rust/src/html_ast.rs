@@ -24,6 +24,22 @@ static MD_LINK_INLINE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(\*\*[^*]+\*\*|\*[^*\n]+\*|`[^`\n]+`|\[[^\]]+\]\([^)]+\))").unwrap());
 static THINK_BLOCK_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?s)<think>.*?</think>").unwrap());
+static DSML_CALLS_BLOCK_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?is)<\s*[|｜]\s*DSML\s*[|｜]\s*(?:function_)?calls\s*>[\s\S]*?<\s*/\s*[|｜]\s*DSML\s*[|｜]\s*(?:function_)?calls\s*>",
+    )
+    .unwrap()
+});
+static DSML_START_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)<\s*[|｜]\s*DSML\s*[|｜]").unwrap());
+static TOOL_CALL_XML_BLOCK_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?is)<tool_call>\s*[\s\S]*?</tool_call>").unwrap());
+static DEEPSEEK_LEGACY_TOOL_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?s)<[|｜]tool[\u{2581}_]calls[\u{2581}_]begin[|｜]>[\s\S]*?(?:<[|｜]tool[\u{2581}_]calls[\u{2581}_]end[|｜]>|$)",
+    )
+    .unwrap()
+});
 
 /// UTF-16 code unit length (matches Dart String.length & JS DOM textContent.length).
 #[inline]
@@ -31,15 +47,34 @@ pub fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-pub fn strip_llm_think_blocks(input: &str) -> String {
-    let cleaned = THINK_BLOCK_RE.replace_all(input, "");
-    // Also strip an unclosed trailing <think>... during live streaming
+/// Strip reasoning `<think>` blocks and leaked raw LLM tool-call markup (DeepSeek DSML, `<tool_call>`, legacy tool tokens).
+pub fn strip_llm_control_and_tool_markup(input: &str) -> String {
+    let mut cleaned = THINK_BLOCK_RE.replace_all(input, "").into_owned();
+    // Strip unclosed trailing <think>... during live streaming
     if let Some(idx) = cleaned.find("<think>") {
         if cleaned[idx..].find("</think>").is_none() {
-            return cleaned[..idx].trim_end().to_string();
+            cleaned.truncate(idx);
         }
     }
+    cleaned = DSML_CALLS_BLOCK_RE.replace_all(&cleaned, "").into_owned();
+    cleaned = TOOL_CALL_XML_BLOCK_RE
+        .replace_all(&cleaned, "")
+        .into_owned();
+    cleaned = DEEPSEEK_LEGACY_TOOL_RE
+        .replace_all(&cleaned, "")
+        .into_owned();
+    // Strip unclosed trailing DSML or <tool_call> fragments during live streaming
+    if let Some(m) = DSML_START_RE.find(&cleaned) {
+        cleaned.truncate(m.start());
+    }
+    if let Some(idx) = cleaned.to_ascii_lowercase().find("<tool_call>") {
+        cleaned.truncate(idx);
+    }
     cleaned.trim().to_string()
+}
+
+pub fn strip_llm_think_blocks(input: &str) -> String {
+    strip_llm_control_and_tool_markup(input)
 }
 
 pub fn resolve_image_url(src: &str, base_url: Option<&str>) -> String {
@@ -2253,5 +2288,41 @@ mod noise_clean_tests {
             String::from_utf16(&clean_u16[hs..he]).unwrap(),
             "OpenSea 的联合创始人"
         );
+    }
+
+    #[test]
+    fn test_strip_llm_control_and_tool_markup_dsml_and_tool_call() {
+        let leaked_spaced = "已完成初步检索。\n< | DSML | calls>\n< | DSML | invoke name=\"read_document_blocks\">\n< | DSML | parameter name=\"document_id\" string=\"true\">01m541jveh7wk06tg38zf37e01</ | DSML | parameter>\n</ | DSML | invoke>\n</ | DSML | calls>";
+        assert_eq!(
+            strip_llm_control_and_tool_markup(leaked_spaced),
+            "已完成初步检索。"
+        );
+
+        let leaked_fullwidth = "<think>内部推演</think>结论如下：<｜DSML｜calls><｜DSML｜invoke name=\"search_knowledge_base\"><｜DSML｜parameter name=\"query\" string=\"true\">壁垒</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜calls>";
+        assert_eq!(
+            strip_llm_control_and_tool_markup(leaked_fullwidth),
+            "结论如下："
+        );
+
+        let streaming_partial = "正文前段内容\n<｜DSML｜invoke name=\"read_document_blocks\">";
+        assert_eq!(
+            strip_llm_control_and_tool_markup(streaming_partial),
+            "正文前段内容"
+        );
+
+        let qwen_tool = "开始分析<tool_call>{\"name\":\"read_document_blocks\",\"arguments\":{\"document_id\":\"d1\"}}</tool_call>结束。";
+        assert_eq!(
+            strip_llm_control_and_tool_markup(qwen_tool),
+            "开始分析结束。"
+        );
+
+        let legacy_ds = "摘要文字<｜tool▁calls▁begin｜>read_document_blocks<｜tool▁calls▁end｜>";
+        assert_eq!(
+            strip_llm_control_and_tool_markup(legacy_ds),
+            "摘要文字"
+        );
+
+        let normal_md = "正常 Markdown：`const a = 1 < 2;` 以及 ```rust\nfn main() {}\n```";
+        assert_eq!(strip_llm_think_blocks(normal_md), normal_md);
     }
 }
