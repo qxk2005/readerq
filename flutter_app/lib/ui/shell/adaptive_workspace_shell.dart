@@ -2040,16 +2040,20 @@ class _AdaptiveWorkspaceShellState
     final isDesktopWindow = !kIsWeb &&
         (Platform.isMacOS || Platform.isWindows || Platform.isLinux) &&
         mq.padding.top == 0.0;
+    final showRightPane = rightTab != null && screenWidth >= 980;
     final sheetMargin = backdropProvidedByParent
         ? EdgeInsets.zero
         : (isDesktopWindow
-            ? (dockedLeftListVisible && hasOpenArticle
-                ? const EdgeInsets.fromLTRB(0, 8, 8, 10)
-                : const EdgeInsets.fromLTRB(8, 8, 8, 10))
+            ? EdgeInsets.fromLTRB(
+                dockedLeftListVisible && hasOpenArticle ? 0.0 : 8.0,
+                8.0,
+                showRightPane ? 0.0 : 8.0,
+                10.0,
+              )
             : EdgeInsets.zero);
     final sheetRadius = backdropProvidedByParent
         ? BorderRadius.zero
-        : (isDesktopWindow ? BorderRadius.circular(20) : BorderRadius.zero);
+        : (isDesktopWindow ? BorderRadius.circular(18) : BorderRadius.zero);
 
     final readerPane = NativeReadingPane(
       key: _sharedDuoReaderKey,
@@ -2081,6 +2085,7 @@ class _AdaptiveWorkspaceShellState
       borderRadius: sheetRadius,
       forceOpaqueInterior: duoViewMode == 'web',
       backdropProvidedByParent: backdropProvidedByParent,
+      preserveCardFrameWhenOpaque: isDesktopWindow && !backdropProvidedByParent,
       child: readerPane,
     );
   }
@@ -2119,9 +2124,11 @@ class _AdaptiveWorkspaceShellState
             activeDoc.isLoadingBody ||
             activeDoc.error != null);
     final useUnifiedDockedPaper = showSecondaryDockedPane && hasOpenReadingDoc;
+    final showRightPane = rightTab != null && screenWidth >= 980;
     final headerMetrics = DockedReadingHeaderMetrics.compute(
       mq: mq,
       duoState: duoState,
+      hasRightPane: showRightPane,
     );
     final expandSecondaryCb =
         (!sidebarCollapsed && secondaryCollapsed && screenWidth >= 760)
@@ -2380,7 +2387,7 @@ class _AdaptiveWorkspaceShellState
                 }()
               : mainColumn,
         ),
-        if (rightTab != null && screenWidth >= 980) ...[
+        if (showRightPane) ...[
           PaneSplitCapsuleDivider(
             palette: palette,
             width: 10.0,
@@ -2398,19 +2405,29 @@ class _AdaptiveWorkspaceShellState
           SizedBox(
             width: _rightPaneWidth,
             child: FrostedReadingScrollSheet(
+              key: const ValueKey('desktop_right_inspector_sheet'),
               palette: palette,
-              margin: EdgeInsets.fromLTRB(
-                0,
-                _isMacOS ? 8.0 : (mq.padding.top > 0 ? mq.padding.top + 4.0 : 8.0),
-                8,
-                _isMacOS ? 10.0 : 0.0,
-              ),
-              borderRadius: _isMacOS
-                  ? BorderRadius.circular(20)
-                  : const BorderRadius.vertical(top: Radius.circular(20)),
+              margin: headerMetrics.isDesktopWindow
+                  ? EdgeInsets.fromLTRB(
+                      0,
+                      headerMetrics.sheetTop,
+                      8.0,
+                      headerMetrics.sheetBottom,
+                    )
+                  : EdgeInsets.fromLTRB(
+                      0,
+                      mq.padding.top > 0 ? mq.padding.top + 4.0 : 8.0,
+                      8.0,
+                      0.0,
+                    ),
+              borderRadius: headerMetrics.isDesktopWindow
+                  ? BorderRadius.circular(headerMetrics.sheetRadius)
+                  : const BorderRadius.vertical(top: Radius.circular(18)),
+              preserveCardFrameWhenOpaque: headerMetrics.isDesktopWindow,
               child: InspectorPanels(
                 initialTab: rightTab,
                 compactClose: true,
+                dockedDesktopCard: headerMetrics.isDesktopWindow,
                 onClose: () =>
                     ref.read(rightInspectorTabProvider.notifier).state = null,
               ),

@@ -413,6 +413,7 @@ class FrostedReadingScrollSheet extends StatelessWidget {
   final BorderRadius borderRadius;
   final bool forceOpaqueInterior;
   final bool backdropProvidedByParent;
+  final bool preserveCardFrameWhenOpaque;
   final Widget child;
 
   const FrostedReadingScrollSheet({
@@ -423,6 +424,7 @@ class FrostedReadingScrollSheet extends StatelessWidget {
     this.borderRadius = const BorderRadius.all(Radius.circular(22)),
     this.forceOpaqueInterior = false,
     this.backdropProvidedByParent = false,
+    this.preserveCardFrameWhenOpaque = false,
   });
 
   @override
@@ -439,9 +441,32 @@ class FrostedReadingScrollSheet extends StatelessWidget {
 
     final scope = MasterpieceGlassScope.of(context);
     if (!scope.enabled) {
-      return ColoredBox(
-        color: palette.background,
-        child: RepaintBoundary(child: child),
+      if (!preserveCardFrameWhenOpaque) {
+        return ColoredBox(
+          color: palette.background,
+          child: RepaintBoundary(child: child),
+        );
+      }
+      final borderCol = palette.border.withValues(alpha: 0.85);
+      return Padding(
+        padding: margin,
+        child: ClipRRect(
+          borderRadius: borderRadius,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: palette.background,
+              borderRadius: borderRadius,
+            ),
+            child: DecoratedBox(
+              position: DecorationPosition.foreground,
+              decoration: BoxDecoration(
+                borderRadius: borderRadius,
+                border: Border.all(color: borderCol, width: 1.0),
+              ),
+              child: RepaintBoundary(child: child),
+            ),
+          ),
+        ),
       );
     }
 
@@ -460,12 +485,18 @@ class FrostedReadingScrollSheet extends StatelessWidget {
           decoration: BoxDecoration(
             color: palette.background,
             borderRadius: borderRadius,
-            border: Border.all(color: palette.glassRimBorder, width: 1.05),
             boxShadow: shadow,
           ),
           child: ClipRRect(
             borderRadius: borderRadius,
-            child: RepaintBoundary(child: child),
+            child: DecoratedBox(
+              position: DecorationPosition.foreground,
+              decoration: BoxDecoration(
+                borderRadius: borderRadius,
+                border: Border.all(color: palette.glassRimBorder, width: 1.05),
+              ),
+              child: RepaintBoundary(child: child),
+            ),
           ),
         ),
       );
@@ -487,12 +518,18 @@ class FrostedReadingScrollSheet extends StatelessWidget {
               decoration: BoxDecoration(
                 color: paperFill,
                 borderRadius: borderRadius,
-                border: Border.all(
-                  color: palette.glassRimBorder,
-                  width: 1.05,
-                ),
               ),
-              child: RepaintBoundary(child: child),
+              child: DecoratedBox(
+                position: DecorationPosition.foreground,
+                decoration: BoxDecoration(
+                  borderRadius: borderRadius,
+                  border: Border.all(
+                    color: palette.glassRimBorder,
+                    width: 1.05,
+                  ),
+                ),
+                child: RepaintBoundary(child: child),
+              ),
             ),
           ),
         ),

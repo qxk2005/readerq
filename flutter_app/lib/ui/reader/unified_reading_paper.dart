@@ -51,6 +51,7 @@ class DockedReadingHeaderMetrics {
   static DockedReadingHeaderMetrics compute({
     required MediaQueryData mq,
     required DuoShellState duoState,
+    bool hasRightPane = false,
   }) {
     final screenW = mq.size.width;
     final isDesktopWindow = !kIsWeb &&
@@ -70,7 +71,7 @@ class DockedReadingHeaderMetrics {
       sheetTop: isDesktopWindow ? 8.0 : 0.0,
       sheetBottom: isDesktopWindow ? 10.0 : 0.0,
       sheetLeft: isDesktopWindow ? 8.0 : 0.0,
-      sheetRight: isDesktopWindow ? 8.0 : 0.0,
+      sheetRight: isDesktopWindow ? (hasRightPane ? 0.0 : 8.0) : 0.0,
       sheetRadius: isDesktopWindow ? 18.0 : 0.0,
       toolbarTopPad: topPad,
       toolbarBottomPad: 8.0,
@@ -99,6 +100,8 @@ class DockedReadingPaperScope extends InheritedWidget {
   @override
   bool updateShouldNotify(covariant DockedReadingPaperScope oldWidget) {
     return metrics.sheetTop != oldWidget.metrics.sheetTop ||
+        metrics.sheetBottom != oldWidget.metrics.sheetBottom ||
+        metrics.sheetRight != oldWidget.metrics.sheetRight ||
         metrics.headerHeight != oldWidget.metrics.headerHeight ||
         metrics.sheetRadius != oldWidget.metrics.sheetRadius;
   }
@@ -163,9 +166,15 @@ class UnifiedTwoPaneReadingSheet extends StatelessWidget {
       decoration: BoxDecoration(
         color: paperFill,
         borderRadius: radius,
-        border: Border.all(color: borderCol, width: 1.0),
       ),
-      child: child,
+      child: DecoratedBox(
+        position: DecorationPosition.foreground,
+        decoration: BoxDecoration(
+          borderRadius: radius,
+          border: Border.all(color: borderCol, width: 1.0),
+        ),
+        child: child,
+      ),
     );
 
     if (scope.enabled && !forceOpaqueInterior) {

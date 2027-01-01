@@ -30,6 +30,7 @@ class InspectorPanels extends ConsumerStatefulWidget {
   final String initialTab;
   final bool isSheet;
   final bool compactClose;
+  final bool dockedDesktopCard;
   final VoidCallback? onClose;
 
   const InspectorPanels({
@@ -37,6 +38,7 @@ class InspectorPanels extends ConsumerStatefulWidget {
     this.initialTab = 'notebook',
     this.isSheet = false,
     this.compactClose = false,
+    this.dockedDesktopCard = false,
     this.onClose,
   });
 
@@ -144,13 +146,17 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
       final idx = doc.highlights.indexWhere((h) => h.id == targetId);
       if (idx < 0) return;
       if (_hlListCtrl.isAttached && _hlScrollCtrl.hasClients) {
-        _hlListCtrl.jumpToItem(
-          index: idx,
-          scrollController: _hlScrollCtrl,
-          alignment: 0.14,
-        );
+        if (_hlScrollCtrl.position.maxScrollExtent > 0.5) {
+          _hlListCtrl.animateToItem(
+            index: idx,
+            scrollController: _hlScrollCtrl,
+            alignment: 0.14,
+            duration: (_) => const Duration(milliseconds: 280),
+            curve: (_) => Curves.easeOutCubic,
+          );
+        }
         WidgetsBinding.instance.ensureVisualUpdate();
-      } else if (attempt < 4) {
+      } else if (attempt < 6) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           tryJumpToTarget(attempt: attempt + 1);
         });
@@ -529,7 +535,9 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
     final duoState = ref.watch(duoShellStateProvider);
 
     return ColoredBox(
-      color: glassActive ? Colors.transparent : palette.sidebarBg,
+      color: (glassActive || widget.dockedDesktopCard)
+          ? Colors.transparent
+          : palette.sidebarBg,
       child: SafeArea(
         left: widget.isSheet,
         right: widget.isSheet,
@@ -542,13 +550,15 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
             Padding(
               padding: widget.isSheet
                   ? const EdgeInsets.fromLTRB(12, 10, 12, 10)
-                  : duoState.outerTopBarClearancePadding(
-                      baseLeft: 12,
-                      baseRight: 12,
-                      top: 10,
-                      bottom: 10,
-                      barClearance: 78,
-                    ),
+                  : widget.dockedDesktopCard
+                      ? const EdgeInsets.fromLTRB(12, 6, 12, 6)
+                      : duoState.outerTopBarClearancePadding(
+                          baseLeft: 12,
+                          baseRight: 12,
+                          top: 10,
+                          bottom: 10,
+                          barClearance: 78,
+                        ),
               child: LayoutBuilder(
                 builder: (context, headerConstraints) {
                   final tightHeader = headerConstraints.maxWidth < 310;
@@ -732,7 +742,11 @@ class _InspectorPanelsState extends ConsumerState<InspectorPanels> {
                 },
               ),
             ),
-            Divider(height: 1, thickness: 1, color: palette.border),
+            Divider(
+              height: widget.dockedDesktopCard ? 2 : 1,
+              thickness: 1,
+              color: palette.border,
+            ),
 
             // 2. Active Tab Body
             Expanded(

@@ -54,6 +54,7 @@ import '../agent/work_radar_sheet.dart';
 import '../quest/article_quest_dialog.dart';
 import '../common/masterpiece_glass.dart';
 import '../video/video_studio_pane.dart';
+import 'desktop_margin_notes.dart';
 import 'duo_article_companion_cover.dart';
 import 'inspector_panels.dart';
 import 'reading_more_grid_sheet.dart';
@@ -101,6 +102,12 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
   final ScrollController _readerScrollController = ScrollController();
   final ListController _blogListController = ListController();
   final ScrollController _blogScrollController = ScrollController();
+  final DesktopMarginNoteController _readerMarginNoteCtrl =
+      DesktopMarginNoteController();
+  final DesktopMarginNoteController _blogMarginNoteCtrl =
+      DesktopMarginNoteController();
+  final GlobalKey _readerViewportKey = GlobalKey();
+  final GlobalKey _blogViewportKey = GlobalKey();
   final ValueNotifier<double> _readingProgressNotifier =
       ValueNotifier<double>(0.0);
 
@@ -186,6 +193,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     _readerListController.dispose();
     _blogScrollController.dispose();
     _blogListController.dispose();
+    _readerMarginNoteCtrl.dispose();
+    _blogMarginNoteCtrl.dispose();
     _readingProgressNotifier.dispose();
     _typoPopoverController.dispose();
     super.dispose();
@@ -382,6 +391,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     _activeSelectionText = '';
     _flashingBlockIndex = null;
     _flashingBlogBlockIndex = null;
+    _readerMarginNoteCtrl.clear();
+    _blogMarginNoteCtrl.clear();
     _autoCleanEvaluatedDocId = null;
     if (nextId != _workInsightDocId) {
       _stopWorkInsightProgressTracking();
@@ -1876,6 +1887,28 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     );
   }
 
+  /// Unified highlight tap handler across `原文精读`, `AI 深度博客`, and desktop margin notes:
+  /// - When the desktop right highlight list (`划线笔记`) is open, scrolls directly to and
+  ///   flashes the corresponding highlight card without popping the bottom quick sheet.
+  /// - Otherwise opens the frosted-glass quick edit bottom sheet as before.
+  void _handleTapExistingHighlight({
+    required DocumentFull doc,
+    required HighlightItem highlight,
+  }) {
+    final screenW = MediaQuery.sizeOf(context).width;
+    final rightTab = ref.read(rightInspectorTabProvider);
+    final isRightNotebookVisible = screenW >= 980 && rightTab == 'notebook';
+    if (isRightNotebookVisible) {
+      ReaderHaptics.lightTap();
+      ref.read(pendingFocusHighlightIdProvider.notifier).state = highlight.id;
+      return;
+    }
+    _showHighlightQuickSheet(
+      doc: doc,
+      initialHighlight: highlight,
+    );
+  }
+
   /// Frosted Glass Bottom Sheet (`底部毛玻璃半屏抽屉`) shown when tapping any existing highlight in the reader:
   /// - 1-tap highlight color dots
   /// - Enriched quote & interleaved zoomable image thumbnail preview
@@ -2349,8 +2382,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     }
 
     if (jumpToAllHighlights && mounted && !didDelete) {
+      ref.read(pendingFocusHighlightIdProvider.notifier).state = currentHl.id;
       if (ref.read(rightInspectorTabProvider) != 'notebook') {
-        ref.read(pendingFocusHighlightIdProvider.notifier).state = currentHl.id;
         ref.read(rightInspectorTabProvider.notifier).state = 'notebook';
       }
     }
@@ -4227,6 +4260,22 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     notifier.state = !notifier.state;
   }
 
+  Widget _wrapMarginAlignedColumn({
+    required DesktopMarginNoteLayout layout,
+    required Widget child,
+  }) {
+    return Padding(
+      padding: EdgeInsets.only(
+        left: layout.leftGutter,
+        right: layout.rightGutter,
+      ),
+      child: SizedBox(
+        width: layout.contentWidth,
+        child: child,
+      ),
+    );
+  }
+
   // MODE 1: 100% NATIVE 120Hz `原文精读` (`SuperSliverList` + `SelectionArea`)
   // ===========================================================================
   Widget _buildNativeReaderMode({
@@ -4237,7 +4286,27 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
     required TtsAudiobookController ttsCtrl,
   }) {
     final anchorMap = _resolveHighlightAnchors(doc);
-    final scrollView = NotificationListener<UserScrollNotification>(
+    final noteHighlightsByBlock =
+        anchorMap.noteHighlightsByFirstBlock(doc.blocks);
+    final rightTab = ref.watch(rightInspectorTabProvider);
+    final isRightNotebookOpen =
+        MediaQuery.sizeOf(context).width >= 980 && rightTab == 'notebook';
+    final showFloatingResonanceNav = _showResonanceNav &&
+        _workInsight != null &&
+        _workInsight!.blockAnnotations.isNotEmpty;
+    final pendingReadyInsight = _pendingReadyWorkInsight;
+
+    return LayoutBuilder(
+      builder: (ctx, box) {
+        final isCompact = box.maxWidth < 480;
+        final marginLayout = DesktopMarginNoteLayout.compute(
+          paneWidth: box.maxWidth,
+          targetContentWidth: settings.contentWidth,
+          hasAnyNotes: noteHighlightsByBlock.isNotEmpty,
+          isRightNotebookOpen: isRightNotebookOpen,
+        );
+
+        final scrollView = NotificationListener<UserScrollNotification>(
       onNotification: (notif) {
         if (notif.direction != ScrollDirection.idle) {
           _detachTtsAutoFollowOnManualScroll(doc, 'reader');
@@ -4256,10 +4325,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
           itemBuilder: (context, sliverIdx) {
             // Item 0: Editorial Article Header (with natural scrolling view-mode pills on iPhone duo!)
             if (sliverIdx == 0) {
-              return Center(
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(maxWidth: settings.contentWidth),
-                  child: Padding(
+              return _wrapMarginAlignedColumn(
+                layout: marginLayout,
+                child: Padding(
                     padding: EdgeInsets.fromLTRB(
                       widget.hideTopToolbar ? 18 : 24,
                       widget.hideTopToolbar ? 10 : 30,
@@ -4301,8 +4369,7 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                             stageText: _workInsightStageText,
                             elapsedSeconds: _workInsightElapsedSec,
                           ),
-                      ],
-                    ),
+                    ],
                   ),
                 ),
               );
@@ -4310,20 +4377,18 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
 
             // Last Item: Bottom Spacer & Book-Highlights Fallback if `blocks` is empty
             if (sliverIdx == doc.blocks.length + 1) {
-              return Center(
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(maxWidth: settings.contentWidth),
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(24, 12, 24, 96),
-                    child: doc.blocks.isEmpty
-                        ? _EmptyBlocksBookFallback(
-                            doc: doc,
-                            isLoading: activeState.isLoadingBody,
-                            palette: palette,
-                            settings: settings,
-                          )
-                        : Divider(color: palette.border, height: 32),
-                  ),
+              return _wrapMarginAlignedColumn(
+                layout: marginLayout,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 12, 24, 96),
+                  child: doc.blocks.isEmpty
+                      ? _EmptyBlocksBookFallback(
+                          doc: doc,
+                          isLoading: activeState.isLoadingBody,
+                          palette: palette,
+                          settings: settings,
+                        )
+                      : Divider(color: palette.border, height: 32),
                 ),
               );
             }
@@ -4336,6 +4401,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             final workAnn = _workInsight?.blockAnnotations
                 .where((a) => a.blockIndex == blockIdx)
                 .firstOrNull;
+            final hasMarginNoteHere = marginLayout.isVisible &&
+                noteHighlightsByBlock.containsKey(blockIdx);
 
             return ValueListenableBuilder<TtsPlaybackState>(
               valueListenable: ttsCtrl,
@@ -4345,100 +4412,107 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                     ttsState.sourceMode == 'reader' &&
                     ttsState.currentBlockIndex == blockIdx;
 
-                return Center(
-                  child: ConstrainedBox(
-                    constraints:
-                        BoxConstraints(maxWidth: settings.contentWidth),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 24),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          if (workAnn != null)
-                            BlockMarginWorkCapsule(
-                              annotation: workAnn,
-                              block: block,
-                              palette: palette,
+                Widget blockBody = GestureDetector(
+                  behavior: _isPickerMode
+                      ? HitTestBehavior.opaque
+                      : HitTestBehavior.deferToChild,
+                  onTap: _isPickerMode
+                      ? () => _handlePickerBlockTap(doc, blockIdx)
+                      : null,
+                  child: _wrapBlockWithStateDecoration(
+                    isPickerAnchor: isPickerAnchor,
+                    isFlashing: isFlashing,
+                    isTtsSpeakingBlock: isTtsSpeakingBlock,
+                    ttsIsPlaying: ttsState.isPlaying,
+                    ttsIsBuffering: ttsState.isBuffering,
+                    blockIndex: blockIdx,
+                    palette: palette,
+                    child: IgnorePointer(
+                      ignoring: _isPickerMode,
+                      child: _AstBlockRenderer(
+                        key: ValueKey(
+                          'ast_${doc.meta.id}_${blockIdx}_${anchorMap.signatureForBlock(blockIdx, block, doc.highlights.where((h) => !h.isAiBlogHighlight).toList(), _uploadingImageSrcs)}',
+                        ),
+                        block: block,
+                        blockIndex: blockIdx,
+                        anchorMap: anchorMap,
+                        highlights: doc.highlights
+                            .where((h) => !h.isAiBlogHighlight)
+                            .toList(),
+                        uploadingImageSrcs: _uploadingImageSrcs,
+                        sourceUrl: doc.meta.sourceUrl ?? doc.meta.url,
+                        palette: palette,
+                        settings: settings,
+                        onTapExistingHighlight: (hl) {
+                          _handleTapExistingHighlight(
+                            doc: doc,
+                            highlight: hl,
+                          );
+                        },
+                        onZoomImage: (imgBlock, headers) {
+                          _showImageZoomDialog(
+                            doc: doc,
+                            imageBlock: imgBlock,
+                            headers: headers,
+                            palette: palette,
+                          );
+                        },
+                        onUploadAndHighlightImage: (imgBlock) {
+                          _uploadImageToOssAndHighlight(
+                            doc: doc,
+                            imageBlock: imgBlock,
+                          );
+                        },
+                        onAnnotateTable: (tblBlock) {
+                          final tableMd =
+                              DocumentHighlightAnchorMap.tableMarkdown(
+                            tblBlock,
+                          );
+                          if (tableMd.isEmpty) return;
+                          _showCreateHighlightDialog(
+                            doc: doc,
+                            quoteText: tableMd,
+                            startOffset: tblBlock.charStart,
+                            endOffset: math.max(
+                              tblBlock.charEnd,
+                              tblBlock.charStart + 1,
                             ),
-                          GestureDetector(
-                            behavior: _isPickerMode
-                                ? HitTestBehavior.opaque
-                                : HitTestBehavior.deferToChild,
-                            onTap: _isPickerMode
-                                ? () => _handlePickerBlockTap(doc, blockIdx)
-                                : null,
-                            child: _wrapBlockWithStateDecoration(
-                              isPickerAnchor: isPickerAnchor,
-                              isFlashing: isFlashing,
-                              isTtsSpeakingBlock: isTtsSpeakingBlock,
-                              ttsIsPlaying: ttsState.isPlaying,
-                              ttsIsBuffering: ttsState.isBuffering,
-                              blockIndex: blockIdx,
-                              palette: palette,
-                              child: IgnorePointer(
-                                ignoring: _isPickerMode,
-                                child: _AstBlockRenderer(
-                                  key: ValueKey(
-                                    'ast_${doc.meta.id}_${blockIdx}_${anchorMap.signatureForBlock(blockIdx, block, doc.highlights.where((h) => !h.isAiBlogHighlight).toList(), _uploadingImageSrcs)}',
-                                  ),
-                                  block: block,
-                                  blockIndex: blockIdx,
-                                  anchorMap: anchorMap,
-                                  highlights: doc.highlights
-                                      .where((h) => !h.isAiBlogHighlight)
-                                      .toList(),
-                                  uploadingImageSrcs: _uploadingImageSrcs,
-                                  sourceUrl:
-                                      doc.meta.sourceUrl ?? doc.meta.url,
-                                  palette: palette,
-                                  settings: settings,
-                                  onTapExistingHighlight: (hl) {
-                                    _showHighlightQuickSheet(
-                                      doc: doc,
-                                      initialHighlight: hl,
-                                    );
-                                  },
-                                  onZoomImage: (imgBlock, headers) {
-                                    _showImageZoomDialog(
-                                      doc: doc,
-                                      imageBlock: imgBlock,
-                                      headers: headers,
-                                      palette: palette,
-                                    );
-                                  },
-                                  onUploadAndHighlightImage: (imgBlock) {
-                                    _uploadImageToOssAndHighlight(
-                                      doc: doc,
-                                      imageBlock: imgBlock,
-                                    );
-                                  },
-                                  onAnnotateTable: (tblBlock) {
-                                    final tableMd =
-                                        DocumentHighlightAnchorMap.tableMarkdown(
-                                      tblBlock,
-                                    );
-                                    if (tableMd.isEmpty) return;
-                                    _showCreateHighlightDialog(
-                                      doc: doc,
-                                      quoteText: tableMd,
-                                      startOffset: tblBlock.charStart,
-                                      endOffset: math.max(
-                                        tblBlock.charEnd,
-                                        tblBlock.charStart + 1,
-                                      ),
-                                      isAiBlog: false,
-                                    );
-                                  },
-                                  onSeekVideoTimestamp: doc.meta.isVideo
-                                      ? (secs) =>
-                                          _seekVideoForDoc(doc.meta.id, secs)
-                                      : null,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
+                            isAiBlog: false,
+                          );
+                        },
+                        onSeekVideoTimestamp: doc.meta.isVideo
+                            ? (secs) => _seekVideoForDoc(doc.meta.id, secs)
+                            : null,
                       ),
+                    ),
+                  ),
+                );
+
+                if (hasMarginNoteHere) {
+                  blockBody = DesktopMarginNoteAnchor(
+                    blockIndex: blockIdx,
+                    controller: _readerMarginNoteCtrl,
+                    viewportKey: _readerViewportKey,
+                    scrollController: _readerScrollController,
+                    child: blockBody,
+                  );
+                }
+
+                return _wrapMarginAlignedColumn(
+                  layout: marginLayout,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 24),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (workAnn != null)
+                          BlockMarginWorkCapsule(
+                            annotation: workAnn,
+                            block: block,
+                            palette: palette,
+                          ),
+                        blockBody,
+                      ],
                     ),
                   ),
                 );
@@ -4563,15 +4637,8 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
             ),
           );
 
-    final showFloatingResonanceNav = _showResonanceNav &&
-        _workInsight != null &&
-        _workInsight!.blockAnnotations.isNotEmpty;
-    final pendingReadyInsight = _pendingReadyWorkInsight;
-
-    return LayoutBuilder(
-      builder: (ctx, box) {
-        final isCompact = box.maxWidth < 480;
         return Stack(
+          key: _readerViewportKey,
           children: [
             Positioned.fill(
               child: Listener(
@@ -4581,6 +4648,23 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                 child: readerSurface,
               ),
             ),
+            if (marginLayout.isVisible)
+              Positioned.fill(
+                child: DesktopMarginNoteOverlayLayer(
+                  layout: marginLayout,
+                  controller: _readerMarginNoteCtrl,
+                  viewportKey: _readerViewportKey,
+                  scrollController: _readerScrollController,
+                  noteHighlightsByBlock: noteHighlightsByBlock,
+                  palette: palette,
+                  isRightNotebookOpen: isRightNotebookOpen,
+                  isAiBlog: false,
+                  onTapHighlight: (hl) => _handleTapExistingHighlight(
+                    doc: doc,
+                    highlight: hl,
+                  ),
+                ),
+              ),
             if (pendingReadyInsight != null)
               Positioned(
                 top: isCompact ? 10 : 14,
@@ -4798,161 +4882,173 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
         doc.highlights.where((h) => h.isAiBlogHighlight).toList();
     final blogAnchorMap = _resolveBlogHighlightAnchors(doc);
 
-    final blogScrollView = NotificationListener<UserScrollNotification>(
-      onNotification: (notif) {
-        if (notif.direction != ScrollDirection.idle) {
-          _detachTtsAutoFollowOnManualScroll(doc, 'blog');
-        }
-        return false;
-      },
-      child: CustomScrollView(
-        controller: _blogScrollController,
-        cacheExtent: 2400.0,
-        slivers: [
-        SuperSliverList.builder(
-          listController: _blogListController,
-          itemCount: 1 + (blogBlocks.isNotEmpty ? blogBlocks.length : 1) + 1,
-          itemBuilder: (context, idx) {
-            if (idx == 0) {
-              return Center(
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(maxWidth: settings.contentWidth),
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(24, 24, 24, 18),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 10,
-                      ),
-                      decoration: BoxDecoration(
-                        color: glassActive
-                            ? palette.surface.withValues(alpha: 0.52)
-                            : palette.surface,
-                        borderRadius: BorderRadius.circular(11),
-                        border: Border.all(color: palette.border),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Wrap(
-                            spacing: 10,
-                            runSpacing: 8,
-                            alignment: WrapAlignment.spaceBetween,
-                            crossAxisAlignment: WrapCrossAlignment.center,
+    final blogNoteHighlightsByBlock =
+        blogAnchorMap.noteHighlightsByFirstBlock(blogBlocks);
+    final rightTab = ref.watch(rightInspectorTabProvider);
+    final isRightNotebookOpen =
+        MediaQuery.sizeOf(context).width >= 980 && rightTab == 'notebook';
+
+    return LayoutBuilder(
+      builder: (ctx, box) {
+        final marginLayout = DesktopMarginNoteLayout.compute(
+          paneWidth: box.maxWidth,
+          targetContentWidth: settings.contentWidth,
+          hasAnyNotes: blogNoteHighlightsByBlock.isNotEmpty,
+          isRightNotebookOpen: isRightNotebookOpen,
+        );
+
+        final blogScrollView = NotificationListener<UserScrollNotification>(
+          onNotification: (notif) {
+            if (notif.direction != ScrollDirection.idle) {
+              _detachTtsAutoFollowOnManualScroll(doc, 'blog');
+            }
+            return false;
+          },
+          child: CustomScrollView(
+            controller: _blogScrollController,
+            cacheExtent: 2400.0,
+            slivers: [
+              SuperSliverList.builder(
+                listController: _blogListController,
+                itemCount:
+                    1 + (blogBlocks.isNotEmpty ? blogBlocks.length : 1) + 1,
+                itemBuilder: (context, idx) {
+                  if (idx == 0) {
+                    return _wrapMarginAlignedColumn(
+                      layout: marginLayout,
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(24, 24, 24, 18),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: glassActive
+                                ? palette.surface.withValues(alpha: 0.52)
+                                : palette.surface,
+                            borderRadius: BorderRadius.circular(11),
+                            border: Border.all(color: palette.border),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
+                              Wrap(
+                                spacing: 10,
+                                runSpacing: 8,
+                                alignment: WrapAlignment.spaceBetween,
+                                crossAxisAlignment: WrapCrossAlignment.center,
                                 children: [
-                                  Icon(
-                                    LucideIcons.sparkles,
-                                    size: 16,
-                                    color: palette.accent,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Flexible(
-                                    child: Text(
-                                      'AI 深度解读博客 · 支持划线与批注',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w700,
-                                        color: palette.textPrimary,
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        LucideIcons.sparkles,
+                                        size: 16,
+                                        color: palette.accent,
                                       ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  ShadButton.ghost(
-                                    size: ShadButtonSize.sm,
-                                    onPressed: () {
-                                      Clipboard.setData(
-                                        ClipboardData(
-                                          text: doc.blogMarkdown ?? '',
+                                      const SizedBox(width: 8),
+                                      Flexible(
+                                        child: Text(
+                                          'AI 深度解读博客 · 支持划线与批注',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w700,
+                                            color: palette.textPrimary,
+                                          ),
                                         ),
-                                      );
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        const SnackBar(
-                                          content: Text('已复制 Markdown 全文'),
-                                          duration: Duration(seconds: 1),
-                                        ),
-                                      );
-                                    },
-                                    icon: const Padding(
-                                      padding: EdgeInsets.only(right: 4),
-                                      child: Icon(LucideIcons.copy, size: 13),
-                                    ),
-                                    child: const Text('复制'),
+                                      ),
+                                    ],
                                   ),
-                                  const SizedBox(width: 6),
-                                  ShadButton.outline(
-                                    size: ShadButtonSize.sm,
-                                    onPressed: () => ref
-                                        .read(activeDocumentProvider.notifier)
-                                        .generateAiBlog(force: true),
-                                    icon: const Padding(
-                                      padding: EdgeInsets.only(right: 5),
-                                      child:
-                                          Icon(LucideIcons.refreshCw, size: 13),
-                                    ),
-                                    child: const Text('重新生成'),
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      ShadButton.ghost(
+                                        size: ShadButtonSize.sm,
+                                        onPressed: () {
+                                          Clipboard.setData(
+                                            ClipboardData(
+                                              text: doc.blogMarkdown ?? '',
+                                            ),
+                                          );
+                                          ScaffoldMessenger.of(context)
+                                              .showSnackBar(
+                                            const SnackBar(
+                                              content: Text('已复制 Markdown 全文'),
+                                              duration: Duration(seconds: 1),
+                                            ),
+                                          );
+                                        },
+                                        icon: const Padding(
+                                          padding: EdgeInsets.only(right: 4),
+                                          child:
+                                              Icon(LucideIcons.copy, size: 13),
+                                        ),
+                                        child: const Text('复制'),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      ShadButton.outline(
+                                        size: ShadButtonSize.sm,
+                                        onPressed: () => ref
+                                            .read(
+                                                activeDocumentProvider.notifier)
+                                            .generateAiBlog(force: true),
+                                        icon: const Padding(
+                                          padding: EdgeInsets.only(right: 5),
+                                          child: Icon(LucideIcons.refreshCw,
+                                              size: 13),
+                                        ),
+                                        child: const Text('重新生成'),
+                                      ),
+                                    ],
                                   ),
                                 ],
                               ),
                             ],
                           ),
-                        ],
+                        ),
                       ),
-                    ),
-                  ),
-                ),
-              );
-            }
+                    );
+                  }
 
-            final totalBodyItems =
-                blogBlocks.isNotEmpty ? blogBlocks.length : 1;
-            if (idx == totalBodyItems + 1) {
-              return const SizedBox(height: 88);
-            }
+                  final totalBodyItems =
+                      blogBlocks.isNotEmpty ? blogBlocks.length : 1;
+                  if (idx == totalBodyItems + 1) {
+                    return const SizedBox(height: 88);
+                  }
 
-            if (blogBlocks.isEmpty) {
-              return Center(
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(maxWidth: settings.contentWidth),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 24),
-                    child: SelectableText(
-                      doc.blogMarkdown ?? '',
-                      style: _resolveBodyTextStyle(palette, settings),
-                    ),
-                  ),
-                ),
-              );
-            }
+                  if (blogBlocks.isEmpty) {
+                    return _wrapMarginAlignedColumn(
+                      layout: marginLayout,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 24),
+                        child: SelectableText(
+                          doc.blogMarkdown ?? '',
+                          style: _resolveBodyTextStyle(palette, settings),
+                        ),
+                      ),
+                    );
+                  }
 
-            final blockIdx = idx - 1;
-            final block = blogBlocks[blockIdx];
-            final isPickerAnchor =
-                _isPickerMode && _pickerStartBlockIdx == blockIdx;
-            final isFlashing = _flashingBlogBlockIndex == blockIdx;
+                  final blockIdx = idx - 1;
+                  final block = blogBlocks[blockIdx];
+                  final isPickerAnchor =
+                      _isPickerMode && _pickerStartBlockIdx == blockIdx;
+                  final isFlashing = _flashingBlogBlockIndex == blockIdx;
+                  final hasMarginNoteHere = marginLayout.isVisible &&
+                      blogNoteHighlightsByBlock.containsKey(blockIdx);
 
-            return ValueListenableBuilder<TtsPlaybackState>(
-              valueListenable: ttsCtrl,
-              builder: (context, ttsState, _) {
-                final isTtsSpeakingBlock = ttsState.isActive &&
-                    ttsState.documentId == doc.meta.id &&
-                    ttsState.sourceMode == 'blog' &&
-                    ttsState.currentBlockIndex == blockIdx;
+                  return ValueListenableBuilder<TtsPlaybackState>(
+                    valueListenable: ttsCtrl,
+                    builder: (context, ttsState, _) {
+                      final isTtsSpeakingBlock = ttsState.isActive &&
+                          ttsState.documentId == doc.meta.id &&
+                          ttsState.sourceMode == 'blog' &&
+                          ttsState.currentBlockIndex == blockIdx;
 
-                return Center(
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: settings.contentWidth),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 24),
-                      child: GestureDetector(
+                      Widget blockBody = GestureDetector(
                         behavior: _isPickerMode
                             ? HitTestBehavior.opaque
                             : HitTestBehavior.deferToChild,
@@ -4986,9 +5082,9 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                               palette: palette,
                               settings: settings,
                               onTapExistingHighlight: (hl) {
-                                _showHighlightQuickSheet(
+                                _handleTapExistingHighlight(
                                   doc: doc,
-                                  initialHighlight: hl,
+                                  highlight: hl,
                                 );
                               },
                               onZoomImage: (imgBlock, headers) {
@@ -5019,145 +5115,188 @@ class _NativeReadingPaneState extends ConsumerState<NativeReadingPane> {
                                 );
                               },
                               onSeekVideoTimestamp: doc.meta.isVideo
-                                  ? (secs) => _seekVideoForDoc(doc.meta.id, secs)
+                                  ? (secs) =>
+                                      _seekVideoForDoc(doc.meta.id, secs)
                                   : null,
                             ),
                           ),
                         ),
-                      ),
+                      );
+
+                      if (hasMarginNoteHere) {
+                        blockBody = DesktopMarginNoteAnchor(
+                          blockIndex: blockIdx,
+                          controller: _blogMarginNoteCtrl,
+                          viewportKey: _blogViewportKey,
+                          scrollController: _blogScrollController,
+                          child: blockBody,
+                        );
+                      }
+
+                      return _wrapMarginAlignedColumn(
+                        layout: marginLayout,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 24),
+                          child: blockBody,
+                        ),
+                      );
+                    },
+                  );
+                },
+              ),
+            ],
+          ),
+        );
+
+        final Widget blogSurface = _isPickerMode
+            ? blogScrollView
+            : _wrapSelectionAreaWithMouseAutoToolbar(
+                selectionKey: _blogSelectionKey,
+                portalCtrl: _desktopBlogMenuCtrl,
+                doc: doc,
+                palette: palette,
+                isAiBlog: true,
+                selectionArea: SelectionArea(
+                  key: _blogSelectionKey,
+                  onSelectionChanged: (selectedContent) {
+                    final next = selectedContent?.plainText ?? '';
+                    _activeSelectionText = next;
+                    final nextLen = next.trim().length;
+                    if (nextLen == 0) {
+                      _lastSelectionHapticLen = 0;
+                      if (_desktopBlogMenuCtrl.isShowing) {
+                        WidgetsBinding.instance.addPostFrameCallback((_) {
+                          if (mounted && _desktopBlogMenuCtrl.isShowing) {
+                            _desktopBlogMenuCtrl.hide();
+                          }
+                        });
+                      }
+                    } else if ((nextLen - _lastSelectionHapticLen).abs() >= 2) {
+                      _lastSelectionHapticLen = nextLen;
+                      ReaderHaptics.selectionTick();
+                    }
+                  },
+                  contextMenuBuilder: (menuCtx, selectableRegionState) {
+                    final anchors = _resolveSafeContextMenuAnchors(
+                      menuCtx,
+                      selectableRegionState,
+                    );
+                    return _ReaderSelectionToolbar(
+                      anchorAbove: anchors.primaryAnchor,
+                      anchorBelow:
+                          anchors.secondaryAnchor ?? anchors.primaryAnchor,
+                      safeBounds: _resolveSelectionToolbarSafeBounds(menuCtx),
+                      palette: palette,
+                      colorDots: _highlightColors,
+                      onQuickColor: (colorId) {
+                        final text = _activeSelectionText;
+                        selectableRegionState.hideToolbar();
+                        selectableRegionState.clearSelection();
+                        _handleSelectionHighlight(
+                          doc: doc,
+                          rawSelectedText: text,
+                          openAnnotationDialog: false,
+                          color: colorId,
+                          forceAiBlog: true,
+                        );
+                      },
+                      onAnnotateHighlight: () {
+                        final text = _activeSelectionText;
+                        selectableRegionState.hideToolbar();
+                        selectableRegionState.clearSelection();
+                        _handleSelectionHighlight(
+                          doc: doc,
+                          rawSelectedText: text,
+                          openAnnotationDialog: true,
+                          forceAiBlog: true,
+                        );
+                      },
+                      onAskAi: () {
+                        final formatted = _formatSelectionForClipboardOrAi(
+                          doc,
+                          _activeSelectionText,
+                          isAiBlog: true,
+                        );
+                        selectableRegionState.hideToolbar();
+                        selectableRegionState.clearSelection();
+                        _askGhostReaderAboutSelection(context, formatted);
+                      },
+                      onGenerateVisual: () {
+                        final formatted = _formatSelectionForClipboardOrAi(
+                          doc,
+                          _activeSelectionText,
+                          isAiBlog: true,
+                        );
+                        selectableRegionState.hideToolbar();
+                        selectableRegionState.clearSelection();
+                        showVisualStudioDialog(
+                          context,
+                          documentId: doc.meta.id,
+                          documentTitle: doc.meta.title,
+                          selectedQuote: formatted,
+                        );
+                      },
+                      onCopy: () {
+                        final formatted = _formatSelectionForClipboardOrAi(
+                          doc,
+                          _activeSelectionText,
+                          isAiBlog: true,
+                        );
+                        Clipboard.setData(ClipboardData(text: formatted));
+                        selectableRegionState.hideToolbar();
+                        selectableRegionState.clearSelection();
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              containsMarkdownTable(formatted)
+                                  ? '已复制表格 Markdown 内容'
+                                  : (formatted.contains('![')
+                                      ? '已复制图文 Markdown 内容'
+                                      : '已复制选中文本'),
+                            ),
+                            duration: const Duration(milliseconds: 1000),
+                            behavior: SnackBarBehavior.floating,
+                          ),
+                        );
+                      },
+                    );
+                  },
+                  child: Listener(
+                    behavior: HitTestBehavior.translucent,
+                    onPointerDown: _onOuterImmersivePointerDown,
+                    onPointerUp: _onOuterImmersivePointerUp,
+                    child: _ReaderSelectionEdgeAutoScroll(
+                      scrollController: _blogScrollController,
+                      child: blogScrollView,
                     ),
                   ),
-                );
-              },
-            );
-          },
-        ),
-        ],
-      ),
-    );
-
-    if (_isPickerMode) {
-      return blogScrollView;
-    }
-
-    return _wrapSelectionAreaWithMouseAutoToolbar(
-      selectionKey: _blogSelectionKey,
-      portalCtrl: _desktopBlogMenuCtrl,
-      doc: doc,
-      palette: palette,
-      isAiBlog: true,
-      selectionArea: SelectionArea(
-        key: _blogSelectionKey,
-        onSelectionChanged: (selectedContent) {
-          final next = selectedContent?.plainText ?? '';
-          _activeSelectionText = next;
-          final nextLen = next.trim().length;
-          if (nextLen == 0) {
-            _lastSelectionHapticLen = 0;
-            if (_desktopBlogMenuCtrl.isShowing) {
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted && _desktopBlogMenuCtrl.isShowing) {
-                  _desktopBlogMenuCtrl.hide();
-                }
-              });
-            }
-          } else if ((nextLen - _lastSelectionHapticLen).abs() >= 2) {
-            _lastSelectionHapticLen = nextLen;
-            ReaderHaptics.selectionTick();
-          }
-        },
-      contextMenuBuilder: (menuCtx, selectableRegionState) {
-        final anchors =
-            _resolveSafeContextMenuAnchors(menuCtx, selectableRegionState);
-        return _ReaderSelectionToolbar(
-          anchorAbove: anchors.primaryAnchor,
-          anchorBelow: anchors.secondaryAnchor ?? anchors.primaryAnchor,
-          safeBounds: _resolveSelectionToolbarSafeBounds(menuCtx),
-          palette: palette,
-          colorDots: _highlightColors,
-          onQuickColor: (colorId) {
-            final text = _activeSelectionText;
-            selectableRegionState.hideToolbar();
-            selectableRegionState.clearSelection();
-            _handleSelectionHighlight(
-              doc: doc,
-              rawSelectedText: text,
-              openAnnotationDialog: false,
-              color: colorId,
-              forceAiBlog: true,
-            );
-          },
-          onAnnotateHighlight: () {
-            final text = _activeSelectionText;
-            selectableRegionState.hideToolbar();
-            selectableRegionState.clearSelection();
-            _handleSelectionHighlight(
-              doc: doc,
-              rawSelectedText: text,
-              openAnnotationDialog: true,
-              forceAiBlog: true,
-            );
-          },
-          onAskAi: () {
-            final formatted = _formatSelectionForClipboardOrAi(
-              doc,
-              _activeSelectionText,
-              isAiBlog: true,
-            );
-            selectableRegionState.hideToolbar();
-            selectableRegionState.clearSelection();
-            _askGhostReaderAboutSelection(context, formatted);
-          },
-          onGenerateVisual: () {
-            final formatted = _formatSelectionForClipboardOrAi(
-              doc,
-              _activeSelectionText,
-              isAiBlog: true,
-            );
-            selectableRegionState.hideToolbar();
-            selectableRegionState.clearSelection();
-            showVisualStudioDialog(
-              context,
-              documentId: doc.meta.id,
-              documentTitle: doc.meta.title,
-              selectedQuote: formatted,
-            );
-          },
-          onCopy: () {
-            final formatted = _formatSelectionForClipboardOrAi(
-              doc,
-              _activeSelectionText,
-              isAiBlog: true,
-            );
-            Clipboard.setData(ClipboardData(text: formatted));
-            selectableRegionState.hideToolbar();
-            selectableRegionState.clearSelection();
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  containsMarkdownTable(formatted)
-                      ? '已复制表格 Markdown 内容'
-                      : (formatted.contains('![')
-                          ? '已复制图文 Markdown 内容'
-                          : '已复制选中文本'),
                 ),
-                duration: const Duration(milliseconds: 1000),
-                behavior: SnackBarBehavior.floating,
+              );
+
+        return Stack(
+          key: _blogViewportKey,
+          children: [
+            Positioned.fill(child: blogSurface),
+            if (marginLayout.isVisible)
+              Positioned.fill(
+                child: DesktopMarginNoteOverlayLayer(
+                  layout: marginLayout,
+                  controller: _blogMarginNoteCtrl,
+                  viewportKey: _blogViewportKey,
+                  scrollController: _blogScrollController,
+                  noteHighlightsByBlock: blogNoteHighlightsByBlock,
+                  palette: palette,
+                  isRightNotebookOpen: isRightNotebookOpen,
+                  isAiBlog: true,
+                  onTapHighlight: (hl) => _handleTapExistingHighlight(
+                    doc: doc,
+                    highlight: hl,
+                  ),
+                ),
               ),
-            );
-          },
+          ],
         );
       },
-        child: Listener(
-          behavior: HitTestBehavior.translucent,
-          onPointerDown: _onOuterImmersivePointerDown,
-          onPointerUp: _onOuterImmersivePointerUp,
-          child: _ReaderSelectionEdgeAutoScroll(
-            scrollController: _blogScrollController,
-            child: blogScrollView,
-          ),
-        ),
-      ),
     );
   }
 }
@@ -5293,6 +5432,61 @@ class DocumentHighlightAnchorMap {
     return textRanges
         .where((r) => r.start < block.charEnd && r.end > block.charStart)
         .toList();
+  }
+
+  /// Maps each AST block index to the ordered list of note-bearing highlights
+  /// whose FIRST (starting) block is that index, deduplicated by highlight ID.
+  /// Multi-paragraph highlights appear ONCE on their earliest block.
+  Map<int, List<HighlightItem>> noteHighlightsByFirstBlock(
+    List<ArticleBlockModel> blocks,
+  ) {
+    final firstBlockByHlId = <String, int>{};
+    final hlById = <String, HighlightItem>{};
+
+    void record(int blockIdx, HighlightItem hl) {
+      if (hl.note.trim().isEmpty) return;
+      final existing = firstBlockByHlId[hl.id];
+      if (existing == null || blockIdx < existing) {
+        firstBlockByHlId[hl.id] = blockIdx;
+        hlById[hl.id] = hl;
+      }
+    }
+
+    if (textRanges.isNotEmpty) {
+      for (final r in textRanges) {
+        if (r.hl.note.trim().isEmpty) continue;
+        for (var i = 0; i < blocks.length; i++) {
+          final b = blocks[i];
+          if (b.charEnd <= b.charStart) continue;
+          if (r.start < b.charEnd && r.end > b.charStart) {
+            record(i, r.hl);
+            break;
+          }
+        }
+      }
+    }
+
+    for (final entry in imageBlockHighlights.entries) {
+      record(entry.key, entry.value);
+    }
+
+    for (final entry in tableBlockHighlights.entries) {
+      record(entry.key, entry.value);
+    }
+
+    if (firstBlockByHlId.isEmpty) return const {};
+
+    final result = <int, List<HighlightItem>>{};
+    for (final entry in firstBlockByHlId.entries) {
+      final hl = hlById[entry.key]!;
+      result.putIfAbsent(entry.value, () => <HighlightItem>[]).add(hl);
+    }
+    for (final list in result.values) {
+      list.sort(
+        (a, b) => (a.locationStart ?? 0).compareTo(b.locationStart ?? 0),
+      );
+    }
+    return result;
   }
 
   static String fnv1a32Hex(String s) {
