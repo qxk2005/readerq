@@ -1,5 +1,5 @@
 group = "ai.qiuyang.readerq_ffi"
-version = "2.0.6"
+version = "2.0.7"
 
 buildscript {
     repositories {
@@ -74,11 +74,13 @@ tasks.register("buildRustAndroid", Exec) {
         if (ndkRoot.exists()) {
             def ndks = ndkRoot.listFiles()?.toList()?.sort { it.name }
             if (ndks != null && !ndks.isEmpty()) {
-                environment "ANDROID_NDK_HOME", ndks.last().absolutePath
+                def chosenNdk = ndks.last().absolutePath
+                environment "ANDROID_NDK_HOME", chosenNdk
+                environment "ANDROID_NDK_ROOT", chosenNdk
             }
         }
     }
-    commandLine "sh", "-c", "cargo ndk --no-strip -t arm64-v8a -o '${jniOutDir.absolutePath}' build --release"
+    commandLine "sh", "-c", "if cargo ndk --help 2>&1 | grep -q -- '--no-strip'; then cargo ndk --no-strip -t arm64-v8a -o '${jniOutDir.absolutePath}' build --release; else cargo ndk -t arm64-v8a -o '${jniOutDir.absolutePath}' build --release; fi"
 }
 
 tasks.register("buildZonos3Android", Exec) {

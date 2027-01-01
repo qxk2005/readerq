@@ -18,7 +18,7 @@ UPSTREAM_DIR="$FLUTTER_APP_DIR/third_party/zonos3_upstream"
 BRIDGE_SRC_DIR="$FLUTTER_APP_DIR/native/zonos3_bridge"
 ANDROID_OUT_DIR="$FLUTTER_APP_DIR/packages/readerq_ffi/android/src/main/jniLibs/arm64-v8a"
 IOS_FW_DIR="$FLUTTER_APP_DIR/packages/readerq_ffi/ios/Frameworks"
-NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+NCPU="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
 
 ensure_upstream() {
   if [[ ! -d "$UPSTREAM_DIR/.git" ]]; then
@@ -90,7 +90,11 @@ build_android() {
   ndk_home="$(resolve_ndk)"
   local build_dir="$BRIDGE_SRC_DIR/build-android-arm64"
   echo "==> Building ZONOS3-Mini bridge for Android arm64-v8a (NDK: $ndk_home)..."
-  cmake -S "$BRIDGE_SRC_DIR" -B "$build_dir" -G Ninja \
+  local cmake_gen_args=()
+  if command -v ninja >/dev/null 2>&1; then
+    cmake_gen_args=(-G Ninja)
+  fi
+  cmake -S "$BRIDGE_SRC_DIR" -B "$build_dir" "${cmake_gen_args[@]}" \
     -DCMAKE_TOOLCHAIN_FILE="$ndk_home/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI=arm64-v8a \
     -DANDROID_PLATFORM=android-26 \
@@ -107,14 +111,16 @@ build_android() {
   mkdir -p "$ANDROID_OUT_DIR"
   local src_so="$build_dir/libzonos3_bridge.so"
   local dst_so="$ANDROID_OUT_DIR/libzonos3_bridge.so"
-  local strip_bin="$ndk_home/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-strip"
-  local readelf_bin="$ndk_home/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-readelf"
+  local prebuilt_dir
+  prebuilt_dir="$(ls -1d "$ndk_home"/toolchains/llvm/prebuilt/* 2>/dev/null | head -n 1 || true)"
+  local strip_bin="${prebuilt_dir:+$prebuilt_dir/bin/llvm-strip}"
+  local readelf_bin="${prebuilt_dir:+$prebuilt_dir/bin/llvm-readelf}"
   cp "$src_so" "$dst_so"
-  if [[ -x "$strip_bin" ]]; then
+  if [[ -n "$strip_bin" && -x "$strip_bin" ]]; then
     "$strip_bin" --strip-unneeded "$dst_so"
   fi
   echo "  ✓ $dst_so ($(du -h "$dst_so" | awk '{print $1}'))"
-  if [[ -x "$readelf_bin" ]]; then
+  if [[ -n "$readelf_bin" && -x "$readelf_bin" ]]; then
     echo "==> Verifying 16 KB ELF LOAD alignment..."
     "$readelf_bin" -l "$dst_so" | awk '/LOAD/{print "  LOAD align=" $NF}'
   fi
